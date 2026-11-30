@@ -599,6 +599,17 @@ fn kill_runtime(rt: &mut Runtime) {
                 .stderr(Stdio::null())
                 .status();
         }
+        // child is `cmd /C`; killing only it would leave the real server running.
+        #[cfg(windows)]
+        {
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID"])
+                .arg(child.id().to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         let _ = child.kill();
         let _ = child.wait();
     }

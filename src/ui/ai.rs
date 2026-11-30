@@ -60,10 +60,7 @@ impl AiState {
         }
         let candidates: [(&'static str, PathBuf); 6] = [
             ("Claude Code", home.join(".claude.json")),
-            (
-                "Claude Desktop",
-                home.join(".config/claude/claude_desktop_config.json"),
-            ),
+            ("Claude Desktop", claude_desktop_config(&home)),
             ("Codex", home.join(".codex/config.toml")),
             ("Cursor", home.join(".cursor/mcp.json")),
             (
@@ -360,7 +357,18 @@ fn json_servers(value: &serde_json::Value) -> Option<usize> {
     None
 }
 
-fn which(command: &str) -> Option<PathBuf> {
+fn claude_desktop_config(home: &std::path::Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(appdata) = env::var_os("APPDATA") {
+        return PathBuf::from(appdata).join("Claude").join("claude_desktop_config.json");
+    }
+    #[cfg(target_os = "macos")]
+    return home.join("Library/Application Support/Claude/claude_desktop_config.json");
+    #[allow(unreachable_code)]
+    home.join(".config/claude/claude_desktop_config.json")
+}
+
+pub(crate) fn which(command: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
     for dir in env::split_paths(&path) {
         let candidate = dir.join(command);

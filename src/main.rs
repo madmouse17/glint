@@ -387,8 +387,9 @@ pub(crate) fn blocks(m: &Metadata) -> u64 {
     m.blocks()
 }
 #[cfg(not(unix))]
-fn blocks(_: &Metadata) -> u64 {
-    0
+pub(crate) fn blocks(m: &Metadata) -> u64 {
+    // shortcut: assumes 4 KiB NTFS clusters and ignores compression/sparse files.
+    if m.is_file() { m.len().div_ceil(4096) * 8 } else { 0 }
 }
 
 #[cfg(unix)]
@@ -472,17 +473,10 @@ pub(crate) fn mode_string(m: &Metadata, plus: bool) -> String {
 }
 #[cfg(not(unix))]
 pub(crate) fn mode_string(m: &Metadata, _plus: bool) -> String {
-    let mut s = if m.is_dir() { "d---------".to_string() } else { "----------".to_string() };
-    if m.permissions().readonly() {
-        s.replace_range(2..3, "-");
-        s.replace_range(5..6, "-");
-        s.replace_range(8..9, "-");
-    } else {
-        s.replace_range(2..3, "r");
-        s.replace_range(5..6, "r");
-        s.replace_range(8..9, "r");
-    }
-    s
+    let kind = if m.file_type().is_symlink() { 'l' } else if m.is_dir() { 'd' } else { '-' };
+    let w = if m.permissions().readonly() { '-' } else { 'w' };
+    let x = if m.is_dir() { 'x' } else { '-' };
+    format!("{kind}r{w}{x}r{w}{x}r{w}{x}")
 }
 
 #[cfg(unix)]
@@ -613,6 +607,24 @@ mod tests {
         fs::set_permissions(&f, fs::Permissions::from_mode(0o4755)).unwrap();
         let m = fs::symlink_metadata(&f).unwrap();
         assert_eq!(mode_string(&m, false), "-rwsr-xr-x");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn modes() {
+        let dir = std::env::temp_dir().join(format!("rust-ls-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("x");
+        fs::write(&f, b"a").unwrap();
+        assert_eq!(mode_string(&fs::symlink_metadata(&f).unwrap(), false), "-rw-rw-rw-");
+        assert_eq!(mode_string(&fs::symlink_metadata(&dir).unwrap(), false), "drwxrwxrwx");
+        let mut perm = fs::metadata(&f).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&f, perm.clone()).unwrap();
+        assert_eq!(mode_string(&fs::symlink_metadata(&f).unwrap(), false), "-r--r--r--");
+        perm.set_readonly(false);
+        fs::set_permissions(&f, perm).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 }

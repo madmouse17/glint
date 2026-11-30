@@ -289,7 +289,7 @@ fn load_items(dir: &Path, show_hidden: bool) -> Result<Vec<FileItem>, String> {
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        let kind = kind_from(&extension, is_dir, is_symlink, &smeta);
+        let kind = kind_from(&extension, is_dir, is_symlink);
         let name_lower = name.to_lowercase();
         let mode = mode_string(&smeta, acl_plus(&path));
         items.push(FileItem {
@@ -324,7 +324,7 @@ fn mtime_secs(meta: &fs::Metadata) -> u64 {
     }
 }
 
-fn kind_from(ext: &str, is_dir: bool, is_symlink: bool, meta: &fs::Metadata) -> FileKind {
+fn kind_from(ext: &str, is_dir: bool, is_symlink: bool) -> FileKind {
     if is_symlink {
         return FileKind::Symlink;
     }
@@ -353,13 +353,6 @@ fn kind_from(ext: &str, is_dir: bool, is_symlink: bool, meta: &fs::Metadata) -> 
     } else if CODE.contains(&ext) {
         FileKind::Code
     } else {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o111 != 0 {
-                return FileKind::Other;
-            }
-        }
         FileKind::Other
     }
 }

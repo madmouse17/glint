@@ -1313,7 +1313,7 @@ fn dbx_gui_path(configured: &str) -> Option<PathBuf> {
             return Some(path);
         }
     }
-    None
+    ai::which("dbx")
 }
 
 fn launch_dbx(path: &Path) -> Result<(), String> {
