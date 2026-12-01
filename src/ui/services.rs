@@ -631,7 +631,7 @@ fn safe_name(name: &str, index: usize) -> String {
     out
 }
 
-fn port_open(port: u16) -> bool {
+pub(crate) fn port_open(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(25)).is_ok()
 }

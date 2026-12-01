@@ -1,0 +1,431 @@
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use super::platform::run_hidden;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Svc {
+    PhpCgi { ver: String, i: u8 },
+    Apache,
+    Mysql { ver: String },
+}
+
+impl Svc {
+    pub fn key(&self) -> String {
+        match self {
+            Svc::PhpCgi { ver, i } => format!("php-{ver}-{i}"),
+            Svc::Apache => String::from("apache"),
+            Svc::Mysql { ver } => format!("mysql-{ver}"),
+        }
+    }
+}
+
+/// A Command split into parts so a crashed PHP-CGI can be respawned.
+#[derive(Clone)]
+struct Spawn {
+    program: OsString,
+    args: Vec<OsString>,
+    envs: Vec<(OsString, Option<OsString>)>,
+    cwd: Option<PathBuf>,
+}
+
+impl Spawn {
+    fn from_command(cmd: &Command) -> Self {
+        Self {
+            program: cmd.get_program().to_os_string(),
+            args: cmd.get_args().map(|a| a.to_os_string()).collect(),
+            envs: cmd
+                .get_envs()
+                .map(|(k, v)| (k.to_os_string(), v.map(|v| v.to_os_string())))
+                .collect(),
+            cwd: cmd.get_current_dir().map(Path::to_path_buf),
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            program: OsString::new(),
+            args: Vec::new(),
+            envs: Vec::new(),
+            cwd: None,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.args);
+        if let Some(cwd) = &self.cwd {
+            cmd.current_dir(cwd);
+        }
+        for (key, value) in &self.envs {
+            match value {
+                Some(value) => cmd.env(key, value),
+                None => cmd.env_remove(key),
+            };
+        }
+        cmd
+    }
+}
+
+struct Entry {
+    svc: Svc,
+    spawn: Spawn,
+    child: Option<Child>,
+    pid: u32,
+    adopted: bool,
+}
+
+pub struct Supervisor {
+    logs: PathBuf,
+    running: std::collections::HashMap<String, Entry>,
+    restarts: std::collections::HashMap<String, Vec<Instant>>,
+}
+
+impl Supervisor {
+    pub fn new(logs: PathBuf) -> Self {
+        Self {
+            logs,
+            running: std::collections::HashMap::new(),
+            restarts: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Fail before spawning when a port is taken; log to `logs\<key>.log`.
+    pub fn start(&mut self, svc: Svc, cmd: Command, ports: &[u16]) -> Result<(), String> {
+        let key = svc.key();
+        if self.running.contains_key(&key) {
+            return Err(format!("{key} is already running"));
+        }
+        for &port in ports {
+            if super::super::services::port_open(port) {
+                return Err(format!("port {port} is already in use"));
+            }
+        }
+        self.spawn_entry(svc, &Spawn::from_command(&cmd))
+    }
+
+    fn spawn_entry(&mut self, svc: Svc, spawn: &Spawn) -> Result<(), String> {
+        let key = svc.key();
+        fs::create_dir_all(&self.logs)
+            .map_err(|e| format!("Could not create {}: {e}", self.logs.display()))?;
+        let log = self.logs.join(format!("{key}.log"));
+        let out = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .map_err(|e| format!("Could not open {}: {e}", log.display()))?;
+        let err = out
+            .try_clone()
+            .map_err(|e| format!("Could not open {}: {e}", log.display()))?;
+        let mut cmd = spawn.command();
+        run_hidden(&mut cmd);
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .map_err(|e| format!("Could not start {key}: {e}"))?;
+        let pid = child.id();
+        if let Err(e) = fs::write(self.logs.join(format!("{key}.pid")), pid.to_string()) {
+            kill(pid);
+            let _ = child.wait();
+            return Err(format!("Could not write pid file: {e}"));
+        }
+        self.running.insert(
+            key,
+            Entry {
+                svc,
+                spawn: spawn.clone(),
+                child: Some(child),
+                pid,
+                adopted: false,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn stop(
+        &mut self,
+        key: &str,
+        graceful: Option<Box<dyn FnOnce() -> Result<(), String>>>,
+        timeout: Duration,
+    ) {
+        let Some(mut entry) = self.running.remove(key) else {
+            return;
+        };
+        let graceful = match graceful {
+            Some(graceful) => {
+                let _ = graceful();
+                true
+            }
+            None => false,
+        };
+        let exited = if graceful {
+            match entry.child.as_mut() {
+                Some(child) => wait_child(child, timeout),
+                None => wait_pid(entry.pid, timeout),
+            }
+        } else {
+            kill(entry.pid);
+            true
+        };
+        if !exited {
+            kill(entry.pid);
+            if let Some(child) = entry.child.as_mut() {
+                let _ = child.wait();
+            }
+        }
+        let _ = fs::remove_file(self.logs.join(format!("{key}.pid")));
+    }
+
+    pub fn is_running(&self, key: &str) -> bool {
+        match self.running.get(key) {
+            Some(entry) if entry.child.is_none() => process_alive(entry.pid),
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Reap dead children; restart a crashed PHP-CGI at most five times a minute.
+    pub fn tick(&mut self) {
+        let mut dead: Vec<String> = Vec::new();
+        for (key, entry) in self.running.iter_mut() {
+            let exited = match entry.child.as_mut() {
+                Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+                None => !process_alive(entry.pid),
+            };
+            if exited {
+                dead.push(key.clone());
+            }
+        }
+        for key in dead {
+            let Some(entry) = self.running.remove(&key) else {
+                continue;
+            };
+            let _ = fs::remove_file(self.logs.join(format!("{key}.pid")));
+            if entry.adopted || !matches!(entry.svc, Svc::PhpCgi { .. }) {
+                continue;
+            }
+            let now = Instant::now();
+            let recent = self.restarts.entry(key.clone()).or_default();
+            recent.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+            if recent.len() >= 5 {
+                continue;
+            }
+            if self.spawn_entry(entry.svc.clone(), &entry.spawn).is_ok() {
+                self.restarts.entry(key).or_default().push(now);
+            }
+        }
+    }
+
+    /// Keep services left running by a previous run; stopping them uses the pid.
+    pub fn adopt(&mut self, logs: &Path) {
+        self.logs = logs.to_path_buf();
+        let Ok(entries) = fs::read_dir(logs) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("pid") {
+                continue;
+            }
+            let Some(key) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if self.running.contains_key(key) {
+                continue;
+            }
+            let pid = fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok());
+            let Some(pid) = pid else {
+                continue;
+            };
+            if !process_alive(pid) {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            self.running.insert(
+                key.to_string(),
+                Entry {
+                    svc: svc_from_key(key),
+                    spawn: Spawn::empty(),
+                    child: None,
+                    pid,
+                    adopted: true,
+                },
+            );
+        }
+    }
+
+    /// Start all or nothing: any failure stops what this call already started.
+    pub fn start_group(&mut self, items: Vec<(Svc, Command, Vec<u16>)>) -> Result<(), String> {
+        let mut started: Vec<String> = Vec::new();
+        for (svc, cmd, ports) in items {
+            let key = svc.key();
+            if let Err(e) = self.start(svc, cmd, &ports) {
+                for key in started {
+                    self.stop(&key, None, Duration::from_secs(5));
+                }
+                return Err(e);
+            }
+            started.push(key);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        let keys: Vec<String> = self.running.keys().cloned().collect();
+        for key in keys {
+            let timeout = if key.starts_with("mysql-") {
+                Duration::from_secs(20)
+            } else {
+                Duration::from_secs(3)
+            };
+            self.stop(&key, None, timeout);
+        }
+    }
+}
+
+fn svc_from_key(key: &str) -> Svc {
+    if key == "apache" {
+        return Svc::Apache;
+    }
+    if let Some(ver) = key.strip_prefix("mysql-") {
+        return Svc::Mysql { ver: ver.to_string() };
+    }
+    if let Some(rest) = key.strip_prefix("php-") {
+        if let Some((ver, i)) = rest.rsplit_once('-') {
+            if let Ok(i) = i.parse() {
+                return Svc::PhpCgi {
+                    ver: ver.to_string(),
+                    i,
+                };
+            }
+        }
+    }
+    Svc::Apache
+}
+
+fn wait_child(child: &mut Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return true,
+            Ok(None) => {}
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_pid(pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while process_alive(pid) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+fn kill(pid: u32) {
+    let mut cmd = Command::new("taskkill");
+    let _ = run_hidden(&mut cmd)
+        .arg("/PID")
+        .arg(pid.to_string())
+        .args(["/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    let mut cmd = Command::new("tasklist");
+    let out = run_hidden(&mut cmd)
+        .arg("/FI")
+        .arg(format!("PID eq {pid}"))
+        .arg("/NH")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    matches!(out, Ok(out) if String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()))
+}
+
+#[cfg(not(windows))]
+fn process_alive(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("glint-procs-{tag}-{}", std::process::id()))
+    }
+
+    fn dummy() -> Command {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "ping", "-n", "30", "127.0.0.1"]);
+        cmd
+    }
+
+    fn busy_port() -> (TcpListener, u16) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
+    }
+
+    #[test]
+    fn port_busy_refuses() {
+        let (_listener, port) = busy_port();
+        let mut sup = Supervisor::new(temp_dir("busy"));
+        let err = sup.start(Svc::Apache, dummy(), &[port]).unwrap_err();
+        assert!(err.contains(&port.to_string()), "{err}");
+        let _ = fs::remove_dir_all(temp_dir("busy"));
+    }
+
+    #[test]
+    fn group_rollback() {
+        let (_listener, port) = busy_port();
+        let dir = temp_dir("group");
+        let mut sup = Supervisor::new(dir.clone());
+        let php = Svc::PhpCgi {
+            ver: String::from("8.3"),
+            i: 0,
+        };
+        let items = vec![
+            (php, dummy(), Vec::new()),
+            (Svc::Apache, dummy(), vec![port]),
+        ];
+        assert!(sup.start_group(items).is_err());
+        assert!(!sup.is_running("php-8.3-0"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn adopt_live_pid() {
+        let dir = temp_dir("adopt");
+        fs::create_dir_all(&dir).unwrap();
+        let mut child = dummy().spawn().unwrap();
+        fs::write(dir.join("x.pid"), child.id().to_string()).unwrap();
+        let mut sup = Supervisor::new(dir.clone());
+        sup.adopt(&dir);
+        assert!(sup.is_running("x"));
+        sup.stop("x", None, Duration::from_millis(100));
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(dir);
+    }
+}

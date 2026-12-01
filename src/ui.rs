@@ -1,5 +1,6 @@
 mod ai;
 mod api;
+pub(crate) mod env;
 mod config;
 mod files;
 mod icons;
@@ -33,16 +34,20 @@ enum Page {
     Services,
     Ai,
     Api,
+    Environment,
+    Sites,
     Settings,
 }
 
 impl Page {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::Dashboard,
         Self::Files,
         Self::Database,
         Self::Terminal,
         Self::Services,
+        Self::Environment,
+        Self::Sites,
         Self::Ai,
         Self::Api,
         Self::Settings,
@@ -57,6 +62,8 @@ impl Page {
             Self::Services => "Services",
             Self::Ai => "AI & MCP",
             Self::Api => "API Client",
+            Self::Environment => "Environment",
+            Self::Sites => "Sites",
             Self::Settings => "Settings",
         }
     }
@@ -70,6 +77,8 @@ impl Page {
             Self::Services => "Service definitions, processes and listening ports",
             Self::Ai => "Coding clients and MCP configuration inventory",
             Self::Api => "Send HTTP requests with curl and inspect responses",
+            Self::Environment => "Download and run PHP, Apache and MySQL",
+            Self::Sites => "Local *.test sites and their PHP versions",
             Self::Settings => "Appearance, behaviour and integrations",
         }
     }
@@ -83,6 +92,8 @@ impl Page {
             Self::Services => Icon::Server,
             Self::Ai => Icon::Cpu,
             Self::Api => Icon::Send,
+            Self::Environment => Icon::Server,
+            Self::Sites => Icon::Link,
             Self::Settings => Icon::Settings,
         }
     }
@@ -92,6 +103,7 @@ impl Page {
             Self::Dashboard => "GENERAL",
             Self::Files | Self::Database | Self::Terminal | Self::Services => "WORKSPACE",
             Self::Ai | Self::Api => "TOOLING",
+            Self::Environment | Self::Sites => "STACK",
             Self::Settings => "SYSTEM",
         }
     }
@@ -108,6 +120,7 @@ struct App {
     projects: Projects,
     ai: AiState,
     api: ApiState,
+    env: env::EnvState,
     dbx_launched: bool,
     dbx_error: Option<String>,
 }
@@ -138,6 +151,7 @@ impl App {
         let projects = Projects::new(&settings.start_dir);
         let ai = AiState::scan();
         let (mut services, service_warning) = ServiceManager::load();
+        let env = env::EnvState::load(&settings);
         let (_, autostart_error) = services.start_autostart();
         let first_warning = service_warning.or(autostart_error).or(warning);
         Self {
@@ -151,6 +165,7 @@ impl App {
             projects,
             ai,
             api: ApiState::new(),
+            env,
             dbx_launched: false,
             dbx_error: None,
         }
@@ -400,6 +415,8 @@ impl App {
                                 Page::Services => self.services_page(ui),
                                 Page::Ai => self.ai_page(ui),
                                 Page::Api => self.api_page(ui),
+                                Page::Environment => self.env.show_environment(ui, &p, &mut self.settings),
+                                Page::Sites => self.env.show_sites(ui, &p),
                                 Page::Settings => self.settings_page(ui),
                                 Page::Files => {}
                             }
@@ -452,6 +469,7 @@ impl eframe::App for App {
             self.open_dbx(&ctx);
         }
         self.services.tick(&ctx, self.page == Page::Services);
+        self.env.tick(&ctx);
         self.api.poll(&ctx);
         self.global_keys(&ctx);
         if let Some(path) = self.files.take_open() {

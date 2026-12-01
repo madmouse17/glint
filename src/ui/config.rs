@@ -57,6 +57,12 @@ pub struct Settings {
     pub ascending: bool,
     pub row_height: f32,
     pub dbx_path: String,
+    pub env_root: String,
+    pub apache_http: u16,
+    pub apache_https: u16,
+    pub mysql_port: u16,
+    pub php_port_base: u16,
+    pub env_autostart: bool,
 }
 
 impl Default for Settings {
@@ -73,6 +79,12 @@ impl Default for Settings {
             ascending: true,
             row_height: 32.0,
             dbx_path: String::new(),
+            env_root: String::new(),
+            apache_http: 8080,
+            apache_https: 8443,
+            mysql_port: 3307,
+            php_port_base: 9100,
+            env_autostart: false,
         }
     }
 }
@@ -92,6 +104,12 @@ impl Settings {
             }
         };
 
+        settings.apply(&text);
+        (settings, None)
+    }
+
+    fn apply(&mut self, text: &str) {
+        let settings = self;
         for (line_no, line) in text.lines().enumerate() {
             let line = line.trim_end_matches('\r');
             if line.is_empty() || line.starts_with('#') {
@@ -139,12 +157,33 @@ impl Settings {
                     }
                 }
                 "dbx_path" => settings.dbx_path = value,
+                "env_root" => settings.env_root = value,
+                "apache_http" => {
+                    if let Ok(n) = value.parse() {
+                        settings.apache_http = n;
+                    }
+                }
+                "apache_https" => {
+                    if let Ok(n) = value.parse() {
+                        settings.apache_https = n;
+                    }
+                }
+                "mysql_port" => {
+                    if let Ok(n) = value.parse() {
+                        settings.mysql_port = n;
+                    }
+                }
+                "php_port_base" => {
+                    if let Ok(n) = value.parse() {
+                        settings.php_port_base = n;
+                    }
+                }
+                "env_autostart" => settings.env_autostart = value != "0",
                 _ => {
                     let _ = line_no;
                 }
             }
         }
-        (settings, None)
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -153,6 +192,16 @@ impl Settings {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Could not create {}: {}", parent.display(), err_text(&e)))?;
         }
+        let out = self.to_text();
+
+        let tmp = path.with_extension("conf.tmp");
+        fs::write(&tmp, out)
+            .map_err(|e| format!("Could not write {}: {}", tmp.display(), err_text(&e)))?;
+        fs::rename(&tmp, &path)
+            .map_err(|e| format!("Could not replace {}: {}", path.display(), err_text(&e)))
+    }
+
+    fn to_text(&self) -> String {
         let mut out = String::from("# glint config v1\n");
         out.push_str(&format!("dark\t{}\n", u8::from(self.dark)));
         out.push_str(&format!("accent\t{}\n", self.accent));
@@ -165,12 +214,13 @@ impl Settings {
         out.push_str(&format!("ascending\t{}\n", u8::from(self.ascending)));
         out.push_str(&format!("row_height\t{}\n", self.row_height));
         out.push_str(&format!("dbx_path\t{}\n", escape(&self.dbx_path)));
-
-        let tmp = path.with_extension("conf.tmp");
-        fs::write(&tmp, out)
-            .map_err(|e| format!("Could not write {}: {}", tmp.display(), err_text(&e)))?;
-        fs::rename(&tmp, &path)
-            .map_err(|e| format!("Could not replace {}: {}", path.display(), err_text(&e)))
+        out.push_str(&format!("env_root\t{}\n", escape(&self.env_root)));
+        out.push_str(&format!("apache_http\t{}\n", self.apache_http));
+        out.push_str(&format!("apache_https\t{}\n", self.apache_https));
+        out.push_str(&format!("mysql_port\t{}\n", self.mysql_port));
+        out.push_str(&format!("php_port_base\t{}\n", self.php_port_base));
+        out.push_str(&format!("env_autostart\t{}\n", u8::from(self.env_autostart)));
+        out
     }
 }
 
@@ -279,4 +329,29 @@ pub(crate) fn unescape(value: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_settings_roundtrip() {
+        let mut settings = Settings::default();
+        settings.mysql_port = 3307;
+        settings.php_port_base = 9100;
+        settings.env_root = String::new();
+        settings.apache_http = 8080;
+        settings.apache_https = 8443;
+        settings.env_autostart = true;
+        let text = settings.to_text();
+        let mut parsed = Settings::default();
+        parsed.apply(&text);
+        assert_eq!(parsed.mysql_port, 3307);
+        assert_eq!(parsed.php_port_base, 9100);
+        assert_eq!(parsed.env_root, "");
+        assert_eq!(parsed.apache_http, 8080);
+        assert_eq!(parsed.apache_https, 8443);
+        assert!(parsed.env_autostart);
+    }
 }

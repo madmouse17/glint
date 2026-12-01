@@ -55,15 +55,29 @@ fn main() -> ExitCode {
     #[cfg(feature = "gui")]
     {
         let mut args = env::args_os().skip(1);
-        if args.next().as_deref() == Some(std::ffi::OsStr::new("--ui")) {
-            let start = args.next().map(PathBuf::from);
-            return match ui::run(start) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("{}: ui: {}", *PROG, e);
-                    ExitCode::from(2)
-                }
-            };
+        match args.next().as_deref() {
+            Some(flag) if flag == std::ffi::OsStr::new("--apply-hosts") => {
+                return match args.next() {
+                    Some(file) => {
+                        ExitCode::from(ui::env::hosts::apply_from_file(Path::new(&file)) as u8)
+                    }
+                    None => {
+                        eprintln!("{}: --apply-hosts needs a file", *PROG);
+                        ExitCode::from(2)
+                    }
+                };
+            }
+            Some(flag) if flag == std::ffi::OsStr::new("--ui") => {
+                let start = args.next().map(PathBuf::from);
+                return match ui::run(start) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("{}: ui: {}", *PROG, e);
+                        ExitCode::from(2)
+                    }
+                };
+            }
+            _ => {}
         }
     }
 
