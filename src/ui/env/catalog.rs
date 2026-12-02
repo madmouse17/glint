@@ -850,7 +850,7 @@ mod tests {
     #[test]
     fn typed_versions() {
         let rel = typed(Kind::Mysql, "8.0.40").unwrap();
-        assert_eq!(rel.url, "https://dev.mysql.com/get/Downloads/MySQL-8.0/mysql-8.0.40-winx64.zip");
+        assert_eq!(rel.url, "https://cdn.mysql.com/Downloads/MySQL-8.0/mysql-8.0.40-winx64.zip");
         assert_eq!(rel.mirrors, ["https://cdn.mysql.com/archives/mysql-8.0/mysql-8.0.40-winx64.zip"]);
         assert_eq!(typed(Kind::Nginx, "1.26.3").unwrap().tags, ["stable"]);
         assert!(typed(Kind::Nginx, "1.26/../x").is_none());

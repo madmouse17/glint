@@ -733,10 +733,10 @@ pub static ENGINES: &[Engine] = &[
                     "windows",
                     "x86_64",
                     Index::None,
-                    "https://dev.mysql.com/get/Downloads/MySQL-{mm}/mysql-{v}-winx64.zip",
+                    "https://cdn.mysql.com/Downloads/MySQL-{mm}/mysql-{v}-winx64.zip",
                     &[
-                        pin("8.4.13.1", "https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-8.4.13.1-winx64.zip", None),
-                        pin("8.4.3", "https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-8.4.3-winx64.zip", None),
+                        pin("8.4.13.1", "https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.13.1-winx64.zip", None),
+                        pin("8.4.3", "https://cdn.mysql.com/archives/mysql-8.4/mysql-8.4.3-winx64.zip", None),
                     ],
                 )
             },
@@ -746,10 +746,10 @@ pub static ENGINES: &[Engine] = &[
                     "linux",
                     "x86_64",
                     Index::None,
-                    "https://dev.mysql.com/get/Downloads/MySQL-{mm}/mysql-{v}-linux-glibc2.28-x86_64-minimal.tar.xz",
+                    "https://cdn.mysql.com/Downloads/MySQL-{mm}/mysql-{v}-linux-glibc2.28-x86_64-minimal.tar.xz",
                     &[pin(
                         "8.4.13.1",
-                        "https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-8.4.13.1-linux-glibc2.28-x86_64-minimal.tar.xz",
+                        "https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.13.1-linux-glibc2.28-x86_64-minimal.tar.xz",
                         Some("88a70ec3dd9b55a79c0767b352022de95ff9b6ba7db439b6a7577544b4dce160"),
                     )],
                 )
@@ -760,16 +760,16 @@ pub static ENGINES: &[Engine] = &[
                     "linux",
                     "aarch64",
                     Index::None,
-                    "https://dev.mysql.com/get/Downloads/MySQL-{mm}/mysql-{v}-linux-glibc2.28-aarch64.tar.xz",
-                    &[pin("8.4.13.1", "https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-8.4.13.1-linux-glibc2.28-aarch64.tar.xz", None)],
+                    "https://cdn.mysql.com/Downloads/MySQL-{mm}/mysql-{v}-linux-glibc2.28-aarch64.tar.xz",
+                    &[pin("8.4.13.1", "https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.13.1-linux-glibc2.28-aarch64.tar.xz", None)],
                 )
             },
             src(
                 "macos",
                 "aarch64",
                 Index::None,
-                "https://dev.mysql.com/get/Downloads/MySQL-{mm}/mysql-{v}-macos15-arm64.tar.gz",
-                &[pin("8.4.13.1", "https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-8.4.13.1-macos15-arm64.tar.gz", None)],
+                "https://cdn.mysql.com/Downloads/MySQL-{mm}/mysql-{v}-macos15-arm64.tar.gz",
+                &[pin("8.4.13.1", "https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.13.1-macos15-arm64.tar.gz", None)],
             ),
             Source {
                 note: "Intel Mac builds stop at 8.4.11",
