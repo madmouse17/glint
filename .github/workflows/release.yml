@@ -87,6 +87,7 @@ jobs:
           Copy-Item target/${{ matrix.target }}/release/glint.exe stage/glint.exe
           Copy-Item assets/fonts/OFL.txt stage/OFL-Nunito.txt
           Copy-Item CHANGELOG.md stage/CHANGELOG.md
+          Copy-Item LICENSE stage/LICENSE.txt
           Compress-Archive -Path stage/* -DestinationPath "dist/$name"
           $hash = (Get-FileHash -Algorithm SHA256 "dist/$name").Hash.ToLowerInvariant()
           [IO.File]::WriteAllText("$PWD/dist/$name.sha256", "$hash *$name`n")
@@ -103,7 +104,8 @@ jobs:
           chmod 755 stage/glint
           cp assets/fonts/OFL.txt stage/OFL-Nunito.txt
           cp CHANGELOG.md stage/CHANGELOG.md
-          (cd stage && zip -X -q "../dist/$name" glint OFL-Nunito.txt CHANGELOG.md)
+          cp LICENSE stage/LICENSE.txt
+          (cd stage && zip -X -q "../dist/$name" glint OFL-Nunito.txt CHANGELOG.md LICENSE.txt)
           zipinfo "dist/$name"
           zipinfo "dist/$name" glint | grep -q '^-rwxr-xr-x' || { echo "::error::glint lost its executable bit"; exit 1; }
           if command -v sha256sum >/dev/null; then

@@ -24,7 +24,7 @@ All notable changes to glint. Versions follow [Semantic Versioning](https://semv
   launch says where.
 - **Builds for Linux (x64, arm64) and macOS (Apple Silicon, Intel)** are
   attached to each release from now on, and the in-app update finds them.
-- README.
+- README, and glint is now licensed under GPL-3.0-or-later (`LICENSE`).
 
 ### Fixed
 - An open window no longer starts a second copy of a site process started

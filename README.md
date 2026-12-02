@@ -183,5 +183,6 @@ to build; the CI installs the usual X11/Wayland/GL ones anyway (see
 
 ## License
 
-License: not yet chosen. The bundled Nunito font is under the SIL Open Font License
+glint is free software under the GNU General Public License, version 3 or any later
+version (`GPL-3.0-or-later`, see `LICENSE`). The bundled Nunito font is under the SIL Open Font License
 (`assets/fonts/OFL.txt`, shipped as `OFL-Nunito.txt`).
