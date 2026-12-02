@@ -1,1 +1,8 @@
 /target
+
+.build.log
+realphp.log
+.omp/
+dist/
+.claude/
+*.bak

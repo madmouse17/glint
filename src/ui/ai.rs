@@ -218,37 +218,25 @@ fn client_row(ui: &mut Ui, client: &Client, p: &Palette) {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
     if response.hovered() {
-        ui.painter().rect_filled(rect, egui::CornerRadius::same(6), p.hover);
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(10), p.hover);
     }
     let found = client.path.is_some();
-    let color = if found { p.success } else { p.faint };
-    ui.painter().circle_filled(
-        egui::pos2(rect.left() + 10.0, rect.center().y),
-        3.0,
-        color,
-    );
     ui.painter().text(
-        egui::pos2(rect.left() + 22.0, rect.center().y),
+        egui::pos2(rect.left() + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
         client.label,
-        FontId::proportional(12.0),
+        super::theme::bold(12.5),
         p.text,
     );
-    let status = if found { "Available" } else { "Not installed" };
-    ui.painter().text(
-        egui::pos2(rect.right() - 10.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        status,
-        FontId::proportional(10.5),
-        color,
-    );
+    let (status, fill) = if found { ("Available", p.success_fill) } else { ("Not installed", p.idle_fill) };
+    super::paint_badge(ui.painter(), egui::pos2(rect.right() - 6.0, rect.center().y), status, fill, p);
     if let Some(path) = &client.path {
-        let mid = rect.center().x + 70.0;
+        let mid = rect.left() + 190.0;
         let clipped = ui.painter().layout(
             path.display().to_string(),
             FontId::monospace(9.5),
             p.faint,
-            (rect.width() * 0.42).max(60.0),
+            (rect.right() - mid - 110.0).max(60.0),
         );
         ui.painter().galley(
             egui::pos2(mid, rect.center().y - clipped.size().y / 2.0),
@@ -256,7 +244,7 @@ fn client_row(ui: &mut Ui, client: &Client, p: &Palette) {
             p.faint,
         );
     } else {
-        let mid = rect.center().x + 70.0;
+        let mid = rect.left() + 190.0;
         ui.painter().text(
             egui::pos2(mid, rect.center().y),
             Align2::LEFT_CENTER,
@@ -272,7 +260,7 @@ fn mcp_row(ui: &mut Ui, mcp: &McpFile, p: &Palette) -> bool {
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
     if response.hovered() {
         ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(6), p.hover);
+            .rect_filled(rect, egui::CornerRadius::same(10), p.hover);
     }
     icons::paint(
         ui.painter(),
@@ -281,7 +269,7 @@ fn mcp_row(ui: &mut Ui, mcp: &McpFile, p: &Palette) -> bool {
             Vec2::splat(14.0),
         ),
         Icon::Settings,
-        if mcp.found { p.accent } else { p.faint },
+        if mcp.found { p.accent_text } else { p.faint },
         1.35,
     );
     ui.painter().text(

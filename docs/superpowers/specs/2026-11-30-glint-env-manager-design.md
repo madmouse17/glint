@@ -14,7 +14,7 @@ versi PHP-nya, dan tiap versi PHP punya `php.ini` dan ekstensi sendiri yang bisa
 
 Stack yang benar-benar dipakai pengguna lewat FlyEnv (`C:\Program Files\FlyEnv-Data\app`):
 Apache 2.4.68, PHP 7.4.33 dan 8.3.32, MySQL 8.1.0, Composer 2.10, dan mkcert. Ada 2 vhost
-(`tisera-pembeli.test`, dll.), masing-masing dengan HTTP dan HTTPS.
+(`proyek-a.test`, dll.), masing-masing dengan HTTP dan HTTPS.
 
 ## Tujuan (versi pertama)
 
@@ -35,7 +35,7 @@ Apache 2.4.68, PHP 7.4.33 dan 8.3.32, MySQL 8.1.0, Composer 2.10, dan mkcert. Ad
    pengguna saat itu, tidak disimpan) → `mysqldump` dari server lama (FlyEnv/Laragon yang
    masih jalan) → import ke MySQL glint, per database yang dicentang.
 7. **Port bisa diatur** (pengguna memilih glint jalan bersamaan FlyEnv/Laragon): default
-   Apache `8080`/`8443`, MySQL `3307`, FastCGI PHP `9100 + (major*10+minor)*10 + i` (pool 4 proses; 8.3 → 9930–9933). Bisa diganti ke 80/443/3306
+   Apache `8080`/`8443`, MySQL `3306`, FastCGI PHP `9100 + (major*10+minor)*10 + i` (pool 4 proses; 8.3 → 9930–9933). Bisa diganti ke 80/443
    di Settings setelah FlyEnv/Laragon dimatikan.
 8. **Impor dari sistem lain, terutama Laragon** (lihat bagian *Impor*): satu wizard yang
    mendeteksi Laragon/FlyEnv, lalu memindahkan situs, ekstensi PHP, dan database ke glint.
@@ -61,7 +61,7 @@ Apache 2.4.68, PHP 7.4.33 dan 8.3.32, MySQL 8.1.0, Composer 2.10, dan mkcert. Ad
 ## Anti-tujuan (gagal walau "jalan")
 
 - Proyek yang memakai `.htaccess` berperilaku beda dari di Laragon/FlyEnv. Ada 31 dari 57
-  proyek di `www` yang memakai `.htaccess`, contohnya `tisera-financing` dengan 121 baris.
+  proyek di `www` yang memakai `.htaccess`, contohnya `proyek-b` dengan 121 baris.
 - Data MySQL rusak karena proses dimatikan paksa.
 - Halaman yang memanggil beberapa AJAX sekaligus jadi lambat karena PHP melayani satu
   request per waktu.
@@ -163,7 +163,7 @@ MySQL dan datadir bisa besar.
    sumber resmi, men-download ke `downloads\`, mengekstrak ke `apps\`, lalu menyiapkan
    `php.ini` dari `php.ini-development` dengan `extension_dir="ext"` dan ekstensi umum.
    MySQL: `mysqld --initialize-insecure --datadir=...` lalu bind `127.0.0.1`.
-2. **Tambah situs**: halaman Situs → host `tisera-pembeli.test`, folder, PHP 8.3, HTTPS on
+2. **Tambah situs**: halaman Situs → host `proyek-a.test`, folder, PHP 8.3, HTTPS on
    → glint menulis vhost conf, membuat sertifikat dengan mkcert, menambah entri `hosts`
    (dengan elevasi, lihat di bawah), lalu me-reload Apache.
 3. **Start**: menyalakan PHP-CGI untuk versi yang dipakai situs aktif, lalu Apache dan MySQL.
@@ -229,7 +229,7 @@ Glint hanya mengelola blok bertanda:
 
 ```
 # glint-begin
-127.0.0.1 tisera-pembeli.test
+127.0.0.1 proyek-a.test
 # glint-end
 ```
 
@@ -246,8 +246,8 @@ Dua halaman baru di sidebar, mengikuti gaya kartu dan tabel yang sudah ada:
 ```
 Environment                                   Sites
 ┌ PHP ─────────────────────────────┐          ┌──────────────────────────────────────┐
-│ 8.3.32  ● running :9083  [ini][ext][stop] │ │ tisera-pembeli.test  PHP 8.3  HTTPS ● │
-│ 7.4.33  ○ stopped        [ini][ext][start]│ │ D:\laragon\www\tisera-pembeli         │
+│ 8.3.32  ● running :9083  [ini][ext][stop] │ │ proyek-a.test  PHP 8.3  HTTPS ● │
+│ 7.4.33  ○ stopped        [ini][ext][start]│ │ D:\laragon\www\proyek-a         │
 │ [+ Install version ▾]                     │ │ [open] [edit] [terminal] [delete]     │
 ├ Apache 2.4.68  ● :80 :443  [conf][log]    │ ├──────────────────────────────────────┤
 ├ MySQL 8.1.0    ● :3306     [log][stop]    │ │ [+ Add site]                          │
@@ -273,3 +273,93 @@ Halaman Services yang ada tetap dipakai untuk perintah bebas (Redis, Mailpit, `n
 - Pengujian: unit test untuk parser vhost Laragon (kedua bentuk) dan FlyEnv, pemetaan
   port FastCGI → versi PHP, dan penyalinan `extension=`; untuk generator config, parser/penulis blok `hosts`, dan parser
   `php.ini`; smoke test manual untuk pasang → situs → buka di browser.
+
+## Tambahan 2026-12-01 (permintaan pengguna)
+
+Permintaan: "buat sedinamis dan sepowerfull mungkin" — port bisa diatur, engine bisa
+di-upgrade (termasuk upload arsip dari UI), pilih tool/versi yang aktif, DBX bawaan seperti
+HeidiSQL di Laragon, MySQL di port **3306**, UI bergaya kartun.
+
+1. **Port**: Apache HTTP/HTTPS, MySQL (default 3306), basis FastCGI PHP bisa diubah dari
+   halaman Environment (bukan hanya Settings). Validasi 1–65535, tidak boleh bentrok satu
+   sama lain. Menyimpan port menulis ulang config Apache/`my-<ver>.ini`/cnf shutdown dan
+   menawarkan restart layanan yang terdampak.
+2. **Upgrade dan upload**: selain download dari katalog, setiap jenis engine bisa dipasang
+   dari arsip lokal — drag & drop file ke jendela glint, atau tombol "Install from file…"
+   (dialog Windows lewat PowerShell `OpenFileDialog`, tanpa crate baru). Jenis dan versi
+   ditebak dari nama file (`php-8.4.1-nts-Win32-vs17-x64.zip`, `httpd-2.4.x-…-Win64-VS18.zip`,
+   `mysql-8.4.x-winx64.zip`, `DBX_0.6.x_x64-portable.zip`, `composer.phar`,
+   `mkcert-v…-windows-amd64.exe`); kalau tidak bisa ditebak, pengguna memilih jenis dan
+   mengetik versi. Pemasangan memakai jalur ekstrak yang sama (`.partial` → rename).
+   Upgrade MySQL ke versi baru memakai datadir baru + fitur impor database dari versi lama.
+3. **Versi aktif dan komponen aktif**: tiap jenis punya satu versi **aktif** (disimpan di
+   `config.conf`, `active_<kind>`): Apache aktif yang dijalankan, MySQL aktif yang ikut
+   "Start stack", PHP aktif = default untuk situs baru, terminal, dan Composer, DBX aktif
+   yang dibuka halaman Database. Komponen stack bisa dicentang aktif/non-aktif seperti
+   Laragon (Apache, MySQL); PHP-CGI ikut otomatis sesuai situs.
+4. **DBX bawaan**: `Kind::Dbx`, sumber `https://github.com/t8y2/dbx/releases` aset
+   `DBX_<ver>_x64-portable.zip` (versi terbaru dari GitHub API `releases/latest`, dengan
+   versi tetap 0.6.76 sebagai cadangan). Halaman Database meluncurkan DBX aktif milik glint;
+   tidak lagi mencari `dbx` di sistem. Data koneksi DBX tidak boleh hilang saat upgrade
+   (bawa folder data portable ke versi baru, atau arahkan ke satu folder data bersama).
+
+## Tambahan 2026-12-01 (b): stack selengkap mungkin, tiga OS, API client
+
+Permintaan pengguna: stack/environment selengkap mungkin; semua fitur harus jalan di
+Windows, Linux, dan macOS; halaman Files dihapus; API client memakai Hurl; shim + PATH.
+Ini membatalkan daftar "Bukan tujuan" versi pertama untuk engine tambahan.
+
+**Engine didefinisikan sebagai data** (satu tabel: jenis, sumber rilis per OS/arsitektur,
+cara menemukan executable, port default, perintah start/stop, apakah boleh multi-versi),
+supaya menambah engine tidak menambah cabang kode di UI.
+
+Urutan pengerjaan (tiap gelombang harus teruji nyata sebelum lanjut):
+
+1. Gelombang 1 (inti, sedang dikerjakan): Apache, PHP, MySQL, Composer, mkcert, DBX, Hurl.
+2. Gelombang 2 (layanan yang sudah dipakai pengguna di Laragon): Nginx (pilihan web server
+   per situs; `.htaccess` tetap hanya di Apache), MariaDB, Redis, Memcached, Mailpit,
+   Node.js (multi-versi, masuk shim).
+3. Gelombang 3: PostgreSQL, MongoDB, Adminer (satu file PHP, dilayani stack sendiri),
+   tunnel (cloudflared), ekstensi PHP tambahan (Xdebug dkk. dari PECL untuk Windows).
+4. Gelombang 4: runtime lain (Python, Bun, Go) bila masih diinginkan.
+
+Setiap engine: versi aktif, port bisa diatur, autostart per engine, log, pasang dari file,
+shim CLI. Engine tanpa rilis resmi untuk suatu OS memakai sumber alternatif yang dicatat di
+`2026-12-01-glint-linux-macos-engines.md`, atau ditandai "tidak tersedia di OS ini" di UI.
+
+## Tambahan 2026-12-01 (c): gelombang A dari riset referensi
+
+Sumber: `2026-12-01-glint-feature-references.md`. Dikerjakan setelah gelombang 2 engine:
+Doctor page (+ blokir `.env` di vhost), deteksi framework untuk document root, alat database
+(buat DB/user, impor/ekspor, snapshot), proses per situs, penampil log Laravel/CI, tray +
+mode latar belakang.
+
+Keputusan pengguna (2026-12-01): **mulai saat login** tersedia sebagai pilihan di Settings,
+**mati secara default**. Ini mengganti butir "Bukan tujuan: start otomatis saat Windows
+login" di versi pertama. Glint tidak pernah mendaftarkan dirinya ke startup tanpa pengguna
+menyalakan pilihan itu.
+
+## Tambahan 2026-12-01 (d): versioning, release, tombol update
+
+- Semver di `Cargo.toml`, `CHANGELOG.md`, tag git `v<versi>`. Aset release per OS:
+  `glint-<versi>-windows-x64.zip` + `.sha256` (Linux/macOS menyusul dengan nama sepola).
+- **Tombol update** (Settings → About, dan lencana "Update available" di sidebar): cek
+  `https://api.github.com/repos/madmouse17/glint/releases/latest` hanya saat diklik atau
+  sekali sehari bila pengguna menyalakan "Check for updates" (default mati: tidak ada
+  panggilan jaringan tanpa izin). Bandingkan semver dengan versi berjalan, tampilkan
+  catatan rilis, lalu atas klik "Update": hentikan stack dengan rapi → download zip →
+  verifikasi SHA256 dari aset `.sha256` → ganti `glint.exe` (rename exe berjalan ke
+  `glint.old.exe`, taruh yang baru, hapus `.old` saat start berikutnya) → restart.
+  Gagal di langkah mana pun = exe lama tetap utuh. Data pengguna di `%APPDATA%\glint` dan
+  `%LOCALAPPDATA%\glint` tidak disentuh.
+- Engine juga mendapat lencana "update available" per seri (patch baru), dipasang hanya
+  atas klik.
+
+Revisi (permintaan pengguna): Settings → Updates punya dua mode.
+- **Manual** (default): cek hanya saat tombol "Check for updates" diklik.
+- **Otomatis**: setiap glint dibuka, cek di thread latar belakang (tidak menahan jendela,
+  timeout 10 detik, gagal = diam). Bila ada versi baru: lencana di sidebar + toast; download
+  dan pemasangan tetap menunggu klik "Update" karena pemasangan menghentikan stack.
+  Pilihan tambahan "Download otomatis" menyiapkan zip terverifikasi sehingga klik "Update"
+  tinggal ganti exe dan restart. Tersedia "Lewati versi ini".
+Menggantikan butir "cek sekali sehari" di atas.

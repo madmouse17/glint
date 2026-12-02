@@ -11,6 +11,8 @@ pub enum Svc {
     PhpCgi { ver: String, i: u8 },
     Apache,
     Mysql { ver: String },
+    /// Any other engine-table service; the key is the whole identity.
+    Named(String),
 }
 
 impl Svc {
@@ -19,6 +21,7 @@ impl Svc {
             Svc::PhpCgi { ver, i } => format!("php-{ver}-{i}"),
             Svc::Apache => String::from("apache"),
             Svc::Mysql { ver } => format!("mysql-{ver}"),
+            Svc::Named(key) => key.clone(),
         }
     }
 }
@@ -282,7 +285,7 @@ impl Drop for Supervisor {
     fn drop(&mut self) {
         let keys: Vec<String> = self.running.keys().cloned().collect();
         for key in keys {
-            let timeout = if key.starts_with("mysql-") {
+            let timeout = if key.starts_with("mysql-") || key.starts_with("mariadb-") {
                 Duration::from_secs(20)
             } else {
                 Duration::from_secs(3)
@@ -309,7 +312,7 @@ fn svc_from_key(key: &str) -> Svc {
             }
         }
     }
-    Svc::Apache
+    Svc::Named(key.to_string())
 }
 
 fn wait_child(child: &mut Child, timeout: Duration) -> bool {

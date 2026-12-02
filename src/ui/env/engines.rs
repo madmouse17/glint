@@ -1,0 +1,1273 @@
+//! Every engine glint can install, as one table. The Environment page, the Ports card,
+//! stack start/stop, shims, the detail view and file-name inference all iterate it, so a
+//! new engine is a new row here and (for a new kind of lifecycle) one `Run` variant.
+
+use std::path::{Path, PathBuf};
+
+use super::paths::Kind;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    Web,
+    Php,
+    Database,
+    Cache,
+    Mail,
+    Runtime,
+    Tool,
+}
+
+impl Group {
+    pub const ALL: [Self; 7] = [Self::Web, Self::Php, Self::Database, Self::Cache, Self::Mail, Self::Runtime, Self::Tool];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Web => "Web servers",
+            Self::Php => "PHP",
+            Self::Database => "Databases",
+            Self::Cache => "Cache & queues",
+            Self::Mail => "Mail",
+            Self::Runtime => "Runtimes & SDKs",
+            Self::Tool => "Tools",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trust {
+    /// Built and published by the project itself.
+    Official,
+    /// A maintained third-party build; the UI says so.
+    Community,
+}
+
+/// A release known without the network (the fallback when an index cannot be read).
+pub struct Pin {
+    pub version: &'static str,
+    pub url: &'static str,
+    pub sha256: Option<&'static str>,
+}
+
+/// Where the full version list comes from.
+pub enum Index {
+    /// No index: pinned releases, a typed version (when `Source::url` is set) or a local file.
+    None,
+    /// `releases.json` of windows.php.net plus its `archives/` listing.
+    PhpWindows,
+    /// GitHub releases; `tag` maps a version to its tag, e.g. `v{v}`.
+    Github { repo: &'static str, tag: &'static str },
+    /// `https://nodejs.org/dist/index.json`; `files` is the entry that must be listed.
+    Node { files: &'static str },
+    /// Any page or JSON text: every `prefix<middle>suffix` whose middle starts with a version
+    /// and contains `must`. `{m}` in `Source::url` is the middle.
+    Scan { url: &'static str, prefix: &'static str, suffix: &'static str, must: &'static str },
+    /// MariaDB downloads REST API (majors, then the releases of each supported major).
+    Mariadb { file_suffix: &'static str },
+    /// `https://go.dev/dl/?mode=json&include=all`.
+    Go { os: &'static str, arch: &'static str },
+    /// A JSON object holding an array of version strings (NuGet flat container).
+    JsonList { url: &'static str, key: &'static str },
+    /// Flutter's `releases_<os>.json`: stable-channel archives with their sha256.
+    Flutter { url: &'static str },
+    /// Eclipse Temurin through api.adoptium.net: every GA build of every feature release.
+    Temurin { os: &'static str, arch: &'static str },
+}
+
+/// One (os, arch) build of an engine. `url` placeholders: `{v}` version, `{mm}` major.minor,
+/// `{tag}` GitHub tag, `{m}` the `Scan` middle.
+pub struct Source {
+    pub os: &'static str,
+    pub arch: &'static str,
+    pub trust: Trust,
+    pub index: Index,
+    pub url: &'static str,
+    /// Fallback URL patterns (archives of older patch releases) and extra parts.
+    pub mirrors: &'static [&'static str],
+    pub pins: &'static [Pin],
+    /// Limits worth telling the user ("community build", "needs libaio", ...).
+    pub note: &'static str,
+    /// Extra tag for a version: nginx stable/mainline.
+    pub tagger: Option<fn(&str) -> Option<&'static str>>,
+}
+
+pub struct Shim {
+    pub name: &'static str,
+    /// Path inside the install dir, `/`-separated. No extension means "the executable"
+    /// (`.exe` on Windows); an extension is kept as written (`npm.cmd`, `composer.phar`).
+    pub path: &'static str,
+    /// Run through the active version of this kind (Composer through PHP).
+    pub via: Option<Kind>,
+    /// Fixed leading arguments (`corepack pnpm ...`).
+    pub args: &'static [&'static str],
+}
+
+pub struct Port {
+    /// Settings key, e.g. `nginx_http`.
+    pub key: &'static str,
+    pub label: &'static str,
+    pub default: u16,
+}
+
+pub enum Stop {
+    /// Kill the process tree.
+    Kill,
+    /// Run a command of the same install dir (templated like `Simple::args`), then wait.
+    Cmd { exe: &'static str, args: &'static [&'static str] },
+}
+
+/// What a templated service needs to know. Placeholders: `{dir}` install dir, `{data}` its
+/// data dir, `{conf}` its config dir, `{logs}`, `{port:<key>}`.
+pub struct Ctx {
+    pub dir: PathBuf,
+    pub data: PathBuf,
+    pub conf: PathBuf,
+    pub logs: PathBuf,
+    pub ports: Vec<(&'static str, u16)>,
+}
+
+impl Ctx {
+    pub fn port(&self, key: &str) -> u16 {
+        self.ports.iter().find(|(k, _)| *k == key).map_or(0, |(_, p)| *p)
+    }
+
+    pub fn expand(&self, template: &str) -> String {
+        let mut out = template
+            .replace("{dir}", &self.dir.to_string_lossy())
+            .replace("{data}", &self.data.to_string_lossy())
+            .replace("{conf}", &self.conf.to_string_lossy())
+            .replace("{logs}", &self.logs.to_string_lossy());
+        for (key, port) in &self.ports {
+            out = out.replace(&format!("{{port:{key}}}"), &port.to_string());
+        }
+        out
+    }
+}
+
+/// A service that is one process with templated arguments.
+pub struct Simple {
+    pub exe: &'static str,
+    pub args: &'static [&'static str],
+    /// Working directory template; empty = the install dir.
+    pub cwd: &'static str,
+    /// Files glint rewrites before every start: (file name in `{conf}`, contents).
+    pub conf: Option<fn(&Ctx) -> Vec<(&'static str, String)>>,
+    /// The user's own include in `{conf}`, created once: (file name, first contents).
+    pub custom: Option<(&'static str, &'static str)>,
+    /// Runs once when `{data}` is empty (PostgreSQL `initdb`).
+    pub init: Option<(&'static str, &'static [&'static str])>,
+    pub stop: Stop,
+    /// Ports the service must be able to bind.
+    pub ports: &'static [&'static str],
+    /// `{data}` is per version (database files are not portable across versions).
+    pub data_per_version: bool,
+    /// A button that opens a URL while the service runs: (label, URL template).
+    pub open: Option<(&'static str, &'static str)>,
+    /// Offered (never applied on its own) for the active php.ini: (key, value template).
+    pub php_ini: &'static [(&'static str, &'static str)],
+}
+
+/// MySQL-compatible servers; `mysql.rs` runs both through this.
+pub struct Sql {
+    pub server: &'static str,
+    pub client: &'static str,
+    pub admin: &'static str,
+    /// Creates the data directory: (exe, args). `{ini}` and `{data}` are filled in.
+    pub init: (&'static str, &'static [&'static str]),
+    /// `<ini_stem>-<ver>.ini` next to the data dir.
+    pub ini_stem: &'static str,
+    /// Lines only this flavor understands.
+    pub ini_extra: &'static str,
+    /// Client flags for "root has no password yet".
+    pub client_nopw: &'static [&'static str],
+    /// Server args that validate the ini without starting.
+    pub check: &'static [&'static str],
+    pub port: &'static str,
+}
+
+pub enum Run {
+    /// A tool: nothing to start.
+    None,
+    /// php-cgi pools, started for the PHP versions the sites use.
+    PhpPool,
+    Apache,
+    Nginx,
+    Sql(&'static Sql),
+    Simple(&'static Simple),
+}
+
+pub struct Engine {
+    pub kind: Kind,
+    pub slug: &'static str,
+    pub label: &'static str,
+    pub hint: &'static str,
+    pub group: Group,
+    /// `apps\<slug>-<ver>` when true, else one unversioned `apps\<slug>`.
+    pub versioned: bool,
+    /// Several versions may be installed side by side with one of them active.
+    pub multi: bool,
+    /// How many version parts make a series in the picker (Node: 1, most: 2).
+    pub series_parts: usize,
+    /// Name a non-archive download gets inside the install dir.
+    pub single: &'static str,
+    /// The main executable, like `Shim::path`.
+    pub exe: &'static str,
+    /// Local archive names: (lowercase prefix before the version, extension).
+    pub files: &'static [(&'static str, &'static str)],
+    pub shims: &'static [Shim],
+    pub ports: &'static [Port],
+    pub run: Run,
+    pub sources: &'static [Source],
+    /// Runs after extraction (php.ini, composer.bat).
+    pub post: Option<fn(&Path) -> Result<(), String>>,
+    /// Shown in the catalogue row when the engine cannot be run as a service yet.
+    pub note: &'static str,
+    /// Environment variables that point into the active install dir: (name, path inside
+    /// it, empty = the dir itself, `{root}/x` = shared under the env root). Shims and the
+    /// glint Terminal set them.
+    pub env: &'static [(&'static str, &'static str)],
+}
+
+impl Engine {
+    pub fn source_for(&self, os: &str, arch: &str) -> Option<&'static Source> {
+        self.sources.iter().find(|s| s.os == os && (s.arch == arch || s.arch == "any"))
+    }
+
+    /// The build for the machine glint runs on; `None` shows "Not available on this OS yet".
+    pub fn source(&self) -> Option<&'static Source> {
+        self.source_for(std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    /// The key of the "joins the stack" setting; PHP pools follow the sites instead.
+    pub fn toggle(&self) -> Option<&'static str> {
+        match self.run {
+            Run::None | Run::PhpPool => None,
+            _ => Some(self.slug),
+        }
+    }
+
+    pub fn series(&self, version: &str) -> String {
+        version.split('.').take(self.series_parts).collect::<Vec<_>>().join(".")
+    }
+}
+
+/// `bin/mysql` -> `<dir>\bin\mysql.exe` on Windows; a written extension is kept.
+pub fn resolve(dir: &Path, rel: &str) -> PathBuf {
+    resolve_for(dir, rel, cfg!(windows))
+}
+
+pub fn resolve_for(dir: &Path, rel: &str, windows: bool) -> PathBuf {
+    let mut path = dir.to_path_buf();
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() && !part.contains('.') && windows {
+            path.push(format!("{part}.exe"));
+        } else {
+            path.push(part);
+        }
+    }
+    path
+}
+
+pub fn get(kind: Kind) -> &'static Engine {
+    ENGINES.iter().find(|e| e.kind == kind).expect("every Kind has an engine row")
+}
+
+pub fn sql(kind: Kind) -> Option<&'static Sql> {
+    match get(kind).run {
+        Run::Sql(sql) => Some(sql),
+        _ => None,
+    }
+}
+
+pub fn simple(kind: Kind) -> Option<&'static Simple> {
+    match get(kind).run {
+        Run::Simple(simple) => Some(simple),
+        _ => None,
+    }
+}
+
+/// Every configurable port, in table order.
+pub fn ports() -> impl Iterator<Item = (&'static Engine, &'static Port)> {
+    ENGINES.iter().flat_map(|e| e.ports.iter().map(move |p| (e, p)))
+}
+
+pub fn port_default(key: &str) -> u16 {
+    ports().find(|(_, p)| p.key == key).map_or(0, |(_, p)| p.default)
+}
+
+pub const PHP_BASE: &str = "php_port_base";
+
+/// Every port is 1-65535, distinct, and outside the four-port FastCGI pool of each PHP version.
+/// `named` holds (label, port) of all ports except the FastCGI base.
+pub fn validate_ports(named: &[(String, u16)], base: u16, php: &[String]) -> Result<(), String> {
+    for (i, (name, port)) in named.iter().enumerate() {
+        if *port == 0 {
+            return Err(format!("{name} port must be 1-65535"));
+        }
+        if let Some((other, _)) = named[..i].iter().find(|(_, p)| p == port) {
+            return Err(format!("{name} and {other} both use port {port}"));
+        }
+    }
+    for ver in php {
+        let mut parts = ver.split('.');
+        let major: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let first = u32::from(base) + (major * 10 + minor) * 10;
+        if first + 3 > 65535 {
+            return Err(format!("PHP {ver} pool would pass port 65535; lower the FastCGI base"));
+        }
+        if let Some((name, port)) = named.iter().find(|(_, p)| (first..=first + 3).contains(&u32::from(*p))) {
+            return Err(format!("{name} port {port} collides with the PHP {ver} pool ({first}-{})", first + 3));
+        }
+    }
+    Ok(())
+}
+
+const fn pin(version: &'static str, url: &'static str, sha256: Option<&'static str>) -> Pin {
+    Pin { version, url, sha256 }
+}
+
+const fn src(os: &'static str, arch: &'static str, index: Index, url: &'static str, pins: &'static [Pin]) -> Source {
+    Source { os, arch, trust: Trust::Official, index, url, mirrors: &[], pins, note: "", tagger: None }
+}
+
+const fn shim(name: &'static str, path: &'static str) -> Shim {
+    Shim { name, path, via: None, args: &[] }
+}
+
+const fn port(key: &'static str, label: &'static str, default: u16) -> Port {
+    Port { key, label, default }
+}
+
+/// A row with the common defaults; the table overrides what differs.
+const fn tool(kind: Kind, slug: &'static str, label: &'static str, hint: &'static str, group: Group) -> Engine {
+    Engine {
+        kind,
+        slug,
+        label,
+        hint,
+        group,
+        versioned: true,
+        multi: true,
+        series_parts: 2,
+        single: "",
+        exe: "",
+        files: &[],
+        shims: &[],
+        ports: &[],
+        run: Run::None,
+        sources: &[],
+        post: None,
+        note: "",
+        env: &[],
+    }
+}
+
+fn nginx_branch(version: &str) -> Option<&'static str> {
+    let minor: u32 = version.split('.').nth(1)?.parse().ok()?;
+    Some(if minor % 2 == 0 { "stable" } else { "mainline" })
+}
+
+fn composer_bat(dest: &Path) -> Result<(), String> {
+    if cfg!(windows) {
+        std::fs::write(dest.join("composer.bat"), "@php \"%~dp0composer.phar\" %*\r\n")
+            .map_err(|e| format!("Could not write composer.bat: {e}"))?;
+    }
+    Ok(())
+}
+
+/// `sdkmanager` only accepts an SDK root shaped `<root>\cmdline-tools\latest\bin`; the zip
+/// unpacks to `bin` and `lib` directly.
+fn android_layout(dest: &Path) -> Result<(), String> {
+    let latest = dest.join("cmdline-tools").join("latest");
+    if latest.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&latest).map_err(|e| format!("Could not create {}: {e}", latest.display()))?;
+    let entries = std::fs::read_dir(dest).map_err(|e| format!("Could not read {}: {e}", dest.display()))?;
+    for entry in entries.flatten() {
+        if entry.file_name() == "cmdline-tools" {
+            continue;
+        }
+        let to = latest.join(entry.file_name());
+        std::fs::rename(entry.path(), &to).map_err(|e| format!("Could not move {}: {e}", entry.path().display()))?;
+    }
+    Ok(())
+}
+
+/// msys2 Redis reads `C:/...` as a relative path, so everything is relative to `{conf}`,
+/// which is also the working directory. `include` comes first: `dir` changes the working
+/// directory, and glint's bind and port must win over the custom file. The log file is named
+/// because this build does not write to the redirected stdout.
+fn redis_conf(ctx: &Ctx) -> Vec<(&'static str, String)> {
+    vec![(
+        "redis.conf",
+        format!(
+            "# Generated by glint; put your settings in custom.conf.\ninclude custom.conf\nbind 127.0.0.1\nport {}\nprotected-mode yes\nlogfile ../../logs/redis.log\ndir ../../data/redis\n",
+            ctx.port("redis_port")
+        ),
+    )]
+}
+
+static MYSQL: Sql = Sql {
+    server: "bin/mysqld",
+    client: "bin/mysql",
+    admin: "bin/mysqladmin",
+    init: ("bin/mysqld", &["--defaults-file={ini}", "--initialize-insecure", "--console"]),
+    ini_stem: "my",
+    ini_extra: "mysqlx=OFF\n",
+    client_nopw: &["--skip-password"],
+    check: &["--validate-config"],
+    port: "mysql_port",
+};
+
+static MARIADB: Sql = Sql {
+    server: "bin/mariadbd",
+    client: "bin/mariadb",
+    admin: "bin/mariadb-admin",
+    init: ("bin/mariadb-install-db", &["--datadir={data}"]),
+    ini_stem: "mariadb",
+    ini_extra: "",
+    client_nopw: &[],
+    check: &["--help", "--verbose"],
+    port: "mariadb_port",
+};
+
+static REDIS: Simple = Simple {
+    exe: "redis-server",
+    args: &["redis.conf"],
+    cwd: "{conf}",
+    conf: Some(redis_conf),
+    custom: Some(("custom.conf", "# Your Redis settings; glint never rewrites this file.\n")),
+    init: None,
+    stop: Stop::Cmd { exe: "redis-cli", args: &["-h", "127.0.0.1", "-p", "{port:redis_port}", "shutdown"] },
+    ports: &["redis_port"],
+    data_per_version: false,
+    open: None,
+    php_ini: &[],
+};
+
+static MEMCACHED: Simple = Simple {
+    exe: "bin/memcached",
+    args: &["-l", "127.0.0.1", "-p", "{port:memcached_port}", "-U", "0"],
+    cwd: "",
+    conf: None,
+    custom: None,
+    init: None,
+    stop: Stop::Kill,
+    ports: &["memcached_port"],
+    data_per_version: false,
+    open: None,
+    php_ini: &[],
+};
+
+static MAILPIT: Simple = Simple {
+    exe: "mailpit",
+    args: &["--smtp", "127.0.0.1:{port:mailpit_smtp}", "--listen", "127.0.0.1:{port:mailpit_ui}", "--database", "{data}/mailpit.db"],
+    cwd: "",
+    conf: None,
+    custom: None,
+    init: None,
+    stop: Stop::Kill,
+    ports: &["mailpit_smtp", "mailpit_ui"],
+    data_per_version: false,
+    open: Some(("Open inbox", "http://127.0.0.1:{port:mailpit_ui}/")),
+    php_ini: &[("SMTP", "127.0.0.1"), ("smtp_port", "{port:mailpit_smtp}"), ("sendmail_from", "glint@localhost.test")],
+};
+
+static POSTGRES: Simple = Simple {
+    exe: "bin/postgres",
+    args: &["-D", "{data}", "-p", "{port:postgres_port}", "-h", "127.0.0.1"],
+    cwd: "",
+    conf: None,
+    custom: None,
+    init: Some(("bin/initdb", &["-D", "{data}", "-U", "postgres", "-E", "UTF8", "--locale=C", "--auth=trust"])),
+    stop: Stop::Cmd { exe: "bin/pg_ctl", args: &["stop", "-D", "{data}", "-m", "fast"] },
+    ports: &["postgres_port"],
+    data_per_version: true,
+    open: None,
+    php_ini: &[],
+};
+
+const GH: &str = "https://github.com";
+
+pub static ENGINES: &[Engine] = &[
+    Engine {
+        versioned: true,
+        exe: "php",
+        files: &[("php-", ".zip")],
+        shims: &[shim("php", "php"), shim("php-cgi", "php-cgi")],
+        ports: &[port(PHP_BASE, "PHP FastCGI base", 9100)],
+        run: Run::PhpPool,
+        post: Some(super::phpini::prepare),
+        sources: &[
+            src(
+                "windows",
+                "x86_64",
+                Index::PhpWindows,
+                "",
+                &[
+                    pin(
+                        "8.3.37",
+                        "https://windows.php.net/downloads/releases/php-8.3.37-nts-Win32-vs16-x64.zip",
+                        Some("38808a798485e1c0938dfcce7e942131415fc6c7834f83a5a85a4c4edb5539d6"),
+                    ),
+                    pin(
+                        "7.4.33",
+                        "https://windows.php.net/downloads/releases/archives/php-7.4.33-nts-Win32-vc15-x64.zip",
+                        Some("14ae3250d4447c8ccfc4c45a70d90adfbcd61e728d85f0be56a7ddf8f9c8aace"),
+                    ),
+                ],
+            ),
+            // static-php-cli "bulk": php-fpm here, the CLI is the second part.
+            Source {
+                mirrors: &["https://dl.static-php.dev/static-php-cli/bulk/php-{v}-cli-linux-x86_64.tar.gz"],
+                note: "static build: php-fpm + cli, extensions built in, no 7.4",
+                ..src(
+                    "linux",
+                    "x86_64",
+                    Index::Scan { url: "https://dl.static-php.dev/static-php-cli/bulk/?format=json", prefix: "php-", suffix: "-fpm-linux-x86_64.tar.gz", must: "" },
+                    "https://dl.static-php.dev/static-php-cli/bulk/php-{v}-fpm-linux-x86_64.tar.gz",
+                    &[pin("8.4.23", "https://dl.static-php.dev/static-php-cli/bulk/php-8.4.23-fpm-linux-x86_64.tar.gz", Some("40e341db82e5e90450122462aa6038fe653b63da951c1da1f10b15d0da4a26a0"))],
+                )
+            },
+            Source {
+                mirrors: &["https://dl.static-php.dev/static-php-cli/bulk/php-{v}-cli-linux-aarch64.tar.gz"],
+                note: "static build: php-fpm + cli, extensions built in, no 7.4",
+                ..src(
+                    "linux",
+                    "aarch64",
+                    Index::Scan { url: "https://dl.static-php.dev/static-php-cli/bulk/?format=json", prefix: "php-", suffix: "-fpm-linux-aarch64.tar.gz", must: "" },
+                    "https://dl.static-php.dev/static-php-cli/bulk/php-{v}-fpm-linux-aarch64.tar.gz",
+                    &[pin("8.4.23", "https://dl.static-php.dev/static-php-cli/bulk/php-8.4.23-fpm-linux-aarch64.tar.gz", None)],
+                )
+            },
+            Source {
+                mirrors: &["https://dl.static-php.dev/static-php-cli/bulk/php-{v}-cli-macos-aarch64.tar.gz"],
+                note: "static build: php-fpm + cli, extensions built in, no 7.4",
+                ..src(
+                    "macos",
+                    "aarch64",
+                    Index::Scan { url: "https://dl.static-php.dev/static-php-cli/bulk/?format=json", prefix: "php-", suffix: "-fpm-macos-aarch64.tar.gz", must: "" },
+                    "https://dl.static-php.dev/static-php-cli/bulk/php-{v}-fpm-macos-aarch64.tar.gz",
+                    &[pin("8.4.23", "https://dl.static-php.dev/static-php-cli/bulk/php-8.4.23-fpm-macos-aarch64.tar.gz", None)],
+                )
+            },
+            Source {
+                mirrors: &["https://dl.static-php.dev/static-php-cli/bulk/php-{v}-cli-macos-x86_64.tar.gz"],
+                note: "static build: php-fpm + cli, extensions built in, no 7.4",
+                ..src(
+                    "macos",
+                    "x86_64",
+                    Index::Scan { url: "https://dl.static-php.dev/static-php-cli/bulk/?format=json", prefix: "php-", suffix: "-fpm-macos-x86_64.tar.gz", must: "" },
+                    "https://dl.static-php.dev/static-php-cli/bulk/php-{v}-fpm-macos-x86_64.tar.gz",
+                    &[pin("8.4.23", "https://dl.static-php.dev/static-php-cli/bulk/php-8.4.23-fpm-macos-x86_64.tar.gz", None)],
+                )
+            },
+        ],
+        ..tool(Kind::Php, "php", "PHP", "CLI, php-cgi and php.ini per version", Group::Php)
+    },
+    Engine {
+        exe: "bin/httpd",
+        files: &[("httpd-", ".zip")],
+        shims: &[shim("httpd", "bin/httpd")],
+        ports: &[port("apache_http", "Apache HTTP", 8080), port("apache_https", "Apache HTTPS", 8443)],
+        run: Run::Apache,
+        sources: &[Source {
+            trust: Trust::Community,
+            note: "Apache Lounge build (the Apache project ships source only)",
+            ..src(
+                "windows",
+                "x86_64",
+                Index::None,
+                "",
+                &[pin(
+                    "2.4.71",
+                    "https://www.apachelounge.com/download/VS18/binaries/httpd-2.4.71-261112-Win64-VS18.zip",
+                    Some("44961a929dff16b767b3adbcea55760a942a00239b2891dc55806be34029e1fc"),
+                )],
+            )
+        }],
+        ..tool(Kind::Apache, "apache", "Apache", "Local web server; honours .htaccess", Group::Web)
+    },
+    Engine {
+        exe: "bin/mysql",
+        files: &[("mysql-", ".zip")],
+        shims: &[shim("mysql", "bin/mysql"), shim("mysqldump", "bin/mysqldump"), shim("mysqladmin", "bin/mysqladmin")],
+        ports: &[port("mysql_port", "MySQL", 3306)],
+        run: Run::Sql(&MYSQL),
+        sources: &[
+            Source {
+                mirrors: &["https://cdn.mysql.com/archives/mysql-{mm}/mysql-{v}-winx64.zip"],
+                ..src(
+                    "windows",
+                    "x86_64",
+                    Index::None,
+                    "https://dev.mysql.com/get/Downloads/MySQL-{mm}/mysql-{v}-winx64.zip",
+                    &[
+                        pin("8.4.13.1", "https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-8.4.13.1-winx64.zip", None),
+                        pin("8.4.3", "https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-8.4.3-winx64.zip", None),
+                    ],
+                )
+            },
+            Source {
+                note: "needs libaio.so.1 and libnuma.so.1 from the system",
+                ..src(
+                    "linux",
+                    "x86_64",
+                    Index::None,
+                    "https://dev.mysql.com/get/Downloads/MySQL-{mm}/mysql-{v}-linux-glibc2.28-x86_64-minimal.tar.xz",
+                    &[pin(
+                        "8.4.13.1",
+                        "https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-8.4.13.1-linux-glibc2.28-x86_64-minimal.tar.xz",
+                        Some("88a70ec3dd9b55a79c0767b352022de95ff9b6ba7db439b6a7577544b4dce160"),
+                    )],
+                )
+            },
+            Source {
+                note: "824 MB download (no minimal build); needs libaio.so.1 and libnuma.so.1",
+                ..src(
+                    "linux",
+                    "aarch64",
+                    Index::None,
+                    "https://dev.mysql.com/get/Downloads/MySQL-{mm}/mysql-{v}-linux-glibc2.28-aarch64.tar.xz",
+                    &[pin("8.4.13.1", "https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-8.4.13.1-linux-glibc2.28-aarch64.tar.xz", None)],
+                )
+            },
+            src(
+                "macos",
+                "aarch64",
+                Index::None,
+                "https://dev.mysql.com/get/Downloads/MySQL-{mm}/mysql-{v}-macos15-arm64.tar.gz",
+                &[pin("8.4.13.1", "https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-8.4.13.1-macos15-arm64.tar.gz", None)],
+            ),
+            Source {
+                note: "Intel Mac builds stop at 8.4.11",
+                ..src(
+                    "macos",
+                    "x86_64",
+                    Index::None,
+                    "",
+                    &[pin("8.4.11", "https://cdn.mysql.com/archives/mysql-8.4/mysql-8.4.11-macos15-x86_64.tar.gz", None)],
+                )
+            },
+        ],
+        ..tool(Kind::Mysql, "mysql", "MySQL", "One data directory per version", Group::Database)
+    },
+    Engine {
+        versioned: false,
+        multi: false,
+        single: "composer.phar",
+        exe: "composer.phar",
+        files: &[],
+        shims: &[Shim { name: "composer", path: "composer.phar", via: Some(Kind::Php), args: &[] }],
+        post: Some(composer_bat),
+        sources: &[Source {
+            arch: "any",
+            ..src("windows", "any", Index::None, "", &[pin("2.10", "https://getcomposer.org/download/latest-stable/composer.phar", None)])
+        },
+        src("linux", "any", Index::None, "", &[pin("2.10", "https://getcomposer.org/download/latest-stable/composer.phar", None)]),
+        src("macos", "any", Index::None, "", &[pin("2.10", "https://getcomposer.org/download/latest-stable/composer.phar", None)])],
+        ..tool(Kind::Composer, "composer", "Composer", "Dependency manager (latest stable)", Group::Tool)
+    },
+    Engine {
+        versioned: false,
+        multi: false,
+        single: "mkcert.exe",
+        exe: "mkcert",
+        files: &[("mkcert-v", ".exe")],
+        shims: &[shim("mkcert", "mkcert")],
+        sources: &[
+            src("windows", "x86_64", Index::None, "", &[pin("1.4.4", "https://github.com/FiloSottile/mkcert/releases/download/v1.4.4/mkcert-v1.4.4-windows-amd64.exe", None)]),
+            src("linux", "x86_64", Index::None, "", &[pin("1.4.4", "https://github.com/FiloSottile/mkcert/releases/download/v1.4.4/mkcert-v1.4.4-linux-amd64", None)]),
+            src("linux", "aarch64", Index::None, "", &[pin("1.4.4", "https://github.com/FiloSottile/mkcert/releases/download/v1.4.4/mkcert-v1.4.4-linux-arm64", None)]),
+            src("macos", "x86_64", Index::None, "", &[pin("1.4.4", "https://github.com/FiloSottile/mkcert/releases/download/v1.4.4/mkcert-v1.4.4-darwin-amd64", None)]),
+            src("macos", "aarch64", Index::None, "", &[pin("1.4.4", "https://github.com/FiloSottile/mkcert/releases/download/v1.4.4/mkcert-v1.4.4-darwin-arm64", None)]),
+        ],
+        ..tool(Kind::Mkcert, "mkcert", "mkcert", "Local HTTPS certificates", Group::Tool)
+    },
+    Engine {
+        exe: "DBX.exe",
+        files: &[("dbx_", ".zip")],
+        sources: &[
+            src(
+                "windows",
+                "x86_64",
+                Index::Github { repo: "t8y2/dbx", tag: "v{v}" },
+                "https://github.com/t8y2/dbx/releases/download/v{v}/DBX_{v}_x64-portable.zip",
+                &[pin(
+                    "0.6.76",
+                    "https://github.com/t8y2/dbx/releases/download/v0.6.76/DBX_0.6.76_x64-portable.zip",
+                    Some("3fd422171173c598a34779bdd85f64d1ce1b2bbbc93a37feb1a86477189bf354"),
+                )],
+            ),
+            Source {
+                note: "AppImage, extracted on install",
+                ..src(
+                    "linux",
+                    "x86_64",
+                    Index::Github { repo: "t8y2/dbx", tag: "v{v}" },
+                    "https://github.com/t8y2/dbx/releases/download/v{v}/DBX_{v}_amd64.AppImage",
+                    &[pin("0.6.76", "https://github.com/t8y2/dbx/releases/download/v0.6.76/DBX_0.6.76_amd64.AppImage", None)],
+                )
+            },
+            Source {
+                note: "AppImage, extracted on install",
+                ..src(
+                    "linux",
+                    "aarch64",
+                    Index::Github { repo: "t8y2/dbx", tag: "v{v}" },
+                    "https://github.com/t8y2/dbx/releases/download/v{v}/DBX_{v}_arm64.AppImage",
+                    &[pin("0.6.76", "https://github.com/t8y2/dbx/releases/download/v0.6.76/DBX_0.6.76_arm64.AppImage", None)],
+                )
+            },
+            Source {
+                note: "asset names vary per release; read them from latest.json",
+                ..src("macos", "x86_64", Index::None, "", &[pin("0.6.76", "https://github.com/t8y2/dbx/releases/download/v0.6.76/DBX_x64.app.tar.gz", None)])
+            },
+            Source {
+                note: "asset names vary per release; read them from latest.json",
+                ..src(
+                    "macos",
+                    "aarch64",
+                    Index::None,
+                    "",
+                    &[pin("0.6.76", "https://github.com/t8y2/dbx/releases/download/v0.6.76/DBX_0.6.76-beta.20261128.1_arm64.app.tar.gz", None)],
+                )
+            },
+        ],
+        ..tool(Kind::Dbx, "dbx", "DBX", "Database client opened by the Database page", Group::Tool)
+    },
+    Engine {
+        exe: "hurl",
+        files: &[("hurl-", ".zip")],
+        shims: &[shim("hurl", "hurl")],
+        sources: &[
+            src(
+                "windows",
+                "x86_64",
+                Index::Github { repo: "Orange-OpenSource/hurl", tag: "{v}" },
+                "https://github.com/Orange-OpenSource/hurl/releases/download/{v}/hurl-{v}-x86_64-pc-windows-msvc.zip",
+                &[pin(
+                    "8.1.0",
+                    "https://github.com/Orange-OpenSource/hurl/releases/download/8.1.0/hurl-8.1.0-x86_64-pc-windows-msvc.zip",
+                    Some("dd4eb70d966f37f872d5df9be3926ea18d97e9a93f216cd0875bf0db447d7798"),
+                )],
+            ),
+            Source {
+                note: "needs libxml2.so.2 and libcurl.so.4 from the system",
+                ..src(
+                    "linux",
+                    "x86_64",
+                    Index::Github { repo: "Orange-OpenSource/hurl", tag: "{v}" },
+                    "https://github.com/Orange-OpenSource/hurl/releases/download/{v}/hurl-{v}-x86_64-unknown-linux-gnu.tar.gz",
+                    &[pin(
+                        "8.1.0",
+                        "https://github.com/Orange-OpenSource/hurl/releases/download/8.1.0/hurl-8.1.0-x86_64-unknown-linux-gnu.tar.gz",
+                        Some("b497e7ab328100c507f1f3323ebe7cc5990d831ae4f9473b74d40b02971da4ca"),
+                    )],
+                )
+            },
+            Source {
+                note: "needs libxml2.so.2 and libcurl.so.4 from the system",
+                ..src(
+                    "linux",
+                    "aarch64",
+                    Index::Github { repo: "Orange-OpenSource/hurl", tag: "{v}" },
+                    "https://github.com/Orange-OpenSource/hurl/releases/download/{v}/hurl-{v}-aarch64-unknown-linux-gnu.tar.gz",
+                    &[pin("8.1.0", "https://github.com/Orange-OpenSource/hurl/releases/download/8.1.0/hurl-8.1.0-aarch64-unknown-linux-gnu.tar.gz", None)],
+                )
+            },
+            src(
+                "macos",
+                "aarch64",
+                Index::Github { repo: "Orange-OpenSource/hurl", tag: "{v}" },
+                "https://github.com/Orange-OpenSource/hurl/releases/download/{v}/hurl-{v}-aarch64-apple-darwin.tar.gz",
+                &[pin("8.1.0", "https://github.com/Orange-OpenSource/hurl/releases/download/8.1.0/hurl-8.1.0-aarch64-apple-darwin.tar.gz", None)],
+            ),
+            src(
+                "macos",
+                "x86_64",
+                Index::Github { repo: "Orange-OpenSource/hurl", tag: "{v}" },
+                "https://github.com/Orange-OpenSource/hurl/releases/download/{v}/hurl-{v}-x86_64-apple-darwin.tar.gz",
+                &[pin("8.1.0", "https://github.com/Orange-OpenSource/hurl/releases/download/8.1.0/hurl-8.1.0-x86_64-apple-darwin.tar.gz", None)],
+            ),
+        ],
+        ..tool(Kind::Hurl, "hurl", "Hurl", "HTTP requests from .hurl files (API Client page)", Group::Tool)
+    },
+    Engine {
+        exe: "nginx",
+        files: &[("nginx-", ".zip")],
+        shims: &[shim("nginx", "nginx")],
+        ports: &[port("nginx_http", "Nginx HTTP", 8088), port("nginx_https", "Nginx HTTPS", 8448)],
+        run: Run::Nginx,
+        sources: &[Source {
+            tagger: Some(nginx_branch),
+            ..src(
+                "windows",
+                "x86_64",
+                Index::Scan { url: "https://nginx.org/download/", prefix: "nginx-", suffix: ".zip\"", must: "" },
+                "https://nginx.org/download/nginx-{v}.zip",
+                &[pin("1.30.8", "https://nginx.org/download/nginx-1.30.8.zip", None)],
+            )
+        }],
+        ..tool(Kind::Nginx, "nginx", "Nginx", "Web server per site; ignores .htaccess", Group::Web)
+    },
+    Engine {
+        exe: "bin/mariadb",
+        files: &[("mariadb-", ".zip")],
+        shims: &[shim("mariadb", "bin/mariadb"), shim("mariadb-dump", "bin/mariadb-dump"), shim("mariadb-admin", "bin/mariadb-admin")],
+        ports: &[port("mariadb_port", "MariaDB", 3307)],
+        run: Run::Sql(&MARIADB),
+        sources: &[Source {
+            // The REST URL redirects to a nearby mirror; the archive is slower but permanent.
+            mirrors: &["https://archive.mariadb.org/mariadb-{v}/winx64-packages/mariadb-{v}-winx64.zip"],
+            ..src(
+            "windows",
+            "x86_64",
+            Index::Mariadb { file_suffix: "-winx64.zip" },
+            "https://downloads.mariadb.org/rest-api/mariadb/{v}/mariadb-{v}-winx64.zip",
+            &[pin(
+                "11.8.10",
+                "https://downloads.mariadb.org/rest-api/mariadb/11.8.10/mariadb-11.8.10-winx64.zip",
+                Some("05d04b46763ea3dc9111bfc82dc061e0a158c682a73d31ba34b13f2653c88d17"),
+            )],
+        )}],
+        ..tool(Kind::Mariadb, "mariadb", "MariaDB", "MySQL-compatible; runs beside MySQL on its own port", Group::Database)
+    },
+    Engine {
+        exe: "redis-server",
+        files: &[("redis-", ".zip")],
+        shims: &[shim("redis-cli", "redis-cli"), shim("redis-server", "redis-server")],
+        ports: &[port("redis_port", "Redis", 6379)],
+        run: Run::Simple(&REDIS),
+        sources: &[Source {
+            trust: Trust::Community,
+            note: "community build (redis-windows/redis-windows, msys2): Redis has no official Windows build",
+            ..src(
+                "windows",
+                "x86_64",
+                Index::Github { repo: "redis-windows/redis-windows", tag: "{v}" },
+                "https://github.com/redis-windows/redis-windows/releases/download/{v}/Redis-{v}-Windows-x64-msys2.zip",
+                &[pin(
+                    "8.12.0",
+                    "https://github.com/redis-windows/redis-windows/releases/download/8.12.0/Redis-8.12.0-Windows-x64-msys2.zip",
+                    Some("867e67057399f016ca836379cfffba4f7ba6aeb410227f85c465071235f83140"),
+                )],
+            )
+        }],
+        ..tool(Kind::Redis, "redis", "Redis", "In-memory cache and queue", Group::Cache)
+    },
+    Engine {
+        exe: "bin/memcached",
+        files: &[("memcached-", ".zip")],
+        ports: &[port("memcached_port", "Memcached", 11211)],
+        run: Run::Simple(&MEMCACHED),
+        sources: &[Source {
+            trust: Trust::Community,
+            note: "community build (jefyt/memcached-windows, MinGW): Memcached has no official Windows build",
+            ..src(
+                "windows",
+                "x86_64",
+                Index::None,
+                "",
+                &[pin("1.6.8", "https://github.com/jefyt/memcached-windows/releases/download/1.6.8_mingw_libressl/memcached-1.6.8-win64-mingw.zip", None)],
+            )
+        }],
+        ..tool(Kind::Memcached, "memcached", "Memcached", "In-memory cache", Group::Cache)
+    },
+    Engine {
+        exe: "mailpit",
+        files: &[],
+        shims: &[shim("mailpit", "mailpit")],
+        ports: &[port("mailpit_smtp", "Mailpit SMTP", 1025), port("mailpit_ui", "Mailpit inbox", 8025)],
+        run: Run::Simple(&MAILPIT),
+        sources: &[src(
+            "windows",
+            "x86_64",
+            Index::Github { repo: "axllent/mailpit", tag: "v{v}" },
+            "https://github.com/axllent/mailpit/releases/download/v{v}/mailpit-windows-amd64.zip",
+            &[pin("1.34.1", "https://github.com/axllent/mailpit/releases/download/v1.34.1/mailpit-windows-amd64.zip", None)],
+        )],
+        ..tool(Kind::Mailpit, "mailpit", "Mailpit", "Catches outgoing mail in a local inbox", Group::Mail)
+    },
+    Engine {
+        series_parts: 1,
+        exe: "node",
+        files: &[("node-v", ".zip")],
+        // corepack left the Node distribution in v25; its shims exist only where it is bundled.
+        shims: &[
+            shim("node", "node"),
+            shim("npm", "npm.cmd"),
+            shim("npx", "npx.cmd"),
+            shim("corepack", "corepack.cmd"),
+            Shim { name: "pnpm", path: "corepack.cmd", via: None, args: &["pnpm"] },
+            Shim { name: "yarn", path: "corepack.cmd", via: None, args: &["yarn"] },
+        ],
+        sources: &[
+            src(
+                "windows",
+                "x86_64",
+                Index::Node { files: "win-x64-zip" },
+                "https://nodejs.org/dist/v{v}/node-v{v}-win-x64.zip",
+                &[pin("26.14.0", "https://nodejs.org/dist/v26.14.0/node-v26.14.0-win-x64.zip", None)],
+            ),
+            src(
+                "linux",
+                "x86_64",
+                Index::Node { files: "linux-x64" },
+                "https://nodejs.org/dist/v{v}/node-v{v}-linux-x64.tar.xz",
+                &[pin("26.14.0", "https://nodejs.org/dist/v26.14.0/node-v26.14.0-linux-x64.tar.xz", None)],
+            ),
+            src(
+                "linux",
+                "aarch64",
+                Index::Node { files: "linux-arm64" },
+                "https://nodejs.org/dist/v{v}/node-v{v}-linux-arm64.tar.xz",
+                &[pin("26.14.0", "https://nodejs.org/dist/v26.14.0/node-v26.14.0-linux-arm64.tar.xz", None)],
+            ),
+            src(
+                "macos",
+                "aarch64",
+                Index::Node { files: "osx-arm64-tar" },
+                "https://nodejs.org/dist/v{v}/node-v{v}-darwin-arm64.tar.gz",
+                &[pin("26.14.0", "https://nodejs.org/dist/v26.14.0/node-v26.14.0-darwin-arm64.tar.gz", None)],
+            ),
+        ],
+        ..tool(Kind::Node, "node", "Node.js", "JavaScript runtime with npm, npx and corepack", Group::Runtime)
+    },
+    Engine {
+        series_parts: 1,
+        exe: "bin/psql",
+        files: &[("postgresql-", ".zip")],
+        shims: &[shim("psql", "bin/psql"), shim("pg_dump", "bin/pg_dump"), shim("pg_restore", "bin/pg_restore")],
+        ports: &[port("postgres_port", "PostgreSQL", 5432)],
+        run: Run::Simple(&POSTGRES),
+        sources: &[Source {
+            note: "EDB binaries zip; user postgres, trust auth on 127.0.0.1 (no password)",
+            ..src(
+                "windows",
+                "x86_64",
+                Index::Scan { url: "https://www.enterprisedb.com/download-postgresql-binaries", prefix: "postgresql-", suffix: "-windows-x64-binaries.zip", must: "" },
+                "https://get.enterprisedb.com/postgresql/postgresql-{m}-windows-x64-binaries.zip",
+                &[pin("18.7", "https://get.enterprisedb.com/postgresql/postgresql-18.7-2-windows-x64-binaries.zip", None)],
+            )
+        }],
+        ..tool(Kind::Postgres, "postgres", "PostgreSQL", "One data directory per version", Group::Database)
+    },
+    Engine {
+        exe: "bin/mongod",
+        files: &[("mongodb-windows-x86_64-", ".zip")],
+        note: "installable; no service control yet (run bin/mongod yourself with --bind_ip 127.0.0.1)",
+        sources: &[Source {
+            note: "server only, about 810 MB; mongosh is a separate download",
+            ..src(
+                "windows",
+                "x86_64",
+                Index::Scan { url: "https://downloads.mongodb.org/current.json", prefix: "https://fastdl.mongodb.org/windows/mongodb-windows-x86_64-", suffix: ".zip\"", must: "" },
+                "https://fastdl.mongodb.org/windows/mongodb-windows-x86_64-{v}.zip",
+                &[pin("8.0.38", "https://fastdl.mongodb.org/windows/mongodb-windows-x86_64-8.0.38.zip", None)],
+            )
+        }],
+        ..tool(Kind::Mongo, "mongo", "MongoDB", "Document database", Group::Database)
+    },
+    Engine {
+        exe: "tools/python",
+        files: &[("python.", ".nupkg")],
+        shims: &[shim("python", "tools/python"), shim("pip", "tools/Scripts/pip")],
+        sources: &[Source {
+            note: "full Python from the official NuGet package (has venv and ensurepip; no Tcl/Tk, no py launcher)",
+            ..src(
+                "windows",
+                "x86_64",
+                Index::JsonList { url: "https://api.nuget.org/v3-flatcontainer/python/index.json", key: "versions" },
+                "https://api.nuget.org/v3-flatcontainer/python/{v}/python.{v}.nupkg",
+                &[pin("3.15.2", "https://api.nuget.org/v3-flatcontainer/python/3.15.2/python.3.15.2.nupkg", None)],
+            )
+        }],
+        ..tool(Kind::Python, "python", "Python", "Python runtime", Group::Runtime)
+    },
+    Engine {
+        exe: "bun",
+        shims: &[shim("bun", "bun")],
+        env: &[("BUN_INSTALL", "{root}/data/bun")],
+        sources: &[src(
+            "windows",
+            "x86_64",
+            Index::Github { repo: "oven-sh/bun", tag: "bun-v{v}" },
+            "https://github.com/oven-sh/bun/releases/download/bun-v{v}/bun-windows-x64.zip",
+            &[pin("1.4.5", "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-windows-x64.zip", None)],
+        )],
+        ..tool(Kind::Bun, "bun", "Bun", "JavaScript runtime and package manager", Group::Runtime)
+    },
+    Engine {
+        exe: "deno",
+        shims: &[shim("deno", "deno")],
+        sources: &[src(
+            "windows",
+            "x86_64",
+            Index::Github { repo: "denoland/deno", tag: "v{v}" },
+            "https://github.com/denoland/deno/releases/download/v{v}/deno-x86_64-pc-windows-msvc.zip",
+            &[pin("2.9.8", "https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-pc-windows-msvc.zip", None)],
+        )],
+        ..tool(Kind::Deno, "deno", "Deno", "JavaScript and TypeScript runtime", Group::Runtime)
+    },
+    Engine {
+        exe: "bin/go",
+        files: &[("go", ".zip")],
+        shims: &[shim("go", "bin/go"), shim("gofmt", "bin/gofmt")],
+        env: &[("GOROOT", "")],
+        sources: &[src(
+            "windows",
+            "x86_64",
+            Index::Go { os: "windows", arch: "amd64" },
+            "https://go.dev/dl/go{v}.windows-amd64.zip",
+            &[pin("1.27.4", "https://go.dev/dl/go1.27.4.windows-amd64.zip", None)],
+        )],
+        ..tool(Kind::Go, "go", "Go", "Go toolchain", Group::Runtime)
+    },
+    Engine {
+        single: "cloudflared.exe",
+        exe: "cloudflared",
+        shims: &[shim("cloudflared", "cloudflared")],
+        note: "installable; no service control yet (use the cloudflared shim for a quick tunnel)",
+        sources: &[src(
+            "windows",
+            "x86_64",
+            Index::Github { repo: "cloudflare/cloudflared", tag: "{v}" },
+            "https://github.com/cloudflare/cloudflared/releases/download/{v}/cloudflared-windows-amd64.exe",
+            &[pin("2026.11.2", "https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-windows-amd64.exe", None)],
+        )],
+        ..tool(Kind::Cloudflared, "cloudflared", "cloudflared", "Cloudflare tunnel client", Group::Tool)
+    },
+    Engine {
+        single: "adminer.php",
+        exe: "adminer.php",
+        files: &[("adminer-", ".php")],
+        note: "installable; not served by the stack yet (copy adminer.php into a site folder)",
+        sources: &[Source {
+            arch: "any",
+            ..src(
+                "windows",
+                "any",
+                Index::Github { repo: "vrana/adminer", tag: "v{v}" },
+                "https://github.com/vrana/adminer/releases/download/v{v}/adminer-{v}.php",
+                &[pin("6.3.1", "https://github.com/vrana/adminer/releases/download/v6.3.1/adminer-6.3.1.php", None)],
+            )
+        }],
+        ..tool(Kind::Adminer, "adminer", "Adminer", "Database admin in one PHP file", Group::Tool)
+    },
+    Engine {
+        exe: "caddy",
+        files: &[("caddy_", ".zip")],
+        shims: &[shim("caddy", "caddy")],
+        note: "installable; no service control yet (not a per-site web server choice)",
+        sources: &[src(
+            "windows",
+            "x86_64",
+            Index::Github { repo: "caddyserver/caddy", tag: "v{v}" },
+            "https://github.com/caddyserver/caddy/releases/download/v{v}/caddy_{v}_windows_amd64.zip",
+            &[pin("2.11.9", "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_windows_amd64.zip", None)],
+        )],
+        ..tool(Kind::Caddy, "caddy", "Caddy", "Web server with automatic HTTPS", Group::Web)
+    },
+    Engine {
+        exe: "bin/dart",
+        files: &[],
+        shims: &[shim("dart", "bin/dart")],
+        sources: &[src(
+            "windows",
+            "x86_64",
+            Index::Scan {
+                url: "https://storage.googleapis.com/storage/v1/b/dart-archive/o?prefix=channels/stable/release/&delimiter=/",
+                prefix: "\"channels/stable/release/",
+                suffix: "/\"",
+                must: ".",
+            },
+            "https://storage.googleapis.com/dart-archive/channels/stable/release/{v}/sdk/dartsdk-windows-x64-release.zip",
+            &[pin("3.14.2", "https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.2/sdk/dartsdk-windows-x64-release.zip", None)],
+        )],
+        ..tool(Kind::Dart, "dart", "Dart SDK", "Standalone Dart; owns the dart shim when installed", Group::Runtime)
+    },
+    Engine {
+        exe: "bin/flutter.bat",
+        files: &[("flutter_windows_", ".zip")],
+        shims: &[shim("flutter", "bin/flutter.bat"), shim("dart", "bin/dart.bat")],
+        env: &[("FLUTTER_ROOT", "")],
+        sources: &[Source {
+            note: "stable channel only; about 1.9 GB per version and a deep tree (keep the data folder path short); needs git on PATH",
+            ..src(
+                "windows",
+                "x86_64",
+                Index::Flutter { url: "https://storage.googleapis.com/flutter_infra_release/releases/releases_windows.json" },
+                "",
+                &[pin(
+                    "3.50.1",
+                    "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_3.50.1-stable.zip",
+                    Some("33c1e3d4dd08f1136ddb9c7976cfd2b0ab20296f1565b78ba176a4cbb4e140eb"),
+                )],
+            )
+        }],
+        ..tool(Kind::Flutter, "flutter", "Flutter SDK", "Flutter with its bundled Dart", Group::Runtime)
+    },
+    Engine {
+        series_parts: 1,
+        exe: "bin/java",
+        files: &[],
+        shims: &[shim("java", "bin/java"), shim("javac", "bin/javac"), shim("jar", "bin/jar")],
+        env: &[("JAVA_HOME", "")],
+        sources: &[src(
+            "windows",
+            "x86_64",
+            Index::Temurin { os: "windows", arch: "x64" },
+            "",
+            &[pin(
+                "21.0.13.1",
+                "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13.1_2.zip",
+                Some("bbebea1469996b276683c9299c227b294f85c847039c82633218186a4ad4fbf2"),
+            )],
+        )],
+        ..tool(Kind::Jdk, "jdk", "Java JDK", "Eclipse Temurin (OpenJDK)", Group::Runtime)
+    },
+    Engine {
+        series_parts: 1,
+        exe: "cmdline-tools/latest/bin/sdkmanager.bat",
+        files: &[("commandlinetools-win-", ".zip")],
+        shims: &[shim("sdkmanager", "cmdline-tools/latest/bin/sdkmanager.bat"), shim("avdmanager", "cmdline-tools/latest/bin/avdmanager.bat")],
+        env: &[("ANDROID_HOME", ""), ("ANDROID_SDK_ROOT", "")],
+        post: Some(android_layout),
+        note: "installable only: run sdkmanager --licenses yourself to accept Google's licences; needs a JDK",
+        sources: &[src(
+            "windows",
+            "x86_64",
+            Index::Scan { url: "https://dl.google.com/android/repository/repository2-3.xml", prefix: "commandlinetools-win-", suffix: "_latest.zip", must: "" },
+            "https://dl.google.com/android/repository/commandlinetools-win-{v}_latest.zip",
+            &[pin("15859902", "https://dl.google.com/android/repository/commandlinetools-win-15859902_latest.zip", None)],
+        )],
+        ..tool(Kind::AndroidTools, "android-tools", "Android command-line tools", "sdkmanager and avdmanager; the install dir is the SDK root", Group::Runtime)
+    },
+    Engine {
+        exe: "adb",
+        files: &[("platform-tools_r", ".zip")],
+        shims: &[shim("adb", "adb"), shim("fastboot", "fastboot")],
+        sources: &[src(
+            "windows",
+            "x86_64",
+            Index::Scan { url: "https://dl.google.com/android/repository/repository2-3.xml", prefix: "platform-tools_r", suffix: "-win.zip", must: "" },
+            "https://dl.google.com/android/repository/platform-tools_r{v}-win.zip",
+            &[pin("37.0.3", "https://dl.google.com/android/repository/platform-tools_r37.0.3-win.zip", None)],
+        )],
+        ..tool(Kind::PlatformTools, "platform-tools", "Android platform-tools", "adb and fastboot", Group::Runtime)
+    },
+];
+
+/// Base URL of a GitHub repository (release pages, the atom feed).
+pub fn github(repo: &str) -> String {
+    format!("{GH}/{repo}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_kind_has_one_row() {
+        for kind in Kind::ALL {
+            assert_eq!(ENGINES.iter().filter(|e| e.kind == kind).count(), 1, "{kind:?}");
+        }
+        assert_eq!(ENGINES.len(), Kind::ALL.len());
+        let mut slugs: Vec<&str> = ENGINES.iter().map(|e| e.slug).collect();
+        slugs.sort_unstable();
+        slugs.dedup();
+        assert_eq!(slugs.len(), ENGINES.len(), "slugs are unique");
+    }
+
+    #[test]
+    fn lookups() {
+        assert_eq!(get(Kind::Nginx).label, "Nginx");
+        assert_eq!(port_default("nginx_http"), 8088);
+        assert_eq!(port_default("mariadb_port"), 3307);
+        assert_eq!(port_default("mysql_port"), 3306);
+        assert_eq!(get(Kind::Node).series("26.14.0"), "26");
+        assert_eq!(get(Kind::Php).series("8.3.37"), "8.3");
+        assert_eq!(get(Kind::Apache).toggle(), Some("apache"));
+        assert_eq!(get(Kind::Php).toggle(), None);
+    }
+
+    #[test]
+    fn sources_per_os() {
+        let win = |k: Kind| get(k).source_for("windows", "x86_64");
+        for kind in Kind::ALL {
+            assert!(win(kind).is_some(), "{kind:?} has a Windows x64 source");
+        }
+        assert!(get(Kind::Nginx).source_for("linux", "x86_64").is_none());
+        assert!(get(Kind::Composer).source_for("macos", "aarch64").is_some());
+        assert!(get(Kind::Php).source_for("linux", "aarch64").unwrap().url.contains("fpm-linux-aarch64"));
+        assert_eq!(win(Kind::Redis).unwrap().trust, Trust::Community);
+        assert!(win(Kind::Redis).unwrap().note.contains("community build"));
+        assert_eq!(win(Kind::Nginx).unwrap().trust, Trust::Official);
+        assert_eq!(nginx_branch("1.30.8"), Some("stable"));
+        assert_eq!(nginx_branch("1.31.10"), Some("mainline"));
+    }
+
+    #[test]
+    fn unique_ports_and_shims() {
+        let mut keys: Vec<&str> = ports().map(|(_, p)| p.key).collect();
+        let mut defaults: Vec<u16> = ports().filter(|(_, p)| p.key != PHP_BASE).map(|(_, p)| p.default).collect();
+        let n = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), n);
+        let n = defaults.len();
+        defaults.sort_unstable();
+        defaults.dedup();
+        assert_eq!(defaults.len(), n, "default ports do not collide");
+        // `dart` is declared twice on purpose: the standalone SDK (first in the table) owns it.
+        let mut names: Vec<&str> = ENGINES.iter().filter(|e| e.kind != Kind::Flutter).flat_map(|e| e.shims.iter().map(|s| s.name)).collect();
+        let n = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), n);
+    }
+
+    #[test]
+    fn port_collisions_across_engines() {
+        let named = |over: &[(&str, u16)]| -> Vec<(String, u16)> {
+            ports()
+                .filter(|(_, p)| p.key != PHP_BASE)
+                .map(|(_, p)| (p.label.to_string(), over.iter().find(|(k, _)| *k == p.key).map_or(p.default, |(_, v)| *v)))
+                .collect()
+        };
+        let php = vec![String::from("8.3.37")];
+        assert!(validate_ports(&named(&[]), 9100, &php).is_ok());
+        let err = validate_ports(&named(&[("nginx_http", 8080)]), 9100, &php).unwrap_err();
+        assert!(err.contains("Nginx HTTP") && err.contains("Apache HTTP") && err.contains("8080"), "{err}");
+        let err = validate_ports(&named(&[("mariadb_port", 3306)]), 9100, &php).unwrap_err();
+        assert!(err.contains("MariaDB") && err.contains("MySQL"), "{err}");
+        let err = validate_ports(&named(&[("mailpit_ui", 6379)]), 9100, &php).unwrap_err();
+        assert!(err.contains("Mailpit inbox") && err.contains("Redis"), "{err}");
+        assert!(validate_ports(&named(&[("redis_port", 9931)]), 9100, &php).unwrap_err().contains("PHP 8.3.37"));
+        assert!(validate_ports(&named(&[]), 65000, &php).unwrap_err().contains("65535"));
+        assert!(validate_ports(&named(&[("memcached_port", 0)]), 9100, &php).is_err());
+    }
+
+    #[test]
+    fn templates() {
+        let ctx = Ctx {
+            dir: PathBuf::from("D:/g/apps/mailpit-1.34.1"),
+            data: PathBuf::from("D:/g/data/mailpit"),
+            conf: PathBuf::from("D:/g/conf/mailpit"),
+            logs: PathBuf::from("D:/g/logs"),
+            ports: vec![("mailpit_smtp", 1025), ("mailpit_ui", 8025), ("redis_port", 6380)],
+        };
+        assert_eq!(ctx.expand("127.0.0.1:{port:mailpit_smtp}"), "127.0.0.1:1025");
+        assert_eq!(ctx.expand("{data}/mailpit.db"), "D:/g/data/mailpit/mailpit.db");
+        let conf = redis_conf(&ctx);
+        assert!(conf[0].1.contains("bind 127.0.0.1\nport 6380\n"), "{}", conf[0].1);
+        assert!(MAILPIT.args.iter().all(|a| !a.contains("0.0.0.0")));
+        let exe = resolve(Path::new("D:/g/apps/node-26.14.0"), "npm.cmd");
+        assert!(exe.ends_with("npm.cmd"));
+        let exe = resolve(Path::new("D:/g/apps/mysql-8.4.3"), "bin/mysql");
+        assert_eq!(exe.extension().and_then(|e| e.to_str()).unwrap_or(""), std::env::consts::EXE_SUFFIX.trim_start_matches('.'));
+    }
+}

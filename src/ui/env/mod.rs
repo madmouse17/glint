@@ -1,12 +1,22 @@
 mod apache;
 mod catalog;
+mod detail;
+mod engines;
+mod envpage;
 mod fetch;
 pub(crate) mod hosts;
+pub mod import;
+pub mod mysql;
+mod nginx;
 mod paths;
 mod phpini;
 mod platform;
 mod procs;
+mod shims;
 mod sites;
+pub mod ssl;
+mod svc;
+mod wizard;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -21,26 +31,52 @@ pub use paths::{EnvPaths, Kind};
 
 use super::config::Settings;
 use super::icons::Icon;
-use super::theme::Palette;
-use super::{action_button, card, card_title, ghost_button, open_path};
+use super::theme::{Glass, Palette};
+use super::{action_button, badge, card, card_title, empty_hint, ghost_button, open_path};
 use catalog::{merged, Release};
+use engines::{Index, Run, ENGINES};
 use fetch::JobMsg;
+use sites::Web;
+use svc::svc_key;
+
+/// The default of a port setting, by its engine-table key.
+pub fn port_default(key: &str) -> u16 {
+    engines::port_default(key)
+}
 
 struct Job {
     kind: Kind,
     version: String,
     rx: Receiver<JobMsg>,
     progress: String,
+    cancel: fetch::Cancel,
 }
 
-enum Action {
-    Install(Release),
-    AskUninstall(Kind, String),
-    Uninstall(Kind, String),
-    CancelConfirm,
-    OpenIni(String),
-    ToggleExtensions(String),
-    ToggleExt { version: String, name: String, on: bool },
+/// Downloads at least this large ask before they start.
+const BIG_DOWNLOAD: u64 = 300 * 1024 * 1024;
+
+/// The cached version list of one kind and the fetch that refreshes it.
+#[derive(Default)]
+struct IndexState {
+    /// When the list was last read from the source (seconds since the epoch); 0 = never.
+    at: u64,
+    rx: Option<Receiver<Result<Vec<Release>, String>>>,
+    error: Option<String>,
+}
+
+/// The "Install version" panel of one engine.
+struct Picker {
+    kind: Kind,
+    filter: String,
+    typed: String,
+}
+
+/// A local archive whose kind or version could not be read from the file name.
+struct FileForm {
+    path: PathBuf,
+    kind: Kind,
+    version: String,
+    error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -50,6 +86,7 @@ struct Form {
     root: String,
     php: String,
     ssl: bool,
+    web: Web,
     error: Option<String>,
 }
 
@@ -58,6 +95,7 @@ enum SiteAction {
     Edit(usize),
     Delete(usize),
     Open(usize),
+    Terminal(usize),
 }
 
 enum FormAction {
@@ -68,19 +106,19 @@ enum FormAction {
 
 pub struct EnvState {
     pub paths: EnvPaths,
+    /// Pinned releases plus every cached or freshly read version list.
     releases: Vec<Release>,
-    releases_rx: Option<Receiver<Vec<Release>>>,
-    offline: bool,
+    index: BTreeMap<Kind, IndexState>,
     installed: BTreeMap<Kind, Vec<String>>,
     job: Option<Job>,
     confirm: Option<(Kind, String)>,
-    ext_open: Option<String>,
     restart: Vec<String>,
     last_error: Option<String>,
-    php_port_base: u16,
-    mysql_port: u16,
-    http: u16,
-    https: u16,
+    notice: Option<String>,
+    /// Every port of the engine table, by settings key.
+    ports: BTreeMap<&'static str, u16>,
+    /// "Joins the stack", by engine slug.
+    uses: BTreeMap<&'static str, bool>,
     sup: procs::Supervisor,
     sites: Vec<sites::Site>,
     sites_error: Option<String>,
@@ -88,19 +126,52 @@ pub struct EnvState {
     conflicts: Vec<String>,
     applied_hosts: Vec<String>,
     autostart: bool,
+    active: BTreeMap<String, String>,
+    sql_job: Option<svc::SqlJob>,
+    /// A templated service whose one-time init (PostgreSQL `initdb`) runs on a worker.
+    init_job: Option<(Kind, String, Receiver<Result<(), String>>)>,
+    sql_pw: String,
+    setup_open: Option<(Kind, String)>,
+    ca_trusted: Option<bool>,
+    ca_rx: Option<Receiver<Result<bool, String>>>,
+    /// One draft per `engines::ports()` entry, in that order.
+    port_draft: Vec<u16>,
+    ports_restart: bool,
+    pick_rx: Option<Receiver<Result<Option<PathBuf>, String>>>,
+    file_form: Option<FileForm>,
+    on_path: Option<bool>,
+    path_rx: Option<Receiver<Result<bool, String>>>,
+    folder_rx: Option<Receiver<Result<Option<PathBuf>, String>>>,
+    wizard: Option<wizard::Wizard>,
+    detail: Option<detail::Detail>,
+    picker: Option<Picker>,
+    catalog_filter: String,
+    /// Section the Environment page scrolls to on its next frame.
+    jump: Option<&'static str>,
+    /// A chosen release whose download size is being read.
+    size_rx: Option<(Release, Receiver<Option<u64>>)>,
+    /// A large release waiting for "Download" or "Cancel": (release, bytes).
+    big: Option<(Release, u64)>,
+    env_rx: Option<Receiver<Result<usize, String>>>,
 }
 
 impl EnvState {
+    /// Reads what is on disk. No downloads and no network: version lists come from the cache
+    /// and are refreshed only when a picker opens.
     pub fn load(settings: &Settings) -> Self {
         let paths = EnvPaths::new(&settings.env_root);
         let mut installed = BTreeMap::new();
         for kind in Kind::ALL {
             installed.insert(kind, fetch::installed(&paths, kind));
         }
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(fetch_releases());
-        });
+        let mut index = BTreeMap::new();
+        let mut cached = Vec::new();
+        for kind in Kind::ALL {
+            if let Some((at, list)) = catalog::load_cache(&paths.cache(kind), kind) {
+                cached.extend(list);
+                index.insert(kind, IndexState { at, rx: None, error: None });
+            }
+        }
         let sites_path = super::config::config_dir().join("sites.tsv");
         let (sites, sites_error) = sites::load(&sites_path);
         let system_hosts = hosts::system_content().unwrap_or_default();
@@ -110,21 +181,20 @@ impl EnvState {
         let mut sup = procs::Supervisor::new(paths.logs());
         sup.adopt(&paths.logs());
         let autostart = settings.env_autostart;
+        let ports: BTreeMap<&'static str, u16> = engines::ports().map(|(_, p)| (p.key, settings.port(p.key))).collect();
+        let port_draft = engines::ports().map(|(_, p)| settings.port(p.key)).collect();
         let mut state = Self {
             paths,
-            releases: merged(catalog::builtin(), Vec::new()),
-            releases_rx: Some(rx),
-            offline: false,
+            releases: merged(catalog::builtin(), cached),
+            index,
             installed,
             job: None,
             confirm: None,
-            ext_open: None,
             restart: Vec::new(),
             last_error: None,
-            php_port_base: settings.php_port_base,
-            mysql_port: settings.mysql_port,
-            http: settings.apache_http,
-            https: settings.apache_https,
+            notice: None,
+            ports,
+            uses: ENGINES.iter().filter_map(|e| e.toggle()).map(|slug| (slug, settings.uses(slug))).collect(),
             sup,
             sites,
             sites_error,
@@ -132,8 +202,35 @@ impl EnvState {
             conflicts,
             applied_hosts,
             autostart,
+            active: settings.env_active.clone(),
+            sql_job: None,
+            init_job: None,
+            sql_pw: String::new(),
+            setup_open: None,
+            ca_trusted: None,
+            ca_rx: None,
+            port_draft,
+            ports_restart: false,
+            pick_rx: None,
+            file_form: None,
+            on_path: None,
+            path_rx: None,
+            folder_rx: None,
+            wizard: None,
+            detail: None,
+            picker: None,
+            catalog_filter: String::new(),
+            jump: None,
+            size_rx: None,
+            big: None,
+            env_rx: None,
         };
-        if autostart && !state.sites.is_empty() {
+        state.check_ca();
+        state.path_job(None);
+        if let Err(e) = state.write_shims() {
+            state.last_error = Some(e);
+        }
+        if autostart {
             if let Err(e) = state.start_stack() {
                 state.last_error = Some(e);
             }
@@ -141,20 +238,446 @@ impl EnvState {
         state
     }
 
-    pub fn tick(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.releases_rx {
-            match rx.try_recv() {
-                Ok(live) => {
-                    self.releases = merged(catalog::builtin(), live);
-                    self.releases_rx = None;
+    /// Newest installed version unless config.conf names another installed one.
+    pub fn active(&self, kind: Kind) -> Option<String> {
+        let list = self.installed.get(&kind)?;
+        self.active
+            .get(kind.slug())
+            .filter(|v| list.contains(v))
+            .cloned()
+            .or_else(|| list.last().cloned())
+    }
+
+    fn set_active(&mut self, kind: Kind, ver: String, settings: &mut Settings) -> Result<(), String> {
+        // One process per kind: the running version stops before another becomes active.
+        let single = matches!(engines::get(kind).run, Run::Apache | Run::Nginx | Run::Simple(_));
+        let old = self.active(kind).unwrap_or_default();
+        let running = single && self.version_running(kind, &old);
+        if running {
+            self.stop_engine(kind, &old);
+        }
+        self.active.insert(kind.slug().to_string(), ver.clone());
+        settings.env_active = self.active.clone();
+        settings.save()?;
+        self.write_shims()?;
+        if running {
+            self.start_engine(kind, &ver)?;
+        }
+        Ok(())
+    }
+
+    /// The main executable (or `composer.phar`) of the active version of `kind`.
+    pub fn active_exe(&self, kind: Kind) -> Option<PathBuf> {
+        let dir = self.paths.app_dir(kind, &self.active(kind)?);
+        let exe = engines::resolve(&dir, engines::get(kind).exe);
+        exe.is_file().then_some(exe)
+    }
+
+    /// The glint DBX launched by the Database page.
+    pub fn dbx_exe(&self) -> Option<PathBuf> {
+        self.active_exe(Kind::Dbx)
+    }
+
+    /// (HTTP, HTTPS) ports of a web server.
+    fn web_ports(&self, web: Web) -> (u16, u16) {
+        let (http, https) = web.port_keys();
+        (self.port(http), self.port(https))
+    }
+
+    /// `host:port` of a site on the web server that serves it.
+    fn site_http(&self, site: &sites::Site) -> String {
+        format!("{}:{}", site.host, self.web_ports(site.web).0)
+    }
+
+    /// Sites for the API Client page: host, folder, and base URL (https when the site has a cert).
+    pub fn hurl_sites(&self) -> Vec<(String, PathBuf, String)> {
+        self.sites
+            .iter()
+            .map(|s| {
+                let (http, https) = self.web_ports(s.web);
+                let url = if s.ssl && self.cert_for(&s.host).is_some() {
+                    format!("https://{}:{https}", s.host)
+                } else {
+                    format!("http://{}:{http}", s.host)
+                };
+                (s.host.clone(), s.root.clone(), url)
+            })
+            .collect()
+    }
+
+    /// Installed versions across all engines (Dashboard).
+    pub fn installed_count(&self) -> usize {
+        self.installed.values().map(Vec::len).sum()
+    }
+
+    /// Opens the import wizard on the Environment page.
+    pub fn open_import(&mut self) {
+        self.detail = None;
+        if self.wizard.is_none() {
+            self.wizard = Some(wizard::Wizard::new());
+            // The wizard offers PHP versions to install: it is an install picker.
+            self.ensure_index(Kind::Php, false);
+        }
+    }
+
+    /// Opens the empty "add site" form on the Sites page.
+    pub fn begin_add_site(&mut self) {
+        self.form = Some(Form {
+            index: None,
+            host: String::new(),
+            root: String::new(),
+            php: self
+                .active(Kind::Php)
+                .or_else(|| self.php_options().first().cloned())
+                .unwrap_or_default(),
+            ssl: false,
+            web: if self.is_installed(Kind::Apache) || !self.is_installed(Kind::Nginx) { Web::Apache } else { Web::Nginx },
+            error: None,
+        });
+    }
+
+    /// An explicit "Install" click on another page (Database, API Client).
+    pub fn request_install(&mut self, kind: Kind) {
+        if let Err(e) = self.install_latest(kind) {
+            self.last_error = Some(e);
+        }
+    }
+
+    /// One data dir for every DBX version, so connections survive upgrades.
+    pub fn launch_dbx(&self) -> Result<(), String> {
+        let exe = self.dbx_exe().ok_or_else(|| String::from("DBX is not installed"))?;
+        let data = self.paths.data(Kind::Dbx);
+        fs::create_dir_all(&data).map_err(|e| format!("Could not create {}: {e}", data.display()))?;
+        Command::new(&exe)
+            .env("DBX_DATA_DIR", &data)
+            .current_dir(exe.parent().unwrap_or(&self.paths.root))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not launch DBX: {e}"))
+    }
+
+    /// Starts installing the newest known release of `kind` (pinned or cached; no index fetch).
+    pub fn install_latest(&mut self, kind: Kind) -> Result<(), String> {
+        let rel = self
+            .releases
+            .iter()
+            .find(|r| r.kind == kind)
+            .cloned()
+            .ok_or_else(|| format!("No {} release known", kind.label()))?;
+        self.start_install(rel)
+    }
+
+    fn start_install(&mut self, rel: Release) -> Result<(), String> {
+        if self.job.is_some() {
+            return Err(String::from("Another install is running"));
+        }
+        let cancel = fetch::Cancel::default();
+        self.job = Some(Job {
+            kind: rel.kind,
+            version: rel.version.clone(),
+            rx: fetch::spawn_install_with(rel, self.paths.clone(), cancel.clone()),
+            progress: String::from("starting"),
+            cancel,
+        });
+        Ok(())
+    }
+
+    /// An "Install" click in the picker: reads the download size first, so a large one
+    /// (Flutter is about 1.9 GB) is confirmed before a byte is fetched.
+    fn request_release(&mut self, rel: Release) -> Result<(), String> {
+        if self.job.is_some() || self.size_rx.is_some() {
+            return Err(String::from("Another install is running"));
+        }
+        let url = rel.url.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(fetch::remote_size(&url));
+        });
+        self.big = None;
+        self.size_rx = Some((rel, rx));
+        Ok(())
+    }
+
+    fn poll_size(&mut self) {
+        let Some((rel, rx)) = self.size_rx.take() else { return };
+        let size = match rx.try_recv() {
+            Err(TryRecvError::Empty) => {
+                self.size_rx = Some((rel, rx));
+                return;
+            }
+            Ok(size) => size,
+            Err(TryRecvError::Disconnected) => None,
+        };
+        match size {
+            Some(bytes) if bytes >= BIG_DOWNLOAD => self.big = Some((rel, bytes)),
+            _ => {
+                if let Err(e) = self.start_install(rel) {
+                    self.last_error = Some(e);
                 }
-                Err(TryRecvError::Disconnected) => {
-                    self.offline = true;
-                    self.releases_rx = None;
-                }
-                Err(TryRecvError::Empty) => {}
             }
         }
+    }
+
+    /// The Cancel button of a running install; the worker cleans up and reports back.
+    fn cancel_install(&mut self) {
+        if let Some(job) = &self.job {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Environment variables of every active engine (`JAVA_HOME`, `GOROOT`, ...).
+    fn tool_env(&self) -> Vec<(&'static str, PathBuf)> {
+        let mut out: Vec<(&'static str, PathBuf)> = Vec::new();
+        for engine in ENGINES {
+            let Some(ver) = self.active(engine.kind) else { continue };
+            for (name, value) in shims::env_of(engine.kind, &self.paths.app_dir(engine.kind, &ver)) {
+                if !out.iter().any(|(n, _)| *n == name) {
+                    out.push((name, value));
+                }
+            }
+        }
+        out
+    }
+
+    /// Which engine owns a shim this engine also declares (`dart`: Dart SDK before Flutter).
+    fn shim_notes(&self, kind: Kind) -> Vec<String> {
+        let active = |k: Kind| self.active(k).map(|v| self.paths.app_dir(k, &v));
+        let targets = shims::targets(active, cfg!(windows));
+        engines::get(kind)
+            .shims
+            .iter()
+            .filter_map(|shim| {
+                let owner = targets.iter().find(|t| t.name == shim.name)?.owner;
+                (owner != kind).then(|| format!("the {} shim runs {} (installed); uninstall it to use this engine's own", shim.name, owner.label()))
+            })
+            .collect()
+    }
+
+    /// "<version>: <step>" while `kind` is installing.
+    pub fn job_status(&self, kind: Kind) -> Option<String> {
+        self.job
+            .as_ref()
+            .filter(|j| j.kind == kind)
+            .map(|j| format!("{}: {}", j.version, j.progress))
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// Reads the version list of `kind` from its source when the cache is missing or older
+    /// than a day (`force`: now). Called only when a picker is open.
+    fn ensure_index(&mut self, kind: Kind, force: bool) {
+        if matches!(engines::get(kind).source().map(|s| &s.index), None | Some(Index::None)) {
+            return;
+        }
+        let state = self.index.entry(kind).or_default();
+        if state.rx.is_some() || (!force && catalog::now().saturating_sub(state.at) < catalog::CACHE_TTL) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(catalog::fetch_index(kind));
+        });
+        state.rx = Some(rx);
+        state.error = None;
+    }
+
+    /// True while a version list is being read.
+    fn poll_indexes(&mut self) -> bool {
+        let mut busy = false;
+        let mut fresh: Vec<(Kind, Vec<Release>)> = Vec::new();
+        for (kind, state) in self.index.iter_mut() {
+            let Some(rx) = &state.rx else { continue };
+            match rx.try_recv() {
+                Ok(Ok(list)) => {
+                    state.rx = None;
+                    state.at = catalog::now();
+                    fresh.push((*kind, list));
+                }
+                Ok(Err(e)) => {
+                    state.rx = None;
+                    state.error = Some(e);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    state.rx = None;
+                    state.error = Some(String::from("the version list could not be read"));
+                }
+                Err(TryRecvError::Empty) => busy = true,
+            }
+        }
+        for (kind, list) in fresh {
+            if let Err(e) = catalog::save_cache(&self.paths.cache(kind), &list) {
+                self.last_error = Some(e);
+            }
+            self.releases = merged(std::mem::take(&mut self.releases), list);
+        }
+        busy
+    }
+
+    fn check_ca(&mut self) {
+        if !self.mkcert_ready() {
+            return;
+        }
+        let paths = self.paths.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Ok(ssl::ca_installed(&paths)));
+        });
+        self.ca_rx = Some(rx);
+    }
+
+    fn mkcert_exe(&self) -> PathBuf {
+        engines::resolve(&self.paths.app_dir(Kind::Mkcert, ""), engines::get(Kind::Mkcert).exe)
+    }
+
+    /// Opens the Windows file dialog on a worker; the result arrives in `tick`.
+    fn pick_file(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(platform::pick_file());
+        });
+        self.pick_rx = Some(rx);
+    }
+
+    fn install_local(&mut self, path: PathBuf) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match catalog::guess_file(&name) {
+            Some((kind, version)) => {
+                if let Err(e) = self.start_local_job(kind, version, path) {
+                    self.last_error = Some(e);
+                }
+            }
+            None => {
+                self.file_form = Some(FileForm {
+                    path,
+                    kind: Kind::Php,
+                    version: String::new(),
+                    error: None,
+                })
+            }
+        }
+    }
+
+    fn start_local_job(&mut self, kind: Kind, version: String, path: PathBuf) -> Result<(), String> {
+        if self.job.is_some() {
+            return Err(String::from("Another install is running"));
+        }
+        let single = !engines::get(kind).versioned;
+        if !single && !catalog::valid_version(&version) {
+            return Err(format!("\"{version}\" is not a version (digits and dots, e.g. 8.4.1)"));
+        }
+        if !single && self.versions(kind).contains(&version) {
+            return Err(format!("{} {version} is already installed; uninstall it first", kind.label()));
+        }
+        self.job = Some(Job {
+            kind,
+            version: version.clone(),
+            rx: fetch::spawn_install_file(kind, version, path, self.paths.clone()),
+            progress: String::from("starting"),
+            cancel: fetch::Cancel::default(),
+        });
+        Ok(())
+    }
+
+    /// The tool dirs a terminal gets in front of PATH: PHP, Composer, MySQL `bin`.
+    fn tool_path(&self, php: Option<&str>) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Some(ver) = php {
+            // A site's own PHP must win over the shim for the active one.
+            out.push(self.paths.app_dir(Kind::Php, ver));
+        }
+        out.push(self.shim_dir());
+        if php.is_none() {
+            if let Some(ver) = self.active(Kind::Php) {
+                out.push(self.paths.app_dir(Kind::Php, &ver));
+            }
+        }
+        if self.active(Kind::Composer).is_some() {
+            out.push(self.paths.app_dir(Kind::Composer, ""));
+        }
+        if let Some(ver) = self.active(Kind::Mysql) {
+            out.push(self.paths.app_dir(Kind::Mysql, &ver).join("bin"));
+        }
+        out
+    }
+
+    /// (label, draft) of every port except the FastCGI base, and the base itself.
+    fn draft_ports(&self) -> (Vec<(String, u16)>, u16) {
+        let mut named = Vec::new();
+        let mut base = self.port(engines::PHP_BASE);
+        for ((_, port), value) in engines::ports().zip(&self.port_draft) {
+            if port.key == engines::PHP_BASE {
+                base = *value;
+            } else {
+                named.push((port.label.to_string(), *value));
+            }
+        }
+        (named, base)
+    }
+
+    fn current_ports(&self) -> Vec<u16> {
+        engines::ports().map(|(_, p)| self.port(p.key)).collect()
+    }
+
+    fn save_ports(&mut self, settings: &mut Settings) -> Result<(), String> {
+        let (named, base) = self.draft_ports();
+        engines::validate_ports(&named, base, &self.pool_versions())?;
+        let draft: Vec<(&'static str, u16)> = engines::ports().map(|(_, p)| p.key).zip(self.port_draft.iter().copied()).collect();
+        for (key, value) in &draft {
+            settings.set_port(key, *value);
+        }
+        settings.save()?;
+        let running = self.stack_running();
+        self.ports = draft.into_iter().collect();
+        if self.active(Kind::Apache).is_some() {
+            self.write_apache()?;
+        }
+        if self.active(Kind::Nginx).is_some() {
+            self.write_nginx()?;
+        }
+        for engine in ENGINES {
+            let Run::Sql(sql) = engine.run else { continue };
+            // A running server keeps its cnf until restart: graceful stop must still reach the old port.
+            for ver in self.versions(engine.kind) {
+                let datadir = self.paths.data_ver(engine.kind, &ver);
+                if mysql::ini_path(sql, &datadir).is_file() && !self.sup.is_running(&svc_key(engine.kind, &ver)) {
+                    mysql::write_ini(sql, &datadir, self.port(sql.port))?;
+                    self.write_cnf_port(engine.kind, &ver)?;
+                }
+            }
+        }
+        self.ports_restart = running;
+        Ok(())
+    }
+
+    fn restart_running(&mut self) -> Result<(), String> {
+        let web = self.web_running();
+        let services = self.running_services();
+        self.stop_stack();
+        let mut errors = Vec::new();
+        if web {
+            if let Err(e) = self.start_web() {
+                errors.push(e);
+            }
+        }
+        for (kind, ver) in services {
+            if let Err(e) = self.start_engine(kind, &ver) {
+                errors.push(e);
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
+        }
+    }
+
+    pub fn tick(&mut self, ctx: &egui::Context) {
+        let index_busy = self.poll_indexes();
         let mut done = None;
         if let Some(job) = &mut self.job {
             loop {
@@ -173,16 +696,109 @@ impl EnvState {
             }
         }
         if let Some(result) = done {
-            self.job = None;
+            let kind = self.job.take().map(|j| j.kind);
             match result {
                 Ok(_) => {
-                    self.refresh();
                     self.last_error = None;
+                    self.refresh();
+                    if kind == Some(Kind::Mkcert) {
+                        self.check_ca();
+                    }
                 }
+                Err(e) if e == fetch::CANCELLED => self.notice = Some(e),
                 Err(e) => self.last_error = Some(e),
             }
         }
-        if self.job.is_some() || self.releases_rx.is_some() {
+        self.poll_size();
+        if let Some(rx) = &self.env_rx {
+            match rx.try_recv() {
+                Ok(Ok(count)) => {
+                    self.env_rx = None;
+                    self.notice = Some(format!("{count} user environment variables written; reopen terminals to see them"));
+                }
+                Ok(Err(e)) => {
+                    self.env_rx = None;
+                    self.last_error = Some(e);
+                }
+                Err(TryRecvError::Disconnected) => self.env_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        self.poll_sql_job();
+        self.poll_init_job();
+        let wizard_busy = self.wizard_tick();
+        if let Some(rx) = &self.ca_rx {
+            match rx.try_recv() {
+                Ok(Ok(trusted)) => {
+                    self.ca_trusted = Some(trusted);
+                    self.ca_rx = None;
+                }
+                Ok(Err(e)) => {
+                    self.last_error = Some(e);
+                    self.ca_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.ca_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.path_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.path_rx = None;
+                    match result {
+                        Ok(on) => self.on_path = Some(on),
+                        Err(e) => self.last_error = Some(e),
+                    }
+                }
+                Err(TryRecvError::Disconnected) => self.path_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.folder_rx {
+            match rx.try_recv() {
+                Ok(picked) => {
+                    self.folder_rx = None;
+                    match (picked, self.form.as_mut()) {
+                        (Ok(Some(dir)), Some(form)) => {
+                            form.root = dir.display().to_string();
+                            if form.host.trim().is_empty() {
+                                form.host = default_host(&form.root);
+                            }
+                        }
+                        (Err(e), _) => self.form_error(e),
+                        _ => {}
+                    }
+                }
+                Err(TryRecvError::Disconnected) => self.folder_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.pick_rx {
+            match rx.try_recv() {
+                Ok(picked) => {
+                    self.pick_rx = None;
+                    match picked {
+                        Ok(Some(path)) => self.install_local(path),
+                        Ok(None) => {}
+                        Err(e) => self.last_error = Some(e),
+                    }
+                }
+                Err(TryRecvError::Disconnected) => self.pick_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if self.job.is_some()
+            || index_busy
+            || self.size_rx.is_some()
+            || self.env_rx.is_some()
+            || self.sql_job.is_some()
+            || self.init_job.is_some()
+            || self.ca_rx.is_some()
+            || self.pick_rx.is_some()
+            || self.path_rx.is_some()
+            || self.folder_rx.is_some()
+            || wizard_busy
+        {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         self.sup.tick();
@@ -195,46 +811,45 @@ impl EnvState {
         for kind in Kind::ALL {
             self.installed.insert(kind, fetch::installed(&self.paths, kind));
         }
+        if let Err(e) = self.write_shims() {
+            self.last_error = Some(e);
+        }
     }
 
-    pub fn show_environment(&mut self, ui: &mut Ui, p: &Palette, settings: &mut Settings) {
-        let p = *p;
-        card(ui, &p, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                card_title(ui, "Stack", "Apache and PHP pools for saved sites", &p);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ghost_button(ui, "Stop stack", Icon::Close, &p).clicked() {
-                        self.stop_stack();
-                    }
-                    if action_button(ui, "Start stack", Icon::Play, false, &p, true).clicked() {
-                        match self.start_stack() {
-                            Ok(()) => self.last_error = None,
-                            Err(e) => self.last_error = Some(e),
-                        }
-                    }
-                    if ui.checkbox(&mut self.autostart, "Start on launch").changed() {
-                        settings.env_autostart = self.autostart;
-                        if let Err(e) = settings.save() {
-                            self.autostart = !self.autostart;
-                            settings.env_autostart = self.autostart;
-                            self.last_error = Some(e);
-                        }
-                    }
-                });
+    fn shim_dir(&self) -> PathBuf {
+        self.paths.root.join("bin")
+    }
+
+    /// `<root>\bin\*.cmd` pointing at the active versions.
+    fn write_shims(&self) -> Result<(), String> {
+        let active = |kind: Kind| self.active(kind).map(|v| self.paths.app_dir(kind, &v));
+        let mut targets = shims::targets(active, cfg!(windows));
+        // Not every version ships every tool (Node 25+ has no corepack).
+        targets.retain(|t| t.argv.iter().all(|path| path.is_file()));
+        shims::write(&self.shim_dir(), &targets)
+    }
+
+    /// Reads (or, on an explicit click, changes) whether the shim dir is on the user PATH.
+    fn path_job(&mut self, change: Option<bool>) {
+        let dir = self.shim_dir();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(match change {
+                Some(on) => shims::set_on_user_path(&dir, on),
+                None => shims::on_user_path(&dir),
             });
         });
-        ui.add_space(12.0);
+        self.path_rx = Some(rx);
+    }
+
+    fn show_error(&mut self, ui: &mut Ui, p: &Palette) {
         if let Some(error) = self.last_error.clone() {
-            egui::Frame::new()
-                .fill(super::theme::alpha(p.danger, 24))
-                .corner_radius(8)
-                .inner_margin(10)
-                .show(ui, |ui| {
+            p.banner(p.danger_fill)
+                .show_glass(ui, p, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(error).color(p.danger).size(11.0));
+                        ui.label(RichText::new(error).color(p.text).size(11.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if action_button(ui, "Dismiss", Icon::Close, false, &p, true).clicked() {
+                            if action_button(ui, "Dismiss", Icon::Close, false, p, true).clicked() {
                                 self.last_error = None;
                             }
                         });
@@ -242,90 +857,106 @@ impl EnvState {
                 });
             ui.add_space(10.0);
         }
-        if self.offline {
+    }
+
+    fn path_card(&mut self, ui: &mut Ui, p: &Palette) {
+        card(ui, p, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let hint = format!("php, composer, mysql and more as shims in {}", self.shim_dir().display());
+                ui.vertical(|ui| card_title(ui, "Command line", &hint, p));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.path_rx.is_some() {
+                        ui.label(RichText::new("checking PATH").color(p.faint).size(10.5));
+                    } else if self.on_path == Some(true) {
+                        if ghost_button(ui, "Remove from PATH", Icon::Close, p).clicked() {
+                            self.path_job(Some(false));
+                        }
+                        badge(ui, "On PATH", p.success_fill, p);
+                    } else {
+                        if action_button(ui, "Add to PATH", Icon::Plus, false, p, true).clicked() {
+                            self.path_job(Some(true));
+                        }
+                        badge(ui, "Not on PATH", p.idle_fill, p);
+                    }
+                });
+            });
             ui.label(
-                RichText::new("offline: showing built-in versions")
+                RichText::new("Changes the user PATH only. Reopen terminals afterwards.")
                     .color(p.faint)
                     .size(10.5),
             );
-            ui.add_space(6.0);
-        }
+            // Shims and the glint Terminal already set these; writing them for the whole user
+            // account is a separate choice.
+            let vars = self.tool_env();
+            if !vars.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Also set user environment variables:").color(p.muted).size(11.0));
+                    for (name, value) in &vars {
+                        ui.label(RichText::new(format!("{name}={}", value.display())).color(p.text).size(10.5));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if self.env_rx.is_some() {
+                        ui.label(RichText::new("writing…").color(p.faint).size(10.5));
+                    } else if ghost_button(ui, "Write these to my user environment", Icon::Check, p).clicked() {
+                        let (tx, rx) = mpsc::channel();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(shims::set_user_env(&vars).map(|()| vars.len()));
+                        });
+                        self.env_rx = Some(rx);
+                    }
+                    ui.label(RichText::new("Optional. Only this button writes them (HKCU\\Environment); nothing else does.").color(p.faint).size(10.5));
+                });
+            }
+        });
+    }
 
-        let mut actions = Vec::new();
-        for kind in Kind::ALL {
-            let installed = self.installed.get(&kind).map(Vec::as_slice).unwrap_or(&[]);
-            actions.extend(kind_card(
-                ui,
-                &p,
-                kind,
-                installed,
-                &self.releases,
-                self.job.as_ref(),
-                self.confirm.as_ref(),
-                self.ext_open.as_deref(),
-                &self.restart,
-                &self.paths,
-                self.php_port_base,
-                self.mysql_port,
-            ));
+    fn file_form_card(&mut self, ui: &mut Ui, p: &Palette) {
+        let mut install = false;
+        let mut cancel = false;
+        if let Some(form) = self.file_form.as_mut() {
+            card(ui, p, |ui| {
+                ui.set_width(ui.available_width());
+                card_title(ui, "Install from file", "glint could not tell the engine and version from the file name", p);
+                ui.add_space(8.0);
+                ui.label(RichText::new(form.path.display().to_string()).color(p.text).size(11.0));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("file-kind")
+                        .selected_text(form.kind.label())
+                        .show_ui(ui, |ui| {
+                            for kind in Kind::ALL {
+                                ui.selectable_value(&mut form.kind, kind, kind.label());
+                            }
+                        });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.version)
+                            .hint_text("version, e.g. 8.4.1")
+                            .desired_width(160.0),
+                    );
+                    if action_button(ui, "Install", Icon::Check, false, p, true).clicked() {
+                        install = true;
+                    }
+                    if ghost_button(ui, "Cancel", Icon::Close, p).clicked() {
+                        cancel = true;
+                    }
+                });
+                if let Some(error) = &form.error {
+                    ui.label(RichText::new(error).color(p.danger).size(11.0));
+                }
+            });
             ui.add_space(12.0);
         }
-
-        for action in actions {
-            match action {
-                Action::Install(rel) => match spawn(&rel, &self.paths) {
-                    Ok(rx) => {
-                        self.job = Some(Job {
-                            kind: rel.kind,
-                            version: rel.version,
-                            rx,
-                            progress: String::from("starting"),
-                        });
-                        self.confirm = None;
-                    }
-                    Err(e) => self.last_error = Some(e),
-                },
-                Action::AskUninstall(kind, ver) => self.confirm = Some((kind, ver)),
-                Action::CancelConfirm => self.confirm = None,
-                Action::Uninstall(kind, ver) => {
-                    self.confirm = None;
-                    match fetch::uninstall(&self.paths, kind, &ver) {
-                        Ok(()) => {
-                            self.restart.retain(|v| v != &ver);
-                            if self.ext_open.as_deref() == Some(ver.as_str()) {
-                                self.ext_open = None;
-                            }
-                            self.refresh();
-                        }
-                        Err(e) => self.last_error = Some(e),
-                    }
-                }
-                Action::OpenIni(ver) => {
-                    let ini = self.paths.app_dir(Kind::Php, &ver).join("php.ini");
-                    if let Err(e) = open_path(&ini) {
-                        self.last_error = Some(e);
-                    }
-                }
-                Action::ToggleExtensions(ver) => {
-                    self.ext_open = if self.ext_open.as_deref() == Some(ver.as_str()) {
-                        None
-                    } else {
-                        Some(ver)
-                    };
-                }
-                Action::ToggleExt { version, name, on } => {
-                    let ini = self.paths.app_dir(Kind::Php, &version).join("php.ini");
-                    match fs::read_to_string(&ini) {
-                        Ok(text) => {
-                            let updated = phpini::set_extension(&text, &name, on);
-                            if let Err(e) = fs::write(&ini, updated) {
-                                self.last_error = Some(format!("Could not write php.ini: {e}"));
-                            } else if !self.restart.contains(&version) {
-                                self.restart.push(version);
-                            }
-                        }
-                        Err(e) => self.last_error = Some(format!("Could not read php.ini: {e}")),
-                    }
+        if cancel {
+            self.file_form = None;
+        }
+        if install {
+            if let Some(form) = self.file_form.take() {
+                let version = form.version.trim().to_string();
+                if let Err(e) = self.start_local_job(form.kind, version, form.path.clone()) {
+                    self.file_form = Some(FileForm { error: Some(e), ..form });
                 }
             }
         }
@@ -334,38 +965,60 @@ impl EnvState {
     pub fn show_sites(&mut self, ui: &mut Ui, p: &Palette) {
         let p = *p;
         if let Some(error) = self.sites_error.clone() {
-            egui::Frame::new()
-                .fill(super::theme::alpha(p.danger, 24))
-                .corner_radius(8)
-                .inner_margin(10)
-                .show(ui, |ui| {
-                    ui.label(RichText::new(error).color(p.danger).size(11.0));
+            p.banner(p.danger_fill)
+                .show_glass(ui, &p, |ui| {
+                    ui.label(RichText::new(error).color(p.text).size(11.0));
                 });
             ui.add_space(8.0);
         }
         if !self.conflicts.is_empty() {
-            egui::Frame::new()
-                .fill(super::theme::alpha(p.warning, 24))
-                .corner_radius(8)
-                .inner_margin(10)
-                .show(ui, |ui| {
+            p.banner(p.warning_fill)
+                .show_glass(ui, &p, |ui| {
                     ui.label(
                         RichText::new(format!(
                             "hosts file also maps {} outside glint's block",
                             self.conflicts.join(", ")
                         ))
-                        .color(p.warning)
+                        .color(p.text)
                         .size(11.0),
                     );
                 });
             ui.add_space(8.0);
         }
 
+        if self.mkcert_ready() && self.ca_trusted == Some(false) {
+            p.banner(p.warning_fill)
+                .show_glass(ui, &p, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("glint's local CA is not trusted yet; HTTPS sites will show a browser warning.")
+                                .color(p.text)
+                                .size(11.0),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.ca_rx.is_none()
+                                && action_button(ui, "Install CA", Icon::Check, false, &p, true).clicked()
+                            {
+                                // mkcert -install makes Windows show its own confirmation dialog.
+                                let (mkcert, paths) = (self.mkcert_exe(), self.paths.clone());
+                                let (tx, rx) = mpsc::channel();
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(ssl::install_ca(&mkcert, &paths).map(|_| ssl::ca_installed(&paths)));
+                                });
+                                self.ca_rx = Some(rx);
+                            }
+                        });
+                    });
+                });
+            ui.add_space(8.0);
+        }
+
         let mut action = None;
+        let running = self.stack_running();
         card(ui, &p, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                card_title(ui, "Sites", "Local *.test sites and their PHP versions", &p);
+                ui.vertical(|ui| card_title(ui, "Sites", "Local *.test sites and their PHP versions", &p));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if action_button(ui, "Add site", Icon::Plus, false, &p, true).clicked() {
                         action = Some(SiteAction::Add);
@@ -382,28 +1035,11 @@ impl EnvState {
             });
             ui.add_space(8.0);
             if self.sites.is_empty() {
-                ui.label(
-                    RichText::new("No sites yet. Add one to generate a vhost and hosts entry.")
-                        .color(p.muted)
-                        .size(11.0),
-                );
+                empty_hint(ui, Icon::Link, "No sites yet", "Add one to generate a vhost and hosts entry.", &p);
             }
             for (idx, site) in self.sites.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        let url = format!("{}:{}", site.host, self.http);
-                        ui.label(RichText::new(url).color(p.text).size(12.0).strong());
-                        ui.label(
-                            RichText::new(format!(
-                                "{} — PHP {}{}",
-                                site.root.display(),
-                                site.php,
-                                if site.ssl { " — HTTPS" } else { "" }
-                            ))
-                            .color(p.faint)
-                            .size(10.0),
-                        );
-                    });
+                    stack_badge(ui, running, &p);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ghost_button(ui, "Delete", Icon::Trash, &p).clicked() {
                             action = Some(SiteAction::Delete(idx));
@@ -414,14 +1050,36 @@ impl EnvState {
                         if ghost_button(ui, "Open", Icon::External, &p).clicked() {
                             action = Some(SiteAction::Open(idx));
                         }
+                        if ghost_button(ui, "Terminal", Icon::Terminal, &p).clicked() {
+                            action = Some(SiteAction::Terminal(idx));
+                        }
+                        // Buttons first, then the texts in the space that is left: long paths are cut, not overlapped.
+                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            let url = self.site_http(site);
+                            ui.add(egui::Label::new(RichText::new(url).color(p.text).font(super::theme::bold(12.5))).truncate());
+                            let detail = format!(
+                                "{} — PHP {}{} — {}",
+                                site.web.label(),
+                                site.php,
+                                if site.ssl { " — HTTPS" } else { "" },
+                                site.root.display()
+                            );
+                            ui.add(egui::Label::new(RichText::new(&detail).color(p.faint).size(10.0)).truncate()).on_hover_text(detail);
+                        });
                     });
                 });
-                ui.separator();
+                if idx + 1 < self.sites.len() {
+                    ui.separator();
+                }
             }
         });
 
         let mkcert_ready = self.mkcert_ready();
         let php_versions = self.php_options();
+        let web_note: Vec<(Web, bool, u16)> = Web::ALL
+            .into_iter()
+            .map(|w| (w, self.is_installed(w.kind()), self.web_ports(w).0))
+            .collect();
         let mut form_action = None;
         if let Some(form) = self.form.as_mut() {
             ui.add_space(12.0);
@@ -430,7 +1088,7 @@ impl EnvState {
                 card_title(
                     ui,
                     if form.index.is_some() { "Edit site" } else { "Add site" },
-                    "Host name, document root and PHP version",
+                    "Host name, document root, web server and PHP version",
                     &p,
                 );
                 ui.add_space(10.0);
@@ -441,6 +1099,7 @@ impl EnvState {
                         ui.label(RichText::new("Host").color(p.muted).size(11.0));
                         ui.add(
                             egui::TextEdit::singleline(&mut form.host)
+                                .margin(egui::Margin::symmetric(8, 5))
                                 .hint_text("app.test")
                                 .desired_width(320.0),
                         );
@@ -450,6 +1109,7 @@ impl EnvState {
                         ui.horizontal(|ui| {
                             let root_edit = ui.add(
                                 egui::TextEdit::singleline(&mut form.root)
+                                .margin(egui::Margin::symmetric(8, 5))
                                     .hint_text("D:/projects/app/public")
                                     .desired_width(320.0),
                             );
@@ -477,6 +1137,16 @@ impl EnvState {
                             });
                         ui.end_row();
 
+                        ui.label(RichText::new("Web server").color(p.muted).size(11.0));
+                        ui.horizontal(|ui| {
+                            for (web, installed, port) in &web_note {
+                                let text = if *installed { format!("{} (port {port})", web.label()) } else { format!("{} (not installed)", web.label()) };
+                                ui.radio_value(&mut form.web, *web, text);
+                                ui.add_space(8.0);
+                            }
+                        });
+                        ui.end_row();
+
                         ui.label(RichText::new("HTTPS").color(p.muted).size(11.0));
                         ui.add_enabled(
                             mkcert_ready,
@@ -484,6 +1154,14 @@ impl EnvState {
                         );
                         ui.end_row();
                     });
+                if form.web == Web::Nginx {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Nginx ignores .htaccess: rewrite rules, redirects and access rules in it do not apply. Routing through index.php (Laravel, CodeIgniter) works; put anything else in this site's custom include (Environment > Nginx > Files).")
+                            .color(p.warning)
+                            .size(10.5),
+                    );
+                }
                 if let Some(error) = &form.error {
                     ui.add_space(6.0);
                     ui.label(RichText::new(error).color(p.danger).size(11.0));
@@ -501,16 +1179,7 @@ impl EnvState {
         }
 
         match action {
-            Some(SiteAction::Add) => {
-                self.form = Some(Form {
-                    index: None,
-                    host: String::new(),
-                    root: String::new(),
-                    php: php_versions.first().cloned().unwrap_or_default(),
-                    ssl: false,
-                    error: None,
-                });
-            }
+            Some(SiteAction::Add) => self.begin_add_site(),
             Some(SiteAction::Edit(idx)) => {
                 if let Some(site) = self.sites.get(idx) {
                     self.form = Some(Form {
@@ -519,6 +1188,7 @@ impl EnvState {
                         root: site.root.display().to_string(),
                         php: site.php.clone(),
                         ssl: site.ssl,
+                        web: site.web,
                         error: None,
                     });
                 }
@@ -535,12 +1205,21 @@ impl EnvState {
                     }
                 }
             }
+            Some(SiteAction::Terminal(idx)) => {
+                if let Some(site) = self.sites.get(idx) {
+                    // A Laravel-style `public` docroot opens the project folder above it.
+                    let dir = match site.root.file_name().and_then(|n| n.to_str()) {
+                        Some("public") => site.root.parent().unwrap_or(&site.root).to_path_buf(),
+                        _ => site.root.clone(),
+                    };
+                    if let Err(e) = super::spawn_terminal(&dir, &self.tool_path(Some(&site.php)), &self.tool_env()) {
+                        self.last_error = Some(e);
+                    }
+                }
+            }
             Some(SiteAction::Open(idx)) => {
                 if let Some(site) = self.sites.get(idx) {
-                    let _ = open_path(&PathBuf::from(format!(
-                        "http://{}:{}/",
-                        site.host, self.http
-                    )));
+                    let _ = open_path(&PathBuf::from(format!("http://{}/", self.site_http(site))));
                 }
             }
             None => {}
@@ -550,13 +1229,13 @@ impl EnvState {
             Some(FormAction::Save) => self.save_form(),
             Some(FormAction::Cancel) => self.form = None,
             Some(FormAction::Browse) => {
-                if let Some(form) = self.form.as_ref() {
-                    let target = sites::suggest_root(&PathBuf::from(form.root.trim()));
-                    let _ = open_path(if target.is_dir() {
-                        &target
-                    } else {
-                        &self.paths.root
+                if let (Some(form), None) = (self.form.as_ref(), self.folder_rx.as_ref()) {
+                    let start = form.root.trim().to_string();
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(platform::pick_folder(&start));
                     });
+                    self.folder_rx = Some(rx);
                 }
             }
             None => {}
@@ -568,7 +1247,7 @@ impl EnvState {
     }
 
     fn php_options(&self) -> Vec<String> {
-        let mut versions = self.installed.get(&Kind::Php).cloned().unwrap_or_default();
+        let mut versions = self.versions(Kind::Php);
         if let Some(form) = self.form.as_ref() {
             if !form.php.is_empty() && !versions.iter().any(|v| v == &form.php) {
                 versions.push(form.php.clone());
@@ -577,20 +1256,32 @@ impl EnvState {
         versions
     }
 
-    fn cert_for(&self, _host: &str) -> Option<(PathBuf, PathBuf)> {
-        None
+    fn cert_for(&self, host: &str) -> Option<(PathBuf, PathBuf)> {
+        let (cert, key) = ssl::cert_paths(&self.paths, host);
+        (cert.is_file() && key.is_file()).then_some((cert, key))
     }
 
+    /// Issues missing certificates for HTTPS sites; without mkcert they stay HTTP-only.
+    fn ensure_certs(&self) -> Result<(), String> {
+        let mkcert = self.mkcert_exe();
+        if !mkcert.is_file() {
+            return Ok(());
+        }
+        for site in self.sites.iter().filter(|s| s.ssl) {
+            ssl::ensure_cert(&mkcert, &self.paths, &site.host)?;
+        }
+        Ok(())
+    }
+
+    /// Does an Apache site serve HTTPS (so Apache needs its HTTPS port)?
     fn ssl_active(&self) -> bool {
         self.sites
             .iter()
-            .any(|site| site.ssl && self.cert_for(&site.host).is_some())
+            .any(|site| site.web == Web::Apache && site.ssl && self.cert_for(&site.host).is_some())
     }
 
     fn mkcert_ready(&self) -> bool {
-        self.installed
-            .get(&Kind::Mkcert)
-            .is_some_and(|versions| !versions.is_empty())
+        self.is_installed(Kind::Mkcert)
     }
 
     fn host_list(&self) -> Vec<String> {
@@ -598,44 +1289,56 @@ impl EnvState {
     }
 
     fn php_ports(&self, version: &str) -> Vec<u16> {
-        let first = php_first_port(version, self.php_port_base);
+        let first = php_first_port(version, self.port(engines::PHP_BASE));
         (0..4).map(|i| first + i as u16).collect()
     }
 
     fn apache_root(&self) -> Result<PathBuf, String> {
         let version = self
-            .installed
-            .get(&Kind::Apache)
-            .and_then(|versions| versions.last())
+            .active(Kind::Apache)
             .ok_or_else(|| String::from("Install Apache first"))?;
-        Ok(self.paths.app_dir(Kind::Apache, version))
+        Ok(self.paths.app_dir(Kind::Apache, &version))
     }
 
     fn write_apache(&self) -> Result<(), String> {
         let root = self.apache_root()?;
+        self.ensure_certs()?;
         apache::write_all(
             &root,
             &self.paths,
             &self.sites,
             |version| self.php_ports(version),
-            self.http,
-            self.https,
+            self.port("apache_http"),
+            self.port("apache_https"),
             |host| self.cert_for(host),
         )
     }
-
     fn commit_sites(&mut self) -> Result<(), String> {
         if let Some(error) = &self.sites_error {
             return Err(format!("{error} (fix or delete the file first)"));
         }
         sites::save(&self.sites_path(), &self.sites)?;
-        self.write_apache()?;
+        // Every site needs its server's config; a server no site uses is rewritten when installed.
+        for web in Web::ALL {
+            let used = self.sites.iter().any(|s| s.web == web);
+            if !used && !self.is_installed(web.kind()) {
+                continue;
+            }
+            match web {
+                Web::Apache => self.write_apache()?,
+                Web::Nginx => self.write_nginx()?,
+            }
+        }
         if self.host_list() != self.applied_hosts {
             self.sync_hosts()?;
         }
         if self.sup.is_running("apache") {
             self.sup.stop("apache", None, Duration::from_secs(3));
             self.start_apache()?;
+        }
+        if self.sup.is_running("nginx") {
+            self.stop_nginx();
+            self.start_nginx()?;
         }
         Ok(())
     }
@@ -695,6 +1398,7 @@ impl EnvState {
             root,
             php: form.php.clone(),
             ssl: form.ssl && self.mkcert_ready(),
+            web: form.web,
         };
         let index = match form.index {
             Some(idx) if idx < self.sites.len() => {
@@ -731,7 +1435,7 @@ impl EnvState {
 
     fn start_apache(&mut self) -> Result<(), String> {
         let root = self.apache_root()?;
-        let httpd = root.join("bin").join("httpd.exe");
+        let httpd = engines::resolve(&root, engines::get(Kind::Apache).exe);
         if !httpd.is_file() {
             return Err(format!("{} is missing", httpd.display()));
         }
@@ -756,102 +1460,17 @@ impl EnvState {
                 message
             });
         }
-        let mut ports = vec![self.http];
+        let mut ports = vec![self.port("apache_http")];
         if self.ssl_active() {
-            ports.push(self.https);
+            ports.push(self.port("apache_https"));
         }
         let mut cmd = Command::new(&httpd);
         cmd.arg("-f").arg(&conf).current_dir(&root);
         self.sup.start(procs::Svc::Apache, cmd, &ports)
     }
 
-    fn start_stack(&mut self) -> Result<(), String> {
-        self.write_apache()?;
-        let root = self.apache_root()?;
-        let httpd = root.join("bin").join("httpd.exe");
-        if !httpd.is_file() {
-            return Err(format!("{} is missing", httpd.display()));
-        }
-        let mut work: Vec<(procs::Svc, PathBuf, u16)> = Vec::new();
-        let mut versions: Vec<String> = Vec::new();
-        for site in &self.sites {
-            if !versions.contains(&site.php) {
-                versions.push(site.php.clone());
-            }
-        }
-        for version in versions {
-            let installed = self
-                .installed
-                .get(&Kind::Php)
-                .is_some_and(|list| list.iter().any(|v| v == &version));
-            if !installed {
-                return Err(format!("PHP {version} is not installed"));
-            }
-            let app = self.paths.app_dir(Kind::Php, &version);
-            if !app.join("php-cgi.exe").is_file() {
-                return Err(format!("{} is missing", app.join("php-cgi.exe").display()));
-            }
-            for (index, port) in self.php_ports(&version).into_iter().enumerate() {
-                work.push((
-                    procs::Svc::PhpCgi {
-                        ver: version.clone(),
-                        i: index as u8,
-                    },
-                    app.clone(),
-                    port,
-                ));
-            }
-        }
-        let apache_running = self.sup.is_running("apache");
-        for (svc, _, port) in &work {
-            if !self.sup.is_running(&svc.key()) {
-                ensure_free(*port)?;
-            }
-        }
-        if !apache_running {
-            ensure_free(self.http)?;
-        }
-        let mut started: Vec<String> = Vec::new();
-        let mut items: Vec<(procs::Svc, Command, Vec<u16>)> = Vec::new();
-        for (svc, app, port) in work {
-            if self.sup.is_running(&svc.key()) {
-                continue;
-            }
-            let key = svc.key();
-            let mut cmd = Command::new(app.join("php-cgi.exe"));
-            cmd.current_dir(&app)
-                .arg("-b")
-                .arg(format!("127.0.0.1:{port}"));
-            started.push(key);
-            items.push((svc, cmd, vec![port]));
-        }
-        if let Err(e) = self.sup.start_group(items) {
-            return Err(e);
-        }
-        if !apache_running {
-            if let Err(e) = self.start_apache() {
-                for key in started {
-                    self.sup.stop(&key, None, Duration::from_secs(2));
-                }
-                return Err(e);
-            }
-        }
-        Ok(())
-    }
-
-    fn stop_stack(&mut self) {
-        self.sup.stop("apache", None, Duration::from_secs(3));
-        for version in self.pool_versions() {
-            for i in 0..4u8 {
-                let key = procs::Svc::PhpCgi { ver: version.clone(), i }.key();
-                self.sup.stop(&key, None, Duration::from_secs(2));
-            }
-        }
-        self.last_error = None;
-    }
-
     fn pool_versions(&self) -> Vec<String> {
-        let mut versions = self.installed.get(&Kind::Php).cloned().unwrap_or_default();
+        let mut versions = self.versions(Kind::Php);
         for site in &self.sites {
             if !versions.contains(&site.php) {
                 versions.push(site.php.clone());
@@ -859,47 +1478,24 @@ impl EnvState {
         }
         versions
     }
-
-    fn stack_running(&self) -> bool {
-        self.sup.is_running("apache")
-            || self.pool_versions().iter().any(|version| {
-                (0..4u8).any(|i| {
-                    self.sup.is_running(
-                        &procs::Svc::PhpCgi {
-                            ver: version.clone(),
-                            i,
-                        }
-                        .key(),
-                    )
-                })
-            })
-    }
 }
 
-fn spawn(rel: &Release, paths: &EnvPaths) -> Result<Receiver<JobMsg>, String> {
-    Ok(fetch::spawn_install(rel.clone(), paths.clone()))
-}
-
-fn fetch_releases() -> Vec<Release> {
-    use std::process::{Command, Stdio};
-    let output = platform::run_hidden(Command::new("curl").args([
-        "-fsSL",
-        "--max-time",
-        "20",
-        "https://windows.php.net/downloads/releases/releases.json",
-    ]))
-    .stdin(Stdio::null())
-    .stderr(Stdio::null())
-    .output();
-    match output {
-        Ok(out) if out.status.success() => {
-            match String::from_utf8(out.stdout) {
-                Ok(text) => catalog::php_from_releases_json(&text),
-                Err(_) => Vec::new(),
-            }
+impl Drop for EnvState {
+    /// `Supervisor`'s own Drop kills; databases and graceful services must shut down cleanly first.
+    fn drop(&mut self) {
+        for (kind, ver) in self.running_services() {
+            self.stop_engine(kind, &ver);
         }
-        _ => Vec::new(),
+        self.stop_nginx();
     }
+}
+
+fn set_port_line(cnf: &str, port: u16) -> String {
+    cnf.lines()
+        .map(|line| if line.starts_with("port=") { format!("port={port}") } else { line.to_string() })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
 }
 
 fn php_first_port(ver: &str, base: u16) -> u16 {
@@ -944,172 +1540,774 @@ fn ensure_free(port: u16) -> Result<(), String> {
         .map_err(|e| format!("127.0.0.1:{port} is not available: {e}"))
 }
 
-fn status_dot(ui: &mut Ui, color: egui::Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(8.0), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), 3.5, color);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn kind_card(
-    ui: &mut Ui,
-    p: &Palette,
-    kind: Kind,
-    installed: &[String],
-    releases: &[Release],
-    job: Option<&Job>,
-    confirm: Option<&(Kind, String)>,
-    ext_open: Option<&str>,
-    restart: &[String],
-    paths: &EnvPaths,
-    php_port_base: u16,
-    mysql_port: u16,
-) -> Vec<Action> {
-    let mut actions = Vec::new();
-    card(ui, p, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                card_title(ui, kind.label(), kind_hint(kind), p);
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let busy = job.filter(|j| j.kind == kind);
-                if let Some(job) = busy {
-                    ui.label(
-                        RichText::new(format!("{}: {}", job.version, job.progress))
-                            .color(p.muted)
-                            .size(10.5),
-                    );
-                } else {
-                    let available: Vec<&Release> = releases
-                        .iter()
-                        .filter(|r| r.kind == kind && !installed.iter().any(|v| v == &r.version))
-                        .collect();
-                    ui.push_id(("install", kind.slug()), |ui| {
-                        egui::ComboBox::from_id_salt("version")
-                            .selected_text("Install version")
-                            .width(150.0)
-                            .show_ui(ui, |ui| {
-                                for rel in &available {
-                                    if ui.selectable_label(false, &rel.version).clicked() {
-                                        actions.push(Action::Install((*rel).clone()));
-                                    }
-                                }
-                                if available.is_empty() {
-                                    ui.label(RichText::new("All known versions installed").color(p.faint).size(10.5));
-                                }
-                            });
-                    });
-                }
-            });
-        });
-        ui.add_space(8.0);
-        if installed.is_empty() {
-            ui.label(RichText::new("Not installed").color(p.faint).size(11.0));
-            return;
-        }
-        for ver in installed {
-            ui.horizontal(|ui| {
-                status_dot(ui, p.success);
-                ui.label(RichText::new(ver).color(p.text).size(12.0).strong());
-                match kind {
-                    Kind::Php => {
-                        let first = php_first_port(ver, php_port_base);
-                        ui.label(
-                            RichText::new(format!("ports {first}-{}", first + 3))
-                                .color(p.faint)
-                                .size(10.5),
-                        );
-                    }
-                    Kind::Mysql => {
-                        ui.label(
-                            RichText::new(format!("port {mysql_port}"))
-                                .color(p.faint)
-                                .size(10.5),
-                        );
-                    }
-                    _ => {}
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some((k, v)) = confirm.filter(|(k, v)| k == &kind && v == ver) {
-                        if action_button(ui, "Remove", Icon::Trash, true, p, true).clicked() {
-                            actions.push(Action::Uninstall(*k, v.clone()));
-                        }
-                        if ghost_button(ui, "Cancel", Icon::Close, p).clicked() {
-                            actions.push(Action::CancelConfirm);
-                        }
-                    } else if ghost_button(ui, "Uninstall", Icon::Trash, p).clicked() {
-                        actions.push(Action::AskUninstall(kind, ver.clone()));
-                    }
-                    if kind == Kind::Php {
-                        if ghost_button(ui, "Extensions", Icon::Layers, p).clicked() {
-                            actions.push(Action::ToggleExtensions(ver.clone()));
-                        }
-                        if ghost_button(ui, "php.ini", Icon::FileText, p).clicked() {
-                            actions.push(Action::OpenIni(ver.clone()));
-                        }
-                    }
-                });
-            });
-            if kind == Kind::Php && ext_open == Some(ver.as_str()) {
-                let ini = paths.app_dir(Kind::Php, ver).join("php.ini");
-                match fs::read_to_string(&ini) {
-                    Ok(text) => {
-                        let ext_dir = paths.app_dir(Kind::Php, ver).join("ext");
-                        let list = phpini::extensions(&text);
-                        ui.indent(("extensions", ver), |ui| {
-                            if list.is_empty() {
-                                ui.label(RichText::new("No extensions listed in php.ini").color(p.faint).size(10.5));
-                            }
-                            for (name, enabled) in list {
-                                if !ext_dir.join(format!("php_{name}.dll")).is_file() {
-                                    continue;
-                                }
-                                let mut on = enabled;
-                                if ui.checkbox(&mut on, &name).changed() {
-                                    actions.push(Action::ToggleExt {
-                                        version: ver.clone(),
-                                        name,
-                                        on,
-                                    });
-                                }
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        ui.label(
-                            RichText::new(format!("Could not read php.ini: {e}"))
-                                .color(p.danger)
-                                .size(10.5),
-                        );
-                    }
-                }
-            }
-            if kind == Kind::Php && restart.contains(ver) {
-                ui.label(RichText::new("restart PHP to apply").color(p.warning).size(10.0));
-            }
-        }
-    });
-    actions
-}
-
-fn kind_hint(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Php => "CLI, php-cgi and php.ini per version",
-        Kind::Apache => "Local web server",
-        Kind::Mysql => "One data directory per version",
-        Kind::Composer => "Dependency manager",
-        Kind::Mkcert => "Local HTTPS certificates",
+fn stack_badge(ui: &mut Ui, running: bool, p: &Palette) {
+    if running {
+        badge(ui, "Running", p.success_fill, p);
+    } else {
+        badge(ui, "Stopped", p.idle_fill, p);
     }
 }
 
+
 #[cfg(test)]
 mod tests {
-    use super::default_host;
+    use super::engines::validate_ports;
+    use super::{default_host, set_port_line};
+
+    #[test]
+    fn ports_validation() {
+        let php = vec![String::from("8.3.37")];
+        let named = |http: u16, https: u16, mysql: u16| {
+            vec![(String::from("Apache HTTP"), http), (String::from("Apache HTTPS"), https), (String::from("MySQL"), mysql)]
+        };
+        assert!(validate_ports(&named(8080, 8443, 3306), 9100, &php).is_ok());
+        assert!(validate_ports(&named(8080, 8080, 3306), 9100, &php).unwrap_err().contains("8080"));
+        assert!(validate_ports(&named(8080, 8443, 9931), 9100, &php).unwrap_err().contains("PHP 8.3.37"));
+        assert!(validate_ports(&named(8080, 8443, 3306), 65000, &php).unwrap_err().contains("65535"));
+        assert!(validate_ports(&named(0, 8443, 3306), 9100, &php).is_err());
+    }
+
+    #[test]
+    fn cnf_port_rewrite() {
+        let cnf = "[client]\nuser=glint_shutdown\nport=3306\n";
+        assert_eq!(set_port_line(cnf, 3307), "[client]\nuser=glint_shutdown\nport=3307\n");
+    }
 
     #[test]
     fn host_from_folder() {
-        assert_eq!(default_host("D:/laragon/www/tisera-pembeli"), "tisera-pembeli.test");
+        assert_eq!(default_host("D:/laragon/www/proyek-a"), "proyek-a.test");
         assert_eq!(default_host("D:/x/My App/public"), "my-app.test");
         assert_eq!(default_host("  "), "");
+    }
+
+    /// Installs Hurl if needed and runs the generated shims by full path.
+    #[test]
+    #[ignore]
+    fn real_hurl_shims() {
+        use super::*;
+        let ctx = egui::Context::default();
+        let mut env = EnvState::load(&Settings::default());
+        if env.active(Kind::Hurl).is_none() {
+            env.request_install(Kind::Hurl);
+            while env.job.is_some() {
+                env.tick(&ctx);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            assert!(env.last_error.is_none(), "{:?}", env.last_error);
+        }
+        let hurl = env.active_exe(Kind::Hurl).expect("hurl.exe");
+        println!("hurl.exe at {}", hurl.display());
+        let shims = env.shim_dir();
+        for (file, arg) in [("php.cmd", "-v"), ("composer.cmd", "-V"), ("hurl.cmd", "--version"), ("mysql.cmd", "--version")] {
+            let out = Command::new("cmd").arg("/C").arg(shims.join(file)).arg(arg).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            println!("{file} {arg}: {}", text.lines().next().unwrap_or(""));
+            assert!(out.status.success(), "{file}");
+        }
+    }
+
+    /// Launches glint's DBX (left running; close it afterwards) and checks the shared data dir.
+    #[test]
+    #[ignore]
+    fn real_dbx_launch() {
+        use super::*;
+        let env = EnvState::load(&Settings::default());
+        env.launch_dbx().unwrap();
+        std::thread::sleep(Duration::from_secs(12));
+        let db = env.paths.data(Kind::Dbx).join("dbx.db");
+        println!("DBX data: {} exists={}", db.display(), db.is_file());
+        assert!(db.is_file());
+    }
+
+    /// Real run through glint's own code paths into the default data root.
+    /// `GLINT_REAL_HTTP`/`_HTTPS`/`_MYSQL` pick free ports; the site lives in %TEMP%.
+    #[test]
+    #[ignore]
+    fn real_stack() {
+        use super::*;
+        let port = |k: &str, d: u16| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let mut settings = Settings::default();
+        settings.apache_http = port("GLINT_REAL_HTTP", 8081);
+        settings.apache_https = port("GLINT_REAL_HTTPS", 8444);
+        settings.mysql_port = port("GLINT_REAL_MYSQL", 3306);
+        let ctx = egui::Context::default();
+        let mut env = EnvState::load(&settings);
+        let wait = |env: &mut EnvState, what: &str, done: &dyn Fn(&EnvState) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(1200);
+            while !done(env) {
+                assert!(std::time::Instant::now() < deadline, "timeout: {what}");
+                env.tick(&ctx);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        };
+        for kind in [Kind::Php, Kind::Apache, Kind::Mysql, Kind::Composer, Kind::Mkcert, Kind::Dbx, Kind::Hurl] {
+            if env.active(kind).is_none() {
+                env.install_latest(kind).unwrap();
+                wait(&mut env, kind.label(), &|e| e.job.is_none());
+                assert!(env.last_error.is_none(), "{:?}", env.last_error);
+            }
+            println!("{} active: {:?}", kind.label(), env.active(kind));
+        }
+
+        let site_dir = std::env::temp_dir().join("glint-demo-site");
+        fs::create_dir_all(&site_dir).unwrap();
+        fs::write(
+            site_dir.join("index.php"),
+            "<?php echo 'glint ok PHP ', PHP_VERSION, ' pdo_mysql=', extension_loaded('pdo_mysql') ? 'yes' : 'no', \"\\n\";",
+        )
+        .unwrap();
+        let php = env.active(Kind::Php).unwrap();
+        env.sites.retain(|s| s.host != "glint-demo.test");
+        env.sites.push(sites::Site {
+            host: String::from("glint-demo.test"),
+            root: site_dir.clone(),
+            php: php.clone(),
+            ssl: true,
+            web: Web::Apache,
+        });
+        sites::save(&env.sites_path(), &env.sites).unwrap();
+
+        let mysql_ver = env.active(Kind::Mysql).unwrap();
+        if env.svc_state(Kind::Mysql, &mysql_ver) == "needs setup" {
+            env.sql_pw = String::from("glint-test-pw");
+            env.begin_sql_setup(Kind::Mysql, mysql_ver.clone()).unwrap();
+            assert!(env.sql_pw.is_empty(), "password must leave the UI field");
+            wait(&mut env, "mysql setup", &|e| e.sql_job.is_none());
+            assert!(env.last_error.is_none(), "{:?}", env.last_error);
+        }
+        env.start_stack().unwrap();
+        assert!(env.sup.is_running("apache"));
+        assert!(env.sup.is_running(&svc_key(Kind::Mysql, &mysql_ver)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !super::super::services::port_open(settings.mysql_port) {
+            assert!(std::time::Instant::now() < deadline, "mysql port");
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let run = |cmd: &mut Command| {
+            let out = cmd.output().unwrap();
+            format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+        };
+        let http = settings.apache_http;
+        let https = settings.apache_https;
+        let body = run(Command::new("curl").args([
+            "-s",
+            "--resolve",
+            &format!("glint-demo.test:{http}:127.0.0.1"),
+            &format!("http://glint-demo.test:{http}/"),
+        ]));
+        println!("HTTP: {body}");
+        assert!(body.contains("glint ok PHP"), "{body}");
+        let ca = ssl::ca_root(&env.paths).join("rootCA.pem");
+        // Schannel curl cannot check revocation for a private CA.
+        let body = run(Command::new("curl").args([
+            "-sS",
+            "--ssl-no-revoke",
+            "--cacert",
+            &ca.to_string_lossy(),
+            "--resolve",
+            &format!("glint-demo.test:{https}:127.0.0.1"),
+            &format!("https://glint-demo.test:{https}/"),
+        ]));
+        println!("HTTPS: {body}");
+        assert!(body.contains("glint ok PHP"), "{body}");
+        let bin = env.paths.app_dir(Kind::Mysql, &mysql_ver).join("bin");
+        let out = run(Command::new(bin.join("mysql.exe"))
+            .env("MYSQL_PWD", "glint-test-pw")
+            .args(["--no-defaults", "-uroot", "-h127.0.0.1", "-e", "SELECT VERSION(), CURRENT_USER(), @@bind_address"])
+            .arg(format!("-P{}", settings.mysql_port)));
+        println!("MySQL: {out}");
+        assert!(out.contains("root@localhost"), "{out}");
+
+        let tools = env.tool_path(Some(&php));
+        let path = super::super::prepend_path(&std::env::var_os("PATH").unwrap_or_default(), &tools);
+        let out = run(Command::new("cmd").env("PATH", &path).current_dir(&site_dir).args([
+            "/C",
+            "where php & php -v & composer -V & mysql --version",
+        ]));
+        println!("Terminal PATH check:\n{out}");
+        assert!(out.contains(&format!("PHP {php}")), "{out}");
+
+        env.stop_stack();
+        let log = |env: &EnvState| {
+            fs::read_to_string(env.paths.logs().join(format!("mysql-{mysql_ver}.log")))
+                .unwrap_or_default()
+                .matches("Shutdown complete")
+                .count()
+        };
+        let after_stop = log(&env);
+        println!("'Shutdown complete' lines after Stop stack: {after_stop}");
+        assert!(after_stop >= 1);
+        assert!(!env.stack_running());
+
+        env.start_sql(Kind::Mysql, &mysql_ver).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !super::super::services::port_open(settings.mysql_port) {
+            assert!(std::time::Instant::now() < deadline, "mysql port 2");
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let paths = env.paths.clone();
+        drop(env);
+        let after_drop = fs::read_to_string(paths.logs().join(format!("mysql-{mysql_ver}.log")))
+            .unwrap_or_default()
+            .matches("Shutdown complete")
+            .count();
+        println!("'Shutdown complete' lines after dropping EnvState: {after_drop}");
+        assert_eq!(after_drop, after_stop + 1);
+    }
+
+    /// Wave 2 for real, through glint's own code paths into the default data root: read each
+    /// version index, install the chosen version, start, use, stop, read the log.
+    /// `GLINT_W2_*` pick free ports; the demo site lives in %TEMP% and is removed from sites.tsv.
+    #[test]
+    #[ignore]
+    fn real_wave2() {
+        use super::*;
+        use std::io::{Read, Write};
+        let port = |k: &str, d: u16| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let mut settings = Settings::default();
+        for (key, env_key, default) in [
+            ("nginx_http", "GLINT_W2_HTTP", 18088),
+            ("nginx_https", "GLINT_W2_HTTPS", 18448),
+            ("mariadb_port", "GLINT_W2_MARIADB", 13307),
+            ("redis_port", "GLINT_W2_REDIS", 16379),
+            ("memcached_port", "GLINT_W2_MEMCACHED", 21211),
+            ("mailpit_smtp", "GLINT_W2_SMTP", 11025),
+            ("mailpit_ui", "GLINT_W2_MAILUI", 18025),
+        ] {
+            settings.set_port(key, port(env_key, default));
+        }
+        let only: Option<String> = std::env::var("GLINT_W2_ONLY").ok();
+        let wanted = |kind: Kind| only.as_deref().map_or(true, |list| list.split(',').any(|s| s == kind.slug()));
+        let ctx = egui::Context::default();
+        let mut env = EnvState::load(&settings);
+        assert!(env.index.values().all(|s| s.rx.is_none()) && env.job.is_none(), "load must not fetch or install");
+        env.uses.insert("apache", false);
+        let wait = |env: &mut EnvState, what: &str, done: &dyn Fn(&EnvState) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(1500);
+            while !done(env) {
+                assert!(std::time::Instant::now() < deadline, "timeout: {what}");
+                env.tick(&ctx);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        };
+        let run = |cmd: &mut Command| {
+            let out = platform::run_hidden(cmd).output().unwrap();
+            format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+        };
+        let listening = |p: u16| {
+            let out = Command::new("netstat").args(["-ano", "-p", "TCP"]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| l.contains("LISTENING") && l.split_whitespace().nth(1).is_some_and(|a| a.ends_with(&format!(":{p}"))))
+                .map(|l| l.split_whitespace().nth(1).unwrap_or("").to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let wait_port = |p: u16| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while !super::super::services::port_open(p) {
+                assert!(std::time::Instant::now() < deadline, "port {p} did not open");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        };
+        let tail = |env: &EnvState, name: &str, n: usize| {
+            let text = fs::read_to_string(env.paths.logs().join(name)).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            lines[lines.len().saturating_sub(n)..].join("\n")
+        };
+
+        for kind in [Kind::Nginx, Kind::Mariadb, Kind::Redis, Kind::Memcached, Kind::Mailpit, Kind::Node] {
+            if !wanted(kind) {
+                continue;
+            }
+            let engine = engines::get(kind);
+            if !matches!(engine.source().map(|s| &s.index), Some(Index::None)) {
+                env.ensure_index(kind, true);
+                wait(&mut env, "index", &|e| e.index.get(&kind).is_some_and(|s| s.rx.is_none()));
+                let state = env.index.get(&kind).unwrap();
+                let list: Vec<&Release> = env.releases.iter().filter(|r| r.kind == kind).collect();
+                println!(
+                    "[{}] index: {} versions, error={:?}, cache={} bytes, newest: {}",
+                    engine.label,
+                    list.len(),
+                    state.error,
+                    fs::metadata(env.paths.cache(kind)).map(|m| m.len()).unwrap_or(0),
+                    list.iter().take(4).map(|r| format!("{} {:?}", r.version, r.tags)).collect::<Vec<_>>().join(" | ")
+                );
+            }
+            if env.active(kind).is_none() {
+                let prefer = match kind {
+                    Kind::Nginx => "stable",
+                    Kind::Node | Kind::Mariadb => "LTS",
+                    _ => "",
+                };
+                let rel = env
+                    .releases
+                    .iter()
+                    .filter(|r| r.kind == kind)
+                    .find(|r| prefer.is_empty() || r.tags.iter().any(|t| t.starts_with(prefer)))
+                    .cloned()
+                    .expect("a release");
+                println!("[{}] installing {} from {} sha256={:?}", engine.label, rel.version, rel.url, rel.sha256);
+                env.start_install(rel).unwrap();
+                wait(&mut env, engine.label, &|e| e.job.is_none());
+                assert!(env.last_error.is_none(), "{:?}", env.last_error);
+            }
+            let ver = env.active(kind).expect("installed");
+            let exe = env.active_exe(kind).expect("main executable");
+            println!("[{}] active {ver}: {}", engine.label, exe.display());
+        }
+        let shim = |env: &EnvState, name: &str, arg: &str| {
+            let out = run(Command::new("cmd").arg("/C").arg(env.shim_dir().join(format!("{name}.cmd"))).arg(arg));
+            let line = out.lines().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
+            println!("shim {name} {arg}: {line}");
+            line
+        };
+
+        if wanted(Kind::Node) {
+            assert!(shim(&env, "node", "-v").starts_with('v'));
+            for name in ["npm", "npx"] {
+                assert!(shim(&env, name, "--version").chars().next().is_some_and(|c| c.is_ascii_digit()), "{name}");
+            }
+            let bundled = env.active_exe(Kind::Node).unwrap().with_file_name("corepack.cmd").is_file();
+            println!("corepack bundled with this Node: {bundled}; shim written: {}", env.shim_dir().join("corepack.cmd").is_file());
+            assert_eq!(bundled, env.shim_dir().join("corepack.cmd").is_file());
+        }
+
+        if wanted(Kind::Nginx) {
+            let (http, https) = env.web_ports(Web::Nginx);
+            let site_dir = std::env::temp_dir().join("glint nginx site");
+            fs::create_dir_all(&site_dir).unwrap();
+            fs::write(
+                site_dir.join("index.php"),
+                "<?php echo 'glint nginx ok PHP ', PHP_VERSION, ' uri=', $_SERVER['REQUEST_URI'], ' https=', $_SERVER['HTTPS'] ?? 'off', ' q=', $_GET['x'] ?? '', \"\\n\";",
+            )
+            .unwrap();
+            fs::write(site_dir.join(".htaccess"), "Deny from all\n").unwrap();
+            let php = env.active(Kind::Php).expect("PHP installed");
+            let host = "glint-nginx.test";
+            env.sites.retain(|s| s.host != host);
+            env.sites.push(sites::Site { host: host.to_string(), root: site_dir.clone(), php: php.clone(), ssl: true, web: Web::Nginx });
+            env.start_web().unwrap();
+            assert!(env.sup.is_running("nginx") && !env.sup.is_running("apache"));
+            wait_port(http);
+            println!("[Nginx] listening: {} {}", listening(http), listening(https));
+            let mut check = env.nginx_command().unwrap();
+            println!("[Nginx] nginx -t: {}", run(check.arg("-t")).trim().replace('\n', " | "));
+            let body = run(Command::new("curl").args(["-s", "--resolve", &format!("{host}:{http}:127.0.0.1"), &format!("http://{host}:{http}/blog/post-1?x=42")]));
+            println!("[Nginx] HTTP front controller: {}", body.trim());
+            assert!(body.contains("glint nginx ok PHP") && body.contains("uri=/blog/post-1?x=42") && body.contains("q=42"), "{body}");
+            let ca = ssl::ca_root(&env.paths).join("rootCA.pem");
+            let body = run(Command::new("curl").args([
+                "-sS",
+                "--ssl-no-revoke",
+                "--cacert",
+                &ca.to_string_lossy(),
+                "--resolve",
+                &format!("{host}:{https}:127.0.0.1"),
+                &format!("https://{host}:{https}/"),
+            ]));
+            println!("[Nginx] HTTPS (mkcert cert): {}", body.trim());
+            assert!(body.contains("glint nginx ok PHP") && body.contains("https=on"), "{body}");
+            let code = run(Command::new("curl").args(["-s", "-o", "NUL", "-w", "%{http_code}", "--resolve", &format!("{host}:{http}:127.0.0.1"), &format!("http://{host}:{http}/.htaccess")]));
+            println!("[Nginx] GET /.htaccess -> {code}");
+            assert_eq!(code.trim(), "403");
+            let code = run(Command::new("curl").args(["-s", "-o", "NUL", "-w", "%{http_code}", &format!("http://127.0.0.1:{http}/")]));
+            println!("[Nginx] unknown host -> {code}");
+            assert!(shim(&env, "nginx", "-v").contains("nginx version"));
+            let pid = nginx::pid_file(&env.paths);
+            assert!(pid.is_file(), "nginx pid file");
+            let started = std::time::Instant::now();
+            env.stop_nginx();
+            println!("[Nginx] nginx -s quit: stopped in {} ms, pid file left={}, port open={}", started.elapsed().as_millis(), pid.is_file(), super::super::services::port_open(http));
+            assert!(!env.sup.is_running("nginx") && !pid.is_file() && !super::super::services::port_open(http));
+            println!("[Nginx] access log: {}", tail(&env, &format!("{host}-nginx-access.log"), 2).replace('\n', " | "));
+            env.stop_stack();
+            env.sites.retain(|s| s.host != host);
+        }
+
+        if wanted(Kind::Mariadb) {
+            let kind = Kind::Mariadb;
+            let ver = env.active(kind).unwrap();
+            let p = env.port("mariadb_port");
+            if env.svc_state(kind, &ver) == "needs setup" {
+                env.sql_pw = String::from("glint-test-pw");
+                env.begin_sql_setup(kind, ver.clone()).unwrap();
+                assert!(env.sql_pw.is_empty());
+                wait(&mut env, "mariadb setup", &|e| e.sql_job.is_none());
+                assert!(env.last_error.is_none(), "{:?}", env.last_error);
+            } else {
+                env.start_sql(kind, &ver).unwrap();
+            }
+            wait_port(p);
+            println!("[MariaDB] listening: {}", listening(p));
+            let client = env.active_exe(kind).unwrap();
+            let out = run(Command::new(&client)
+                .env("MYSQL_PWD", "glint-test-pw")
+                .args(["--no-defaults", "-uroot", "-h127.0.0.1", "-N", "-e", "SELECT VERSION(), CURRENT_USER(), @@port, @@bind_address; SELECT COUNT(*) FROM mysql.user WHERE user='glint_shutdown'"])
+                .arg(format!("-P{p}")));
+            println!("[MariaDB] query: {}", out.trim().replace('\n', " | "));
+            assert!(out.contains("root@localhost") && out.contains("127.0.0.1"), "{out}");
+            let out = run(Command::new(&client).args(["--no-defaults", "-uroot", "-h127.0.0.1", "-e", "SELECT 1"]).arg(format!("-P{p}")));
+            println!("[MariaDB] root without password: {}", out.trim().lines().next().unwrap_or(""));
+            assert!(out.contains("Access denied"), "{out}");
+            let cnf = fs::read_to_string(env.sql_cnf(kind, &ver)).unwrap();
+            assert!(cnf.contains("user=glint_shutdown") && !cnf.contains("glint-test-pw"));
+            assert!(shim(&env, "mariadb", "--version").to_lowercase().contains("mariadb"));
+            let log = format!("mariadb-{ver}.log");
+            // InnoDB logs "Shutdown completed" too; count the server's own final line.
+            let count = |env: &EnvState| fs::read_to_string(env.paths.logs().join(&log)).unwrap_or_default().matches(": Shutdown complete
+").count();
+            let before = count(&env);
+            env.stop_engine(kind, &ver);
+            println!("[MariaDB] 'Shutdown complete' lines: {before} -> {}; last log line: {}", count(&env), tail(&env, &log, 1));
+            assert_eq!(count(&env), before + 1);
+            assert!(!super::super::services::port_open(p));
+        }
+
+        if wanted(Kind::Redis) {
+            let kind = Kind::Redis;
+            let ver = env.active(kind).unwrap();
+            let p = env.port("redis_port");
+            env.start_engine(kind, &ver).unwrap();
+            wait_port(p);
+            println!("[Redis] listening: {}", listening(p));
+            let cli = engines::resolve(&env.paths.app_dir(kind, &ver), "redis-cli");
+            let redis = |args: &[&str]| run(Command::new(&cli).args(["-h", "127.0.0.1", "-p", &p.to_string()]).args(args)).trim().replace('\n', " ");
+            println!("[Redis] SET: {} GET: {} bind: {} dir: {}", redis(&["set", "glint", "ok"]), redis(&["get", "glint"]), redis(&["config", "get", "bind"]), redis(&["config", "get", "dir"]));
+            assert_eq!(redis(&["get", "glint"]), "ok");
+            assert!(shim(&env, "redis-cli", "--version").contains("redis-cli"));
+            env.stop_engine(kind, &ver);
+            assert!(!env.sup.is_running("redis") && !super::super::services::port_open(p));
+            println!("[Redis] log after redis-cli shutdown: {}", tail(&env, "redis.log", 3).replace('\n', " | "));
+            assert!(env.paths.data(kind).join("dump.rdb").is_file(), "dump.rdb saved on shutdown");
+        }
+
+        if wanted(Kind::Memcached) {
+            let kind = Kind::Memcached;
+            let ver = env.active(kind).unwrap();
+            let p = env.port("memcached_port");
+            env.start_engine(kind, &ver).unwrap();
+            wait_port(p);
+            println!("[Memcached] listening: {}", listening(p));
+            let mut sock = std::net::TcpStream::connect(("127.0.0.1", p)).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            sock.write_all(b"set glint 0 0 2\r\nok\r\nget glint\r\nversion\r\n").unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            let mut buf = [0u8; 512];
+            let n = sock.read(&mut buf).unwrap();
+            let reply = String::from_utf8_lossy(&buf[..n]).replace("\r\n", " | ");
+            println!("[Memcached] reply: {reply}");
+            assert!(reply.contains("STORED") && reply.contains("VALUE glint 0 2"), "{reply}");
+            drop(sock);
+            env.stop_engine(kind, &ver);
+            // The kill is immediate; Windows frees the listening socket a moment later.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while super::super::services::port_open(p) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(!env.sup.is_running("memcached") && !super::super::services::port_open(p));
+            println!("[Memcached] stopped");
+        }
+
+        if wanted(Kind::Mailpit) {
+            let kind = Kind::Mailpit;
+            let ver = env.active(kind).unwrap();
+            let (smtp, web) = (env.port("mailpit_smtp"), env.port("mailpit_ui"));
+            env.start_engine(kind, &ver).unwrap();
+            wait_port(smtp);
+            wait_port(web);
+            println!("[Mailpit] listening: smtp {} ui {}; open button: {:?}", listening(smtp), listening(web), env.open_url(kind));
+            let php = env.active(Kind::Php).unwrap();
+            let ini = env.paths.app_dir(Kind::Php, &php).join("php.ini");
+            let before = fs::read_to_string(&ini).unwrap();
+            let had_bak = detail::bak_path(&ini).is_file();
+            println!("[Mailpit] {}", env.apply_php_ini(kind).unwrap());
+            let text = fs::read_to_string(&ini).unwrap();
+            println!(
+                "[Mailpit] php.ini: SMTP={:?} smtp_port={:?} sendmail_from={:?}",
+                phpini::get_value(&text, "SMTP"),
+                phpini::get_value(&text, "smtp_port"),
+                phpini::get_value(&text, "sendmail_from")
+            );
+            let out = run(Command::new(engines::resolve(&env.paths.app_dir(Kind::Php, &php), "php")).arg("-c").arg(&ini).args([
+                "-r",
+                "var_dump(mail('dev@example.test', 'glint mailpit check', 'hello from php mail()'));",
+            ]));
+            println!("[Mailpit] php mail(): {}", out.trim());
+            let api = run(Command::new("curl").args(["-s", &format!("http://127.0.0.1:{web}/api/v1/messages")]));
+            let found = api.contains("glint mailpit check");
+            println!("[Mailpit] API /api/v1/messages has the subject: {found}; total field: {}", api.split("\"total\":").nth(1).and_then(|s| s.split(',').next()).unwrap_or("?"));
+            // The test's port is not the user's: put php.ini back exactly as it was.
+            fs::write(&ini, before).unwrap();
+            if !had_bak {
+                let _ = fs::remove_file(detail::bak_path(&ini));
+            }
+            assert!(out.contains("bool(true)") && found, "{out} {api}");
+            assert!(shim(&env, "mailpit", "version").to_lowercase().contains("mailpit"));
+            env.stop_engine(kind, &ver);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while super::super::services::port_open(smtp) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(!env.sup.is_running("mailpit") && !super::super::services::port_open(smtp));
+            println!("[Mailpit] log: {}", tail(&env, "mailpit.log", 3).replace('\n', " | "));
+        }
+
+        assert!(!env.stack_running(), "everything stopped");
+        println!("installed engines: {}", env.installed_count());
+    }
+
+    /// Reads every version index for real and prints what it offers (no installs).
+    #[test]
+    #[ignore]
+    fn real_indexes() {
+        use super::*;
+        for engine in ENGINES {
+            let pins = catalog::pinned(engine.kind).len();
+            match catalog::fetch_index(engine.kind) {
+                Ok(list) => {
+                    let all = merged(catalog::pinned(engine.kind), list);
+                    let mut series: Vec<String> = all.iter().map(|r| engine.series(&r.version)).collect();
+                    series.dedup();
+                    let with_sha = all.iter().filter(|r| r.sha256.is_some()).count();
+                    println!(
+                        "{:<12} {:>4} versions in {:>3} series, {with_sha} with sha256; newest {} {:?}; oldest {}; url {}",
+                        engine.label,
+                        all.len(),
+                        series.len(),
+                        all[0].version,
+                        all[0].tags,
+                        all[all.len() - 1].version,
+                        all[0].url
+                    );
+                }
+                Err(e) => println!("{:<12} {pins} pinned only: {e}", engine.label),
+            }
+        }
+    }
+
+    /// Installs the newest release of each tool-only engine into a temp root through
+    /// `fetch::spawn_install`, runs it once, and deletes the root.
+    #[test]
+    #[ignore]
+    fn real_installable() {
+        use super::*;
+        let root = std::env::temp_dir().join(format!("glint-installable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = EnvPaths::new(root.to_str().unwrap());
+        let only: Option<String> = std::env::var("GLINT_W2_ONLY").ok();
+        let checks: [(Kind, &[&str]); 7] = [
+            (Kind::Python, &["--version"]),
+            (Kind::Bun, &["--version"]),
+            (Kind::Deno, &["--version"]),
+            (Kind::Go, &["version"]),
+            (Kind::Cloudflared, &["--version"]),
+            (Kind::Caddy, &["version"]),
+            (Kind::Adminer, &[]),
+        ];
+        let mut dests: Vec<(Kind, PathBuf)> = Vec::new();
+        for (kind, args) in checks {
+            if only.as_deref().is_some_and(|list| !list.split(',').any(|s| s == kind.slug())) {
+                continue;
+            }
+            let engine = engines::get(kind);
+            let live = catalog::fetch_index(kind).unwrap_or_default();
+            let rel = merged(catalog::pinned(kind), live).into_iter().find(|r| r.tags.iter().any(|t| t == "latest")).expect("a release");
+            let rx = fetch::spawn_install(rel.clone(), paths.clone());
+            let mut done = None;
+            while let Ok(msg) = rx.recv_timeout(Duration::from_secs(900)) {
+                if let JobMsg::Done(result) = msg {
+                    done = Some(result);
+                    break;
+                }
+            }
+            let dest = done.expect("install did not finish").unwrap_or_else(|e| panic!("{}: {e}", engine.label));
+            let exe = engines::resolve(&dest, engine.exe);
+            assert!(exe.is_file(), "{} layout: {}", engine.label, exe.display());
+            let size = fs::metadata(paths.downloads().join(&rel.file)).map(|m| m.len()).unwrap_or(0);
+            let said = if args.is_empty() {
+                fs::read_to_string(&exe).unwrap_or_default().chars().take(40).collect::<String>().replace('\n', " ")
+            } else {
+                let out = platform::run_hidden(Command::new(&exe).args(args)).output().unwrap();
+                format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).lines().next().unwrap_or("").to_string()
+            };
+            println!("{:<12} {} ({} bytes, sha256 {:?}) from {} -> {}: {said}", engine.label, rel.version, size, rel.sha256.is_some(), rel.url, exe.strip_prefix(&root).unwrap_or(&exe).display());
+            dests.push((kind, dest));
+        }
+        // The shims glint would write for these installs, run by full path.
+        let active = |k: Kind| dests.iter().find(|(kind, _)| *kind == k).map(|(_, d)| d.clone());
+        let mut targets = shims::targets(active, cfg!(windows));
+        targets.retain(|t| t.argv.iter().all(|path| path.is_file()));
+        shims::write(&root.join("bin"), &targets).unwrap();
+        for (kind, args) in checks {
+            let Some(shim) = engines::get(kind).shims.first().filter(|_| !args.is_empty() && active(kind).is_some()) else { continue };
+            let file = root.join("bin").join(format!("{}.cmd", shim.name));
+            let out = platform::run_hidden(Command::new("cmd").arg("/C").arg(&file).args(args)).output().unwrap();
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            println!("shim {} {}: {} | file: {}", shim.name, args.join(" "), text.lines().next().unwrap_or(""), fs::read_to_string(&file).unwrap_or_default().trim().replace("
+", " ; "));
+            assert!(out.status.success(), "{}", shim.name);
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// PostgreSQL for real in a throwaway data root: index, install, initdb, start, query,
+    /// `pg_ctl stop`, log. `GLINT_W2_PG` picks the port.
+    #[test]
+    #[ignore]
+    fn real_postgres() {
+        use super::*;
+        let root = std::env::temp_dir().join(format!("glint-pg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut settings = Settings::default();
+        settings.env_root = root.to_string_lossy().into_owned();
+        let p: u16 = std::env::var("GLINT_W2_PG").ok().and_then(|v| v.parse().ok()).unwrap_or(15432);
+        settings.set_port("postgres_port", p);
+        let ctx = egui::Context::default();
+        let mut env = EnvState::load(&settings);
+        assert_eq!(env.installed_count(), 0, "a fresh root has nothing installed");
+        let kind = Kind::Postgres;
+        let wait = |env: &mut EnvState, what: &str, done: &dyn Fn(&EnvState) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(1500);
+            while !done(env) {
+                assert!(std::time::Instant::now() < deadline, "timeout: {what}");
+                env.tick(&ctx);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        };
+        env.ensure_index(kind, true);
+        wait(&mut env, "index", &|e| e.index.get(&kind).is_some_and(|s| s.rx.is_none()));
+        let rel = env.releases.iter().find(|r| r.kind == kind).cloned().unwrap();
+        println!("[PostgreSQL] installing {} from {}", rel.version, rel.url);
+        env.start_install(rel).unwrap();
+        let mut seen = String::new();
+        while env.job.is_some() {
+            env.tick(&ctx);
+            if let Some(job) = &env.job {
+                if job.progress != seen && (job.progress.contains("0% of") || !job.progress.starts_with("downloading")) {
+                    println!("[PostgreSQL] progress: {}", job.progress);
+                }
+                seen = job.progress.clone();
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(env.last_error.is_none(), "{:?}", env.last_error);
+        let ver = env.active(kind).unwrap();
+        assert_eq!(env.svc_state(kind, &ver), "stopped");
+        let started = std::time::Instant::now();
+        env.start_engine(kind, &ver).unwrap();
+        println!("[PostgreSQL] initdb + start took {} ms", started.elapsed().as_millis());
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !super::super::services::port_open(p) {
+            assert!(std::time::Instant::now() < deadline, "postgres port: {:?}", env.last_error);
+            env.tick(&ctx);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let out = Command::new("netstat").args(["-ano", "-p", "TCP"]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let bound: Vec<&str> = text.lines().filter(|l| l.contains("LISTENING") && l.contains(&format!(":{p} "))).filter_map(|l| l.split_whitespace().nth(1)).collect();
+        println!("[PostgreSQL] listening: {bound:?}");
+        assert_eq!(bound, [format!("127.0.0.1:{p}")]);
+        let shim = env.shim_dir().join("psql.cmd");
+        let mut query = None;
+        // The port opens a moment before the server accepts sessions.
+        for _ in 0..20 {
+            let out = platform::run_hidden(Command::new("cmd").arg("/C").arg(&shim).args([
+                "-U",
+                "postgres",
+                "-h",
+                "127.0.0.1",
+                "-p",
+                &p.to_string(),
+                "-At",
+                "-c",
+                "select version(), current_setting('listen_addresses'), current_user",
+            ]))
+            .output()
+            .unwrap();
+            if out.status.success() {
+                query = Some(String::from_utf8_lossy(&out.stdout).trim().to_string());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        println!("[PostgreSQL] psql shim: {query:?}");
+        assert!(query.is_some_and(|q| q.contains("PostgreSQL") && q.contains("127.0.0.1")));
+        env.stop_engine(kind, &ver);
+        let log = fs::read_to_string(env.paths.logs().join("postgres.log")).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        println!("[PostgreSQL] log tail: {}", lines[lines.len().saturating_sub(3)..].join(" | "));
+        assert!(log.contains("database system is shut down") && !env.stack_running());
+        drop(env);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Lays out the Environment and Sites pages headlessly (no window) over a fixture root:
+    /// catalogue, installed cards, picker, size confirmation, Nginx site form, detail view.
+    #[test]
+    #[ignore]
+    fn real_pages_lay_out() {
+        use super::*;
+        let root = std::env::temp_dir().join(format!("glint-pages-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut settings = Settings::default();
+        settings.env_root = root.to_string_lossy().into_owned();
+        let ctx = egui::Context::default();
+        super::super::theme::install_fonts(&ctx);
+        super::super::theme::apply(&ctx, &settings);
+        let p = Palette::from_settings(&settings);
+        let frames = |env: &mut EnvState, settings: &mut Settings, sites: bool| {
+            let mut texts = 0;
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        if sites {
+                            env.show_sites(ui, &p);
+                        } else {
+                            env.show_environment(ui, &p, settings);
+                        }
+                    });
+                });
+                // No renderer here: the font atlas upload is dropped on purpose.
+                out.textures_delta.clear();
+                texts = out.shapes.len();
+            }
+            texts
+        };
+
+        let mut env = EnvState::load(&settings);
+        let empty = frames(&mut env, &mut settings, false);
+        println!("first run (nothing installed): {empty} shapes; installed={}", env.installed_count());
+        assert_eq!(env.installed_count(), 0);
+        assert!(env.index.is_empty() && env.job.is_none(), "nothing fetched or installed by showing the page");
+
+        for dir in ["nginx-1.30.8", "apache-2.4.71", "mariadb-11.8.10", "redis-8.12.0", "mailpit-1.34.1", "jdk-21.0.13.1", "flutter-3.50.1", "dart-3.14.2", "php-8.4.1", "node-26.14.0"] {
+            fs::create_dir_all(root.join("apps").join(dir)).unwrap();
+        }
+        env.refresh();
+        let rel = Release::new(Kind::Flutter, "3.50.1", "https://storage.googleapis.com/x/flutter_windows_3.50.1-stable.zip");
+        env.big = Some((rel, 1_869_410_092));
+        env.picker = Some(Picker { kind: Kind::Node, filter: String::new(), typed: String::from("22.1.0") });
+        let installed = frames(&mut env, &mut settings, false);
+        println!("with 10 engines, picker and size prompt: {installed} shapes; notes for Flutter: {:?}", env.shim_notes(Kind::Flutter));
+        assert!(installed > empty);
+        assert!(env.index.is_empty(), "opening a picker by field does not fetch; only the Install… click does");
+        assert_eq!(env.shim_notes(Kind::Flutter).len(), 1);
+
+        env.picker = None;
+        env.big = None;
+        env.sites.push(sites::Site { host: String::from("shop.test"), root: root.clone(), php: String::from("8.4.1"), ssl: false, web: Web::Nginx });
+        env.begin_add_site();
+        if let Some(form) = env.form.as_mut() {
+            form.web = Web::Nginx;
+        }
+        println!("sites page with the Nginx form: {} shapes; site URL {}", frames(&mut env, &mut settings, true), env.site_http(&env.sites[env.sites.len() - 1]));
+        assert!(env.site_http(&env.sites[env.sites.len() - 1]).ends_with(":8088"));
+        let hosts = vec![String::from("shop.test")];
+        env.detail = Some(detail::Detail::new(Kind::Nginx, String::from("1.30.8"), &env.paths, &hosts));
+        println!("detail view of Nginx: {} shapes", frames(&mut env, &mut settings, false));
+        drop(env);
+        let _ = fs::remove_dir_all(root);
     }
 }

@@ -50,8 +50,9 @@ fn line_body(line: &str) -> &str {
 
 fn parse_extension(line: &str) -> Option<(String, bool)> {
     let trimmed = line.trim();
+    // `;extension=x` is a disabled extension; `;   extension=x` is php.ini's own doc example.
     let (enabled, rest) = match trimmed.strip_prefix(';') {
-        Some(rest) => (false, rest.trim_start()),
+        Some(rest) => (false, rest),
         None => (true, trimmed),
     };
     let value = rest.strip_prefix("extension=")?.trim();
@@ -215,6 +216,12 @@ mod tests {
             set_extension("a=1\r\n;extension=gd\r\n", "gd", true),
             "a=1\r\nextension=gd\r\n"
         );
+    }
+
+    #[test]
+    fn doc_example_untouched() {
+        let ini = ";   extension=mysqli\n;extension=mysqli\n";
+        assert_eq!(set_extension(ini, "mysqli", true), ";   extension=mysqli\nextension=mysqli\n");
     }
 
     #[test]

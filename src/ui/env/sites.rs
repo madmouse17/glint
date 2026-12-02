@@ -2,8 +2,40 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::super::config::{escape, unescape};
+use super::paths::Kind;
 
 const HEADER: &str = "# glint sites v1";
+
+/// The web server that serves a site. Apache honours `.htaccess`; Nginx does not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Web {
+    #[default]
+    Apache,
+    Nginx,
+}
+
+impl Web {
+    pub const ALL: [Self; 2] = [Self::Apache, Self::Nginx];
+
+    pub fn kind(self) -> Kind {
+        match self {
+            Self::Apache => Kind::Apache,
+            Self::Nginx => Kind::Nginx,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.kind().label()
+    }
+
+    /// Settings keys of its HTTP and HTTPS ports.
+    pub fn port_keys(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Apache => ("apache_http", "apache_https"),
+            Self::Nginx => ("nginx_http", "nginx_https"),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Site {
@@ -11,6 +43,7 @@ pub struct Site {
     pub root: PathBuf,
     pub php: String,
     pub ssl: bool,
+    pub web: Web,
 }
 
 pub fn load(path: &Path) -> (Vec<Site>, Option<String>) {
@@ -31,10 +64,19 @@ pub fn load(path: &Path) -> (Vec<Site>, Option<String>) {
             continue;
         }
         let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() != 4 {
-            error = Some(format!("{}:{}: expected 4 columns", path.display(), line_no + 1));
+        // The fifth column (web server) came later; four-column lines are Apache sites.
+        if cols.len() != 4 && cols.len() != 5 {
+            error = Some(format!("{}:{}: expected 4 or 5 columns", path.display(), line_no + 1));
             continue;
         }
+        let web = match cols.get(4).copied() {
+            None | Some("apache") => Web::Apache,
+            Some("nginx") => Web::Nginx,
+            Some(other) => {
+                error = Some(format!("{}:{}: unknown web server {other}", path.display(), line_no + 1));
+                continue;
+            }
+        };
         let ssl = match cols[3] {
             "0" => false,
             "1" => true,
@@ -52,6 +94,7 @@ pub fn load(path: &Path) -> (Vec<Site>, Option<String>) {
             root: PathBuf::from(unescape(cols[1])),
             php: unescape(cols[2]),
             ssl,
+            web,
         });
     }
     (sites, error)
@@ -71,6 +114,11 @@ pub fn save(path: &Path, sites: &[Site]) -> Result<(), String> {
         out.push_str(&escape(&site.php));
         out.push('\t');
         out.push(if site.ssl { '1' } else { '0' });
+        out.push('\t');
+        out.push_str(match site.web {
+            Web::Apache => "apache",
+            Web::Nginx => "nginx",
+        });
         out.push('\n');
     }
     fs::write(path, out).map_err(|e| format!("Could not write {}: {e}", path.display()))
@@ -129,11 +177,17 @@ mod tests {
             root: PathBuf::from("D:\\My Projects\\a b\tc"),
             php: String::from("8.3"),
             ssl: true,
+            web: Web::Nginx,
         }];
         save(&path, &sites).unwrap();
         let (loaded, error) = load(&path);
         assert_eq!(error, None);
         assert_eq!(loaded, sites);
+        // Files written before the web-server column still load, as Apache sites.
+        fs::write(&path, "# glint sites v1\nold.test\tD:/old\t8.3\t0\n").unwrap();
+        let (loaded, error) = load(&path);
+        assert_eq!(error, None);
+        assert_eq!((loaded[0].host.as_str(), loaded[0].web), ("old.test", Web::Apache));
         let _ = fs::remove_file(path);
     }
 

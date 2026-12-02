@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align, Frame, Layout, RichText, Sense, TextEdit, Ui, Vec2};
+use eframe::egui::{self, Align, Layout, RichText, TextEdit, Ui};
 
 use super::config::{config_dir, escape, home_dir, unescape};
 use super::icons::Icon;
-use super::theme::Palette;
-use super::{action_button, card, card_title, empty_hint, ghost_button, open_path, primary_button};
+use super::theme::{Glass, Palette};
+use super::{action_button, badge, card, card_title, empty_hint, ghost_button, open_path, primary_button};
 
 const KINDS: [&str; 6] = ["custom", "web", "database", "cache", "queue", "worker"];
 
@@ -299,7 +299,6 @@ impl ServiceManager {
 
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(RichText::new("Services").color(p.text).size(22.0).strong());
                 ui.label(
                     RichText::new("Define any local process, run it, and keep the command with the workspace.")
                         .color(p.muted)
@@ -322,13 +321,10 @@ impl ServiceManager {
         ui.add_space(12.0);
 
         if let Some(error) = self.last_error.clone() {
-            Frame::new()
-                .fill(super::theme::alpha(p.danger, 24))
-                .corner_radius(8)
-                .inner_margin(10)
-                .show(ui, |ui| {
+            p.banner(p.danger_fill)
+                .show_glass(ui, p, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(error).color(p.danger).size(11.0));
+                        ui.label(RichText::new(error).color(p.text).size(11.0));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if action_button(ui, "Dismiss", Icon::Close, false, p, true).clicked() {
                                 self.last_error = None;
@@ -380,32 +376,28 @@ impl ServiceManager {
             let def = &self.defs[i];
             let managed = self.is_running(i);
             let listening = self.up[i];
-            let busy = managed || listening;
-            Frame::new()
-                .fill(p.field)
-                .stroke(egui::Stroke::new(1.0, p.border))
-                .corner_radius(9)
+            p.card_frame()
+                .corner_radius(12)
                 .inner_margin(12)
-                .show(ui, |ui| {
+                .show_glass(ui, p, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                        ui.painter().circle_filled(
-                            dot.center(),
-                            4.0,
-                            if busy { p.success } else { p.faint },
-                        );
+                        let (text, fill) = if managed {
+                            ("Running", p.success_fill)
+                        } else if listening {
+                            ("External", p.warning_fill)
+                        } else {
+                            ("Stopped", p.idle_fill)
+                        };
+                        badge(ui, text, fill, p);
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(&def.name).color(p.text).size(13.0).strong());
+                                ui.label(RichText::new(&def.name).color(p.text).font(super::theme::bold(13.5)));
                                 ui.label(
                                     RichText::new(format!("{} · :{}", def.kind, def.port))
                                         .color(p.faint)
                                         .size(10.0),
                                 );
-                                if listening && !managed {
-                                    ui.label(RichText::new("external").color(p.warning).size(10.0));
-                                }
                             });
                             ui.label(
                                 RichText::new(if def.command.is_empty() {

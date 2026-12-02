@@ -1,12 +1,13 @@
 mod ai;
-mod api;
+mod backdrop;
 pub(crate) mod env;
 mod config;
-mod files;
+mod hurlpage;
 mod icons;
 mod projects;
 mod services;
 mod theme;
+mod update;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,18 +18,15 @@ use eframe::egui::{
 };
 
 use ai::{AiAction, AiState};
-use api::ApiState;
-use config::{canonical_dir, config_path, home_dir, user_name, Settings, SortKey};
-use files::FilesState;
+use config::{canonical_dir, config_path, user_name, Settings};
 use icons::Icon;
 use projects::Projects;
 use services::ServiceManager;
-use theme::{alpha, Palette};
+use theme::{Glass, Palette};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Dashboard,
-    Files,
     Database,
     Terminal,
     Services,
@@ -40,9 +38,8 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 9] = [
         Self::Dashboard,
-        Self::Files,
         Self::Database,
         Self::Terminal,
         Self::Services,
@@ -56,7 +53,6 @@ impl Page {
     fn label(self) -> &'static str {
         match self {
             Self::Dashboard => "Dashboard",
-            Self::Files => "Files",
             Self::Database => "Database",
             Self::Terminal => "Terminal",
             Self::Services => "Services",
@@ -70,13 +66,12 @@ impl Page {
 
     fn subtitle(self) -> &'static str {
         match self {
-            Self::Dashboard => "Workspace overview and quick actions",
-            Self::Files => "Browse and inspect the local filesystem",
+            Self::Dashboard => "Stack status, sites and quick actions",
             Self::Database => "Launches the external DBX desktop application",
             Self::Terminal => "Open a shell in the current workspace",
             Self::Services => "Service definitions, processes and listening ports",
             Self::Ai => "Coding clients and MCP configuration inventory",
-            Self::Api => "Send HTTP requests with curl and inspect responses",
+            Self::Api => "Run .hurl request files with Hurl",
             Self::Environment => "Download and run PHP, Apache and MySQL",
             Self::Sites => "Local *.test sites and their PHP versions",
             Self::Settings => "Appearance, behaviour and integrations",
@@ -86,7 +81,6 @@ impl Page {
     fn icon(self) -> Icon {
         match self {
             Self::Dashboard => Icon::Dashboard,
-            Self::Files => Icon::Folder,
             Self::Database => Icon::Database,
             Self::Terminal => Icon::Terminal,
             Self::Services => Icon::Server,
@@ -101,7 +95,7 @@ impl Page {
     fn group(self) -> &'static str {
         match self {
             Self::Dashboard => "GENERAL",
-            Self::Files | Self::Database | Self::Terminal | Self::Services => "WORKSPACE",
+            Self::Database | Self::Terminal | Self::Services => "WORKSPACE",
             Self::Ai | Self::Api => "TOOLING",
             Self::Environment | Self::Sites => "STACK",
             Self::Settings => "SYSTEM",
@@ -114,67 +108,75 @@ struct App {
     settings: Settings,
     applied: Settings,
     palette: Palette,
-    files: FilesState,
     toast: Option<(String, f64)>,
     services: ServiceManager,
     projects: Projects,
     ai: AiState,
-    api: ApiState,
     env: env::EnvState,
+    hurl: hurlpage::HurlPage,
     dbx_launched: bool,
     dbx_error: Option<String>,
+    backdrop: backdrop::Backdrop,
+    updater: update::Updater,
 }
 
-pub(crate) fn run(start: Option<PathBuf>) -> Result<(), String> {
+/// `_start` (`--ui <dir>`) is still accepted; nothing in the GUI uses it since the Files page went away.
+pub(crate) fn run(_start: Option<PathBuf>) -> Result<(), String> {
     let (settings, warning) = Settings::load();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(Vec2::new(1200.0, 800.0))
             .with_min_inner_size(Vec2::new(900.0, 580.0))
             .with_app_id("glint")
-            .with_title("glint"),
+            .with_title("glint")
+            .with_drag_and_drop(true)
+            .with_icon(std::sync::Arc::new(window_icon())),
         ..Default::default()
     };
     eframe::run_native(
         "glint",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, start, settings, warning)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, settings, warning)))),
     )
     .map_err(|e| e.to_string())
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>, settings: Settings, warning: Option<String>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, settings: Settings, warning: Option<String>) -> Self {
+        theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, &settings);
-        let palette = Palette::new(settings.dark, settings.accent);
-        let files = FilesState::new(start, &settings);
+        let palette = Palette::from_settings(&settings);
         let projects = Projects::new(&settings.start_dir);
         let ai = AiState::scan();
         let (mut services, service_warning) = ServiceManager::load();
         let env = env::EnvState::load(&settings);
         let (_, autostart_error) = services.start_autostart();
         let first_warning = service_warning.or(autostart_error).or(warning);
+        update::cleanup_old();
+        let mut updater = update::Updater::new(env!("CARGO_PKG_VERSION"), settings.update.clone());
+        updater.on_launch();
         Self {
             page: Page::Dashboard,
             applied: settings.clone(),
             settings,
             palette,
-            files,
             toast: first_warning.map(|w| (w, 4.0)),
             services,
             projects,
             ai,
-            api: ApiState::new(),
             env,
+            hurl: hurlpage::HurlPage::new(),
             dbx_launched: false,
             dbx_error: None,
+            backdrop: backdrop::Backdrop::default(),
+            updater,
         }
     }
 
     fn apply_if_changed(&mut self, ctx: &egui::Context) {
         if self.settings != self.applied {
             theme::apply(ctx, &self.settings);
-            self.palette = Palette::new(self.settings.dark, self.settings.accent);
+            self.palette = Palette::from_settings(&self.settings);
             self.applied = self.settings.clone();
         }
     }
@@ -190,7 +192,7 @@ impl App {
             return;
         }
         self.settings.font_scale = self.settings.font_scale.clamp(0.85, 1.35);
-        self.settings.row_height = self.settings.row_height.clamp(24.0, 48.0);
+        self.settings.update = self.updater.settings().clone();
         match self.settings.save() {
             Ok(()) => {
                 self.projects.refresh(&self.settings.start_dir);
@@ -200,22 +202,35 @@ impl App {
         }
     }
 
+    /// Writes only the update keys: other unsaved edits on the Settings page stay unsaved.
+    fn save_update_settings(&mut self, ctx: &egui::Context) {
+        let update = self.updater.settings().clone();
+        self.settings.update = update.clone();
+        self.applied.update = update.clone();
+        let (mut disk, _) = Settings::load();
+        disk.update = update;
+        if let Err(e) = disk.save() {
+            self.notify(ctx, e);
+        }
+    }
+
     fn open_dbx(&mut self, ctx: &egui::Context) {
-        match dbx_gui_path(&self.settings.dbx_path) {
-            Some(path) => match launch_dbx(&path) {
-                Ok(()) => {
-                    self.dbx_error = None;
-                    self.notify(ctx, "DBX launched");
-                }
-                Err(e) => {
-                    self.dbx_error = Some(e.clone());
-                    self.notify(ctx, e);
-                }
-            },
-            None => {
-                let message = String::from("DBX executable not found");
-                self.dbx_error = Some(message.clone());
-                self.notify(ctx, message);
+        let result = if self.settings.dbx_path.trim().is_empty() {
+            self.env.launch_dbx()
+        } else {
+            match dbx_gui_path(&self.settings.dbx_path, &self.env) {
+                Some(path) => launch_dbx(&path),
+                None => Err(String::from("The DBX executable set in Settings does not exist")),
+            }
+        };
+        match result {
+            Ok(()) => {
+                self.dbx_error = None;
+                self.notify(ctx, "DBX launched");
+            }
+            Err(e) => {
+                self.dbx_error = Some(e.clone());
+                self.notify(ctx, e);
             }
         }
     }
@@ -226,79 +241,60 @@ impl App {
             .fill(p.sidebar)
             .inner_margin(Margin { left: 14, right: 14, top: 14, bottom: 12 })
             .show(ui, |ui| {
-                ui.set_width(280.0);
+                ui.set_width(280.0 - 28.0);
                 ui.set_height(ui.available_height());
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
 
                 ui.horizontal(|ui| {
-                    let (logo, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
-                    {
-                        let painter = ui.painter();
-                        painter.rect_filled(logo, CornerRadius::same(10), p.accent);
-                        painter.text(
-                            logo.center(),
-                            Align2::CENTER_CENTER,
-                            "G",
-                            FontId::proportional(21.0),
-                            p.on_accent,
-                        );
-                    }
-                    ui.add_space(2.0);
+                    let (logo, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                    theme::mascot(ui.painter(), logo.center(), 44.0, p.ink);
+                    ui.add_space(4.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("glint").color(p.text).size(17.5).strong());
-                        ui.label(RichText::new("native workspace").color(p.faint).size(10.5));
+                        ui.label(RichText::new("glint").color(p.text).font(theme::bold(21.0)));
+                        ui.label(RichText::new("local dev stack").color(p.muted).size(11.0));
                     });
                 });
                 ui.add_space(8.0);
                 ui.separator();
-                ui.add_space(8.0);
+                ui.add_space(4.0);
 
                 let mut last_group = "";
                 for page in Page::ALL {
                     if page.group() != last_group {
                         last_group = page.group();
-                        ui.add_space(if page == Page::Dashboard { 2.0 } else { 10.0 });
+                        ui.add_space(if page == Page::Dashboard { 2.0 } else { 8.0 });
                         ui.horizontal(|ui| {
                             ui.add_space(8.0);
-                            ui.label(RichText::new(page.group()).color(p.faint).size(9.5).strong());
+                            ui.label(RichText::new(page.group()).color(p.muted).font(theme::bold(10.0)));
                         });
-                        ui.add_space(2.0);
+                        ui.add_space(1.0);
                     }
                     let active = self.page == page;
-                    let (rect, response) = ui.allocate_exact_size(
+                    let (slot, response) = ui.allocate_exact_size(
                         Vec2::new(ui.available_width(), 38.0),
                         Sense::click(),
                     );
+                    let mut rect = egui::Rect::from_min_size(slot.min, slot.size() - Vec2::splat(theme::DEPTH));
+                    let hovered = response.hovered();
+                    let pressed = response.is_pointer_button_down_on();
                     if active {
-                        ui.painter().rect_filled(rect, CornerRadius::same(8), alpha(p.accent, 30));
-                        ui.painter().rect_filled(
-                            egui::Rect::from_min_size(
-                                egui::pos2(rect.left(), rect.top() + 8.0),
-                                Vec2::new(3.0, rect.height() - 16.0),
-                            ),
-                            CornerRadius::same(2),
-                            p.accent,
-                        );
-                    } else if response.hovered() {
-                        ui.painter().rect_filled(rect, CornerRadius::same(8), p.hover);
+                        rect = theme::block(ui.painter(), rect, 12, p.accent, &p, hovered, pressed);
+                    } else if hovered {
+                        rect = theme::block(ui.painter(), rect, 12, p.card, &p, true, pressed);
                     }
+                    let fg = if active { p.on_accent } else { p.text };
                     let icon_rect = egui::Rect::from_center_size(
-                        egui::pos2(rect.left() + 18.0, rect.center().y),
+                        egui::pos2(rect.left() + 20.0, rect.center().y),
                         Vec2::splat(16.0),
                     );
-                    icons::paint(
-                    ui.painter(), icon_rect, page.icon(), if active { p.accent } else { p.muted }, 1.45);
+                    icons::paint(ui.painter(), icon_rect, page.icon(), fg, 1.8);
                     ui.painter().text(
-                        egui::pos2(rect.left() + 36.0, rect.center().y),
+                        egui::pos2(rect.left() + 38.0, rect.center().y),
                         Align2::LEFT_CENTER,
                         page.label(),
-                        FontId::proportional(13.0),
-                        if active { p.text } else { p.muted },
+                        if active { theme::bold(14.0) } else { FontId::proportional(14.0) },
+                        fg,
                     );
-                    if active {
-                        let dot = egui::pos2(rect.right() - 14.0, rect.center().y);
-                        ui.painter().circle_filled(dot, 3.0, p.accent);
-                    }
                     if response
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
@@ -308,32 +304,46 @@ impl App {
                 }
 
                 ui.add_space(10.0);
-                let footer_h = 104.0;
+                if let Some(version) = self.updater.available().map(|v| format!("Update {v}")) {
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        let pill = badge(ui, &version, p.accent, &p).interact(Sense::click());
+                        if pill.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open Settings to update glint").clicked() {
+                            self.page = Page::Settings;
+                        }
+                    });
+                }
+                let footer_h = 110.0;
                 let pad = (ui.available_height() - footer_h).max(0.0);
                 ui.add_space(pad);
                 ui.separator();
                 ui.add_space(8.0);
                 let label = if self.settings.dark { "Light mode" } else { "Dark mode" };
                 let icon = if self.settings.dark { Icon::Sun } else { Icon::Moon };
-                let (rect, response) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), 34.0),
+                let (slot, response) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 38.0),
                     Sense::click(),
                 );
-                if response.hovered() {
-                    ui.painter().rect_filled(rect, CornerRadius::same(8), p.hover);
-                }
+                let rect = theme::block(
+                    ui.painter(),
+                    egui::Rect::from_min_size(slot.min, slot.size() - Vec2::splat(theme::DEPTH)),
+                    12,
+                    if response.hovered() { p.hover } else { p.card },
+                    &p,
+                    response.hovered(),
+                    response.is_pointer_button_down_on(),
+                );
                 let icon_rect = egui::Rect::from_center_size(
-                    egui::pos2(rect.left() + 16.0, rect.center().y),
+                    egui::pos2(rect.left() + 18.0, rect.center().y),
                     Vec2::splat(15.0),
                 );
-                icons::paint(
-                    ui.painter(), icon_rect, icon, p.muted, 1.4);
+                icons::paint(ui.painter(), icon_rect, icon, p.text, 1.7);
                 ui.painter().text(
-                    egui::pos2(rect.left() + 32.0, rect.center().y),
+                    egui::pos2(rect.left() + 34.0, rect.center().y),
                     Align2::LEFT_CENTER,
                     label,
-                    FontId::proportional(12.0),
-                    p.muted,
+                    theme::bold(13.0),
+                    p.text,
                 );
                 if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.settings.dark = !self.settings.dark;
@@ -341,10 +351,10 @@ impl App {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).color(p.faint).size(10.0));
+                    ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).color(p.muted).size(10.5));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(4.0);
-                        ui.label(RichText::new("X11 · egui").color(p.faint).size(10.0));
+                        ui.label(RichText::new(format!("{} · egui", std::env::consts::OS)).color(p.muted).size(10.5));
                     });
                 });
             });
@@ -359,14 +369,14 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(self.page.label()).color(p.text).size(19.0).strong());
-                        ui.label(RichText::new(self.page.subtitle()).color(p.faint).size(11.0));
+                        ui.label(RichText::new(self.page.label()).color(p.text).font(theme::bold(21.0)));
+                        ui.label(RichText::new(self.page.subtitle()).color(p.muted).size(11.5));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if topbar_button(ui, Icon::Settings, &p, "Settings").clicked() {
                             self.page = Page::Settings;
                         }
-                        ui.add_space(2.0);
+                        ui.add_space(4.0);
                         if topbar_button(
                             ui,
                             if self.settings.dark { Icon::Sun } else { Icon::Moon },
@@ -382,23 +392,12 @@ impl App {
                     });
                 });
             });
-        ui.painter().hline(
-            ui.max_rect().x_range(),
-            ui.cursor().top(),
-            Stroke::new(1.0, p.border),
-        );
+        ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), p.outline());
     }
 
     fn body(&mut self, ui: &mut Ui) {
         let p = self.palette;
-        if self.page == Page::Files {
-            Frame::new()
-                .fill(p.bg)
-                .inner_margin(Margin { left: 20, right: 20, top: 16, bottom: 16 })
-                .show(ui, |ui| {
-                    self.files.show(ui, &mut self.settings, &p);
-                });
-        } else {
+        {
             ScrollArea::vertical()
                 .id_salt("glint-page-scroll")
                 .auto_shrink([false, false])
@@ -418,7 +417,6 @@ impl App {
                                 Page::Environment => self.env.show_environment(ui, &p, &mut self.settings),
                                 Page::Sites => self.env.show_sites(ui, &p),
                                 Page::Settings => self.settings_page(ui),
-                                Page::Files => {}
                             }
                         });
                 });
@@ -426,7 +424,9 @@ impl App {
     }
 
     fn global_keys(&mut self, ctx: &egui::Context) {
-        let save = ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S));
+        // While a config file is open in the Environment editor, Ctrl+S saves that file instead.
+        let editor = self.page == Page::Environment && self.env.editor_focus();
+        let save = !editor && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S));
         let quit = ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Q));
         if save {
             self.save(ctx);
@@ -448,13 +448,10 @@ impl App {
             .order(egui::Order::Foreground)
             .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -18.0))
             .show(ui.ctx(), |ui| {
-                Frame::new()
-                    .fill(p.field)
-                    .stroke(Stroke::new(1.0, p.border_strong))
-                    .corner_radius(9)
-                    .inner_margin(Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(text).color(p.text).size(12.0));
+                p.card_frame()
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show_glass(ui, &p, |ui| {
+                        ui.label(RichText::new(text).color(p.text).font(theme::bold(12.5)));
                     });
             });
     }
@@ -463,6 +460,9 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if let Some(message) = self.backdrop.sync(&ctx, &mut self.settings) {
+            self.notify(&ctx, message);
+        }
         self.apply_if_changed(&ctx);
         if self.page == Page::Database && !self.dbx_launched {
             self.dbx_launched = true;
@@ -470,20 +470,25 @@ impl eframe::App for App {
         }
         self.services.tick(&ctx, self.page == Page::Services);
         self.env.tick(&ctx);
-        self.api.poll(&ctx);
-        self.global_keys(&ctx);
-        if let Some(path) = self.files.take_open() {
-            if let Err(e) = open_path(&path) {
-                self.notify(&ctx, e);
-            }
+        self.hurl.tick(&ctx);
+        self.updater.tick(&ctx);
+        if let Some(text) = self.updater.take_toast() {
+            self.notify(&ctx, text);
         }
+        if self.updater.settings_changed() {
+            self.save_update_settings(&ctx);
+        }
+        self.global_keys(&ctx);
 
         let p = self.palette;
-        egui::Panel::left("glint-sidebar")
+        self.backdrop.paint(ui.painter(), ui.max_rect(), &self.settings);
+        let side = egui::Panel::left("glint-sidebar")
             .exact_size(280.0)
             .resizable(false)
             .frame(Frame::new().fill(p.sidebar))
-            .show(ui, |ui| self.sidebar(ui));
+            .show(ui, |ui| self.sidebar(ui))
+            .response
+            .rect;
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.bg).inner_margin(0))
             .show(ui, |ui| {
@@ -493,37 +498,69 @@ impl eframe::App for App {
                     .show(ui, |ui| self.topbar(ui));
                 self.body(ui);
             });
+        ui.painter().vline(side.right(), side.y_range(), p.outline());
         self.toast(ui);
+        theme::focus_ring(&ctx, &p);
+    }
+}
+
+/// Window and taskbar icon: the crab logo (assets/logo-256.png, generated by scripts/make_icons.py).
+fn window_icon() -> egui::IconData {
+    match image::load_from_memory(include_bytes!("../assets/logo-256.png")) {
+        Ok(img) => {
+            let rgba = img.to_rgba8();
+            egui::IconData { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() }
+        }
+        Err(_) => egui::IconData::default(),
     }
 }
 
 fn status_pill(ui: &mut Ui, p: &Palette) {
-    let text = if p.dark { "Dark" } else { "Light" };
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(60.0, 24.0), Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(12), alpha(p.success, 26));
-    ui.painter().circle_filled(egui::pos2(rect.left() + 13.0, rect.center().y), 3.2, p.success);
-    ui.painter().text(
-        egui::pos2(rect.left() + 22.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        text,
-        FontId::proportional(11.0),
-        p.success,
-    );
+    badge(ui, if p.dark { "Dark" } else { "Light" }, p.accent, p);
 }
 
 fn topbar_button(ui: &mut Ui, icon: Icon, p: &Palette, tip: &str) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-    if response.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(8), p.hover);
-    }
+    let (slot, response) = ui.allocate_exact_size(Vec2::splat(34.0 + theme::DEPTH), Sense::click());
+    let hovered = response.hovered();
+    let face = theme::block(
+        ui.painter(),
+        egui::Rect::from_min_size(slot.min, Vec2::splat(34.0)),
+        10,
+        if hovered { p.hover } else { p.card },
+        p,
+        hovered,
+        response.is_pointer_button_down_on(),
+    );
     icons::paint(
-                    ui.painter(),
-        egui::Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
+        ui.painter(),
+        egui::Rect::from_center_size(face.center(), Vec2::splat(16.0)),
         icon,
-        if response.hovered() { p.text } else { p.muted },
-        1.4,
+        p.text,
+        1.7,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
+}
+
+/// Paints an outlined status pill whose right edge sits at `right_center`; returns its rect.
+fn paint_badge(painter: &egui::Painter, right_center: egui::Pos2, text: &str, fill: Color32, p: &Palette) -> egui::Rect {
+    let galley = painter.layout_no_wrap(text.to_string(), theme::bold(11.0), p.on_accent);
+    let size = galley.size() + Vec2::new(20.0, 6.0);
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(right_center.x - size.x - 2.0, right_center.y - size.y / 2.0 - 1.0),
+        size,
+    );
+    painter.rect_filled(rect.translate(Vec2::splat(2.0)), CornerRadius::same(255), p.ink);
+    painter.rect(rect, CornerRadius::same(255), fill, Stroke::new(2.0, p.ink), egui::StrokeKind::Inside);
+    painter.galley(rect.center() - galley.size() / 2.0, galley, p.on_accent);
+    rect
+}
+
+/// Chunky outlined status pill ("Running", "Stopped"); the text carries the state, colour backs it up.
+fn badge(ui: &mut Ui, text: &str, fill: Color32, p: &Palette) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), theme::bold(11.0), p.on_accent);
+    let (rect, response) = ui.allocate_exact_size(galley.size() + Vec2::new(22.0, 8.0), Sense::hover());
+    paint_badge(ui.painter(), egui::pos2(rect.right(), rect.center().y), text, fill, p);
+    response
 }
 
 fn open_path(path: &Path) -> Result<(), String> {
@@ -557,59 +594,64 @@ fn open_path(path: &Path) -> Result<(), String> {
 impl App {
     fn dashboard(&mut self, ui: &mut Ui) {
         let p = self.palette;
-        Frame::new()
-            .fill(p.card)
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(14)
+        let running = self.env.stack_running();
+        let sites = self.env.hurl_sites();
+        let engines = self.env.installed_count();
+        let mut go: Option<Page> = None;
+        p.card_frame()
             .inner_margin(20)
-            .show(ui, |ui| {
+            .show_glass(ui, &p, |ui| {
                 ui.set_height(148.0);
                 let rect = ui.max_rect();
                 let painter = ui.painter();
-                for i in 0..3 {
-                    let r = 58.0 + i as f32 * 34.0;
-                    painter.circle_stroke(
-                        egui::pos2(rect.right() - 96.0, rect.center().y),
-                        r,
-                        Stroke::new(1.0, alpha(p.accent, 46 - i as u8 * 12)),
-                    );
-                }
-                painter.circle_filled(egui::pos2(rect.right() - 96.0, rect.center().y), 30.0, alpha(p.accent, 38));
-                icons::paint(
-                    painter,
-                    egui::Rect::from_center_size(egui::pos2(rect.right() - 96.0, rect.center().y), Vec2::splat(30.0)),
-                    Icon::Layers,
-                    p.accent,
-                    1.7,
-                );
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("Workspace ready").color(p.text).size(22.0).strong());
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new("A native file explorer and local service console, built in Rust.")
-                                .color(p.muted)
-                                .size(12.0),
-                        );
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            if primary_button(ui, "Open files", Icon::Folder, &p).clicked() {
-                                self.page = Page::Files;
-                            }
-                            if ghost_button(ui, "Configure", Icon::Settings, &p).clicked() {
-                                self.page = Page::Settings;
-                            }
-                        });
+                let center = egui::pos2(rect.right() - 96.0, rect.center().y);
+                painter.circle(center, 62.0, p.accent_soft, Stroke::new(2.0, p.ink));
+                theme::mascot(painter, center, 112.0, p.ink);
+                ui.vertical(|ui| {
+                    ui.set_max_width((rect.width() - 190.0).max(200.0));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Local dev stack").color(p.text).font(theme::bold(24.0)));
                         ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(format!("Signed in as {}", user_name()))
-                                .color(p.faint)
-                                .size(10.5),
-                        );
+                        if running {
+                            badge(ui, "Running", p.success_fill, &p);
+                        } else {
+                            badge(ui, "Stopped", p.idle_fill, &p);
+                        }
                     });
-                    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                        ui.add_space(130.0);
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Apache, PHP and MySQL for your *.test sites, plus local services and tooling.")
+                            .color(p.muted)
+                            .size(12.0),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if running {
+                            if primary_button(ui, "Stop stack", Icon::Close, &p).clicked() {
+                                self.env.stop_stack();
+                                self.notify(ui.ctx(), "Stack stopped");
+                            }
+                        } else if primary_button(ui, "Start stack", Icon::Play, &p).clicked() {
+                            match self.env.start_stack() {
+                                Ok(()) => self.notify(ui.ctx(), "Stack started"),
+                                Err(e) => self.notify(ui.ctx(), e),
+                            }
+                        }
+                        if ghost_button(ui, "Add site", Icon::Plus, &p).clicked() {
+                            self.env.begin_add_site();
+                            go = Some(Page::Sites);
+                        }
+                        if ghost_button(ui, "Import from Laragon", Icon::Download, &p).clicked() {
+                            self.env.open_import();
+                            go = Some(Page::Environment);
+                        }
                     });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("Signed in as {}", user_name()))
+                            .color(p.faint)
+                            .size(10.5),
+                    );
                 });
             });
 
@@ -617,74 +659,39 @@ impl App {
         let width = (ui.available_width() - 36.0) / 4.0;
         let up = self.services.up_count();
         let managed = self.services.len();
-        let folder = self
-            .files
-            .current
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.files.current.display().to_string());
-        let dbx = if dbx_gui_path(&self.settings.dbx_path).is_some() { "Ready" } else { "Missing" };
+        let dbx = if dbx_gui_path(&self.settings.dbx_path, &self.env).is_some() { "Ready" } else { "Missing" };
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            stat_card(ui, width, Icon::File, "Entries", &self.files.items.len().to_string(), "in current folder", &p);
+            stat_card(ui, width, Icon::Layers, "Engines", &engines.to_string(), "installed versions", &p);
+            stat_card(ui, width, Icon::Link, "Sites", &sites.len().to_string(), "local *.test hosts", &p);
             stat_card(ui, width, Icon::Server, "Services", &format!("{up} / {managed}"), "listening locally", &p);
-            stat_card(ui, width, Icon::Database, "DBX", dbx, "external desktop app", &p);
-            stat_card(ui, width, Icon::Sun, "Theme", if self.settings.dark { "Dark" } else { "Light" }, &theme::ACCENTS[self.settings.accent.min(theme::ACCENTS.len() - 1)].name, &p);
+            stat_card(ui, width, Icon::Database, "DBX", dbx, "database desktop app", &p);
         });
         ui.add_space(8.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            let left = (ui.available_width() - 12.0) * 0.58;
-            let right = (ui.available_width() - 12.0) * 0.42;
-            ui.allocate_ui_with_layout(Vec2::new(left, 290.0), Layout::top_down(Align::Min), |ui| {
-                card(ui, &p, |ui| {
-                    ui.set_width(ui.available_width());
-                    card_title(ui, "Quick access", "Jump into a workspace folder", &p);
-                    ui.add_space(8.0);
-                    let entries = [
-                        ("Home", Some(home_dir()), Icon::Home),
-                        ("Downloads", Some(home_dir().join("Downloads")), Icon::Download),
-                        ("Documents", Some(home_dir().join("Documents")), Icon::Documents),
-                        ("Desktop", Some(home_dir().join("Desktop")), Icon::Desktop),
-                        ("Pictures", Some(home_dir().join("Pictures")), Icon::Pictures),
-                        ("Music", Some(home_dir().join("Music")), Icon::Music),
-                    ];
-                    for (label, path, icon) in entries {
-                        let Some(path) = path else { continue };
-                        let row = quick_row(ui, label, &path, icon, &p);
-                        if row.clicked() {
-                            self.files.navigate(&path, &self.settings);
-                            self.page = Page::Files;
-                        }
+        let mut open_url: Option<String> = None;
+        card(ui, &p, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| card_title(ui, "Sites", "Open a site in the browser", &p));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ghost_button(ui, "Manage sites", Icon::Settings, &p).clicked() {
+                        go = Some(Page::Sites);
                     }
                 });
             });
-            ui.allocate_ui_with_layout(Vec2::new(right, 290.0), Layout::top_down(Align::Min), |ui| {
-                card(ui, &p, |ui| {
-                    ui.set_width(ui.available_width());
-                    card_title(ui, "Current folder", &folder, &p);
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(self.files.current.display().to_string())
-                            .color(p.muted)
-                            .size(11.0),
-                    );
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(10.0);
-                    kv(ui, "Entries", &self.files.items.len().to_string(), &p);
-                    let dirs = self.files.items.iter().filter(|i| i.is_dir).count();
-                    kv(ui, "Folders", &dirs.to_string(), &p);
-                    kv(ui, "Files", &(self.files.items.len().saturating_sub(dirs)).to_string(), &p);
-                    ui.add_space(8.0);
-                    if ghost_button(ui, "Browse folder", Icon::External, &p).clicked() {
-                        let current = self.files.current.clone();
-                        self.files.navigate(&current, &self.settings);
-                        self.page = Page::Files;
-                    }
-                });
-            });
+            ui.add_space(8.0);
+            if sites.is_empty() {
+                empty_hint(ui, Icon::Link, "No sites yet", "Add one, or import them from Laragon.", &p);
+            }
+            for (host, root, url) in sites.iter().take(6) {
+                if quick_row(ui, host, root, Icon::External, &p).clicked() {
+                    open_url = Some(url.clone());
+                }
+            }
+            if sites.len() > 6 {
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("{} more on the Sites page", sites.len() - 6)).color(p.faint).size(10.5));
+            }
         });
         ui.add_space(12.0);
         let mut open_project: Option<PathBuf> = None;
@@ -732,14 +739,21 @@ impl App {
                             self.projects.items.len() - 6
                         ))
                         .color(p.faint)
-                        .size(10.0),
+                        .size(10.5),
                     );
                 }
             }
         });
-        if let Some(path) = open_project {
-            self.files.navigate(&path, &self.settings);
-            self.page = Page::Files;
+        let opened = match (open_url, open_project) {
+            (Some(url), _) => open_path(Path::new(&url)),
+            (None, Some(path)) => open_path(&path),
+            (None, None) => Ok(()),
+        };
+        if let Err(e) = opened {
+            self.notify(ui.ctx(), e);
+        }
+        if let Some(page) = go {
+            self.page = page;
         }
         ui.add_space(12.0);
         card(ui, &p, |ui| {
@@ -776,41 +790,55 @@ impl App {
 
     fn api_page(&mut self, ui: &mut Ui) {
         let p = self.palette;
-        self.api.show(ui, &p);
+        let hurl_exe = self.env.active_exe(env::Kind::Hurl);
+        let sites: Vec<hurlpage::HurlSite> = self
+            .env
+            .hurl_sites()
+            .into_iter()
+            .map(|(host, root, base_url)| hurlpage::HurlSite { host, root, base_url })
+            .collect();
+        match self.hurl.show(ui, &p, hurl_exe.as_deref(), &sites) {
+            Some(hurlpage::HurlAction::InstallHurl) => self.env.request_install(env::Kind::Hurl),
+            Some(hurlpage::HurlAction::OpenFile(path)) | Some(hurlpage::HurlAction::OpenFolder(path)) => {
+                if let Err(e) = open_path(&path) {
+                    self.notify(ui.ctx(), e);
+                }
+            }
+            None => {}
+        }
     }
 
     fn database(&mut self, ui: &mut Ui) {
         let p = self.palette;
-        let path = dbx_gui_path(&self.settings.dbx_path);
+        let path = dbx_gui_path(&self.settings.dbx_path, &self.env);
         card(ui, &p, |ui| {
             ui.set_width(ui.available_width());
             card_title(ui, "DBX desktop", "Schema browsing and queries open in the external DBX application", &p);
             ui.add_space(14.0);
             egui::Grid::new("dbx-launcher-grid")
                 .num_columns(2)
+                .min_col_width(200.0)
                 .spacing([22.0, 12.0])
                 .show(ui, |ui| {
-                    setting_label(ui, "Executable", "Configured path, then /usr/bin/dbx, then GLINT_DBX", &p);
+                    setting_label(ui, "Executable", "Settings override, else glint's active DBX (Environment)", &p);
                     match &path {
                         Some(path) => {
-                            ui.label(
-                                RichText::new(path.display().to_string())
-                                    .font(FontId::monospace(11.5))
-                                    .color(p.text),
-                            );
+                            let text = path.display().to_string();
+                            ui.add(egui::Label::new(RichText::new(&text).font(FontId::monospace(11.5)).color(p.text)).truncate())
+                                .on_hover_text(text);
                         }
                         None => {
-                            ui.label(RichText::new("Not found").color(p.danger).size(11.5));
+                            badge(ui, "Not found", p.danger_fill, &p);
                         }
                     }
                     ui.end_row();
 
                     setting_label(ui, "Handoff", "This page launches DBX; glint never proxies SQL", &p);
-                    ui.label(
-                        RichText::new(if self.dbx_launched { "Launch requested" } else { "Not launched yet" })
-                            .color(if self.dbx_launched { p.success } else { p.faint })
-                            .size(11.0),
-                    );
+                    if self.dbx_launched {
+                        badge(ui, "Launch requested", p.success_fill, &p);
+                    } else {
+                        badge(ui, "Not launched yet", p.idle_fill, &p);
+                    }
                     ui.end_row();
                 });
             if let Some(error) = &self.dbx_error {
@@ -819,7 +847,23 @@ impl App {
             }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                if primary_button(ui, "Open DBX", Icon::Database, &p).clicked() {
+                if path.is_none() && self.settings.dbx_path.trim().is_empty() {
+                    match self.env.job_status(env::Kind::Dbx) {
+                        Some(status) => {
+                            ui.label(RichText::new(format!("Installing DBX {status}")).color(p.muted).size(11.0));
+                        }
+                        None => {
+                            if primary_button(ui, "Install DBX", Icon::Download, &p).clicked() {
+                                if let Err(e) = self.env.install_latest(env::Kind::Dbx) {
+                                    self.notify(ui.ctx(), e);
+                                }
+                            }
+                            if let Some(e) = self.env.last_error() {
+                                ui.label(RichText::new(e).color(p.danger).size(11.0));
+                            }
+                        }
+                    }
+                } else if primary_button(ui, "Open DBX", Icon::Database, &p).clicked() {
                     self.open_dbx(ui.ctx());
                 }
                 if ghost_button(ui, "Set executable", Icon::Settings, &p).clicked() {
@@ -839,16 +883,16 @@ impl App {
         let p = self.palette;
         card(ui, &p, |ui| {
             ui.set_width(ui.available_width());
-            card_title(ui, "Terminal", "Open a shell in the current folder", &p);
+            card_title(ui, "Terminal", "Open a shell in the start folder", &p);
             ui.add_space(10.0);
             Frame::new()
                 .fill(p.field)
-                .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(8)
+                .stroke(Stroke::new(2.0, p.ink))
+                .corner_radius(10)
                 .inner_margin(10)
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new(self.files.current.display().to_string())
+                        RichText::new(self.settings.start_dir.display().to_string())
                             .font(FontId::monospace(11.5))
                             .color(p.text),
                     );
@@ -856,14 +900,14 @@ impl App {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if primary_button(ui, "Open terminal", Icon::Terminal, &p).clicked() {
-                    let cwd = self.files.current.clone();
-                    match spawn_terminal(&cwd) {
+                    let cwd = self.settings.start_dir.clone();
+                    match spawn_terminal(&cwd, &[], &[]) {
                         Ok(()) => self.notify(ui.ctx(), "Terminal launched"),
                         Err(e) => self.notify(ui.ctx(), e),
                     }
                 }
                 if ghost_button(ui, "Copy path", Icon::Copy, &p).clicked() {
-                    ui.ctx().copy_text(self.files.current.display().to_string());
+                    ui.ctx().copy_text(self.settings.start_dir.display().to_string());
                     self.notify(ui.ctx(), "Path copied");
                 }
             });
@@ -873,10 +917,13 @@ impl App {
             for cmd in ["glint -lah", "glint -lR .", "dbx doctor"] {
                 Frame::new()
                     .fill(p.field)
-                    .corner_radius(7)
-                    .inner_margin(Margin::symmetric(9, 6))
+                    .stroke(Stroke::new(2.0, p.ink))
+                    .corner_radius(10)
+                    .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        // A fixed-height row: the text centres against the button instead of the default row height.
+                        let row = Vec2::new(ui.available_width(), 32.0 + theme::DEPTH);
+                        ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
                             ui.label(RichText::new(cmd).font(FontId::monospace(11.5)).color(p.text));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ghost_button(ui, "Copy", Icon::Copy, &p).clicked() {
@@ -895,22 +942,23 @@ impl App {
             ui.add_space(8.0);
             kv(ui, "Ctrl + S", "Save settings", &p);
             kv(ui, "Ctrl + Q", "Close glint", &p);
-            kv(ui, "F5", "Refresh file listing", &p);
-            kv(ui, "Backspace", "Parent folder", &p);
-            kv(ui, "Alt + Left / Right", "History navigation", &p);
         });
     }
 
     fn settings_page(&mut self, ui: &mut Ui) {
         let p = self.palette;
+        let dropped = ui.input(|i| {
+            i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|path| backdrop::is_image(path))
+        });
+        if let Some(path) = dropped {
+            self.settings.bg_image = path.display().to_string();
+        }
         let changed = self.settings != self.applied;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Preferences").color(p.text).size(17.0).strong());
+            ui.label(RichText::new("Preferences").color(p.text).font(theme::bold(18.0)));
             if changed {
                 ui.add_space(8.0);
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(92.0, 20.0), Sense::hover());
-                ui.painter().rect_filled(rect, CornerRadius::same(10), alpha(p.warning, 28));
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Unsaved", FontId::proportional(10.0), p.warning);
+                badge(ui, "Unsaved", p.warning_fill, &p);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if primary_button(ui, "Save changes", Icon::Check, &p).clicked() {
@@ -919,7 +967,6 @@ impl App {
                 ui.add_space(6.0);
                 if ghost_button(ui, "Reset", Icon::Refresh, &p).clicked() {
                     self.settings = Settings::default();
-                    self.files.refresh(&self.settings);
                 }
             });
         });
@@ -927,10 +974,11 @@ impl App {
 
         card(ui, &p, |ui| {
             ui.set_width(ui.available_width());
-            card_title(ui, "Appearance", "Theme, accent and density", &p);
+            card_title(ui, "Appearance", "Theme, accent and text size", &p);
             ui.add_space(10.0);
             egui::Grid::new("appearance-grid")
                 .num_columns(2)
+                .min_col_width(200.0)
                 .spacing([22.0, 14.0])
                 .show(ui, |ui| {
                     setting_label(ui, "Theme", "Dark or light palette", &p);
@@ -947,15 +995,56 @@ impl App {
                     ui.horizontal(|ui| {
                         for (idx, accent) in theme::ACCENTS.iter().enumerate() {
                             let selected = self.settings.accent == idx;
-                            let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                            let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
                             if selected {
-                                ui.painter().circle_stroke(rect.center(), 11.0, Stroke::new(2.0, accent.color));
+                                ui.painter().circle_stroke(rect.center(), 14.0, Stroke::new(2.5, p.ink));
                             }
-                            ui.painter().circle_filled(rect.center(), 7.0, accent.color);
+                            ui.painter().circle(rect.center(), if selected { 9.0 } else { 10.0 }, accent.color, Stroke::new(2.0, p.ink));
                             if response.clicked() {
                                 self.settings.accent = idx;
                             }
                             response.on_hover_text(accent.name).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        }
+                    });
+                    ui.end_row();
+
+                    setting_label(ui, "Background", "Scene, your own image, or none", &p);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            let mut choices = vec![("", "Auto", Icon::Sun)];
+                            choices.extend(backdrop::Scene::ALL.map(|s| (s.setting(), s.label(), Icon::Pictures)));
+                            choices.push(("none", "None", Icon::Close));
+                            for (value, label, icon) in choices {
+                                if segment(ui, label, icon, self.settings.bg_image == value, &p).clicked() {
+                                    self.settings.bg_image = value.to_string();
+                                }
+                            }
+                            let custom = backdrop::is_custom(&self.settings.bg_image);
+                            let label = if self.backdrop.picking() { "Choosing…" } else { "Choose image…" };
+                            if segment(ui, label, Icon::Folder, custom, &p).clicked() {
+                                self.backdrop.choose(ui.ctx());
+                            }
+                        });
+                        let hint = if backdrop::is_custom(&self.settings.bg_image) {
+                            self.settings.bg_image.clone()
+                        } else {
+                            String::from("Tip: drop a PNG, JPG or WebP file on this page")
+                        };
+                        ui.add(egui::Label::new(RichText::new(hint).color(p.faint).size(10.5)).truncate());
+                    });
+                    ui.end_row();
+
+                    let glass = self.settings.bg_image != "none";
+                    setting_label(ui, "Panel opacity", "Cards, sidebar and inputs over the background", &p);
+                    ui.add_enabled(glass, egui::Slider::new(&mut self.settings.bg_opacity, 0.8..=1.0).fixed_decimals(2));
+                    ui.end_row();
+
+                    setting_label(ui, "Background dim", "Raised automatically when text would get hard to read", &p);
+                    ui.horizontal(|ui| {
+                        ui.add_enabled(glass, egui::Slider::new(&mut self.settings.bg_dim, 0.0..=0.9).fixed_decimals(2));
+                        if glass {
+                            let used = self.backdrop.scrim(&self.settings);
+                            ui.label(RichText::new(format!("in use: {:.0}%", used * 100.0)).color(p.faint).size(10.5));
                         }
                     });
                     ui.end_row();
@@ -968,24 +1057,17 @@ impl App {
                             .show_value(true),
                     );
                     ui.end_row();
-
-                    setting_label(ui, "Row height", "File list density", &p);
-                    ui.add(
-                        egui::Slider::new(&mut self.settings.row_height, 24.0..=48.0)
-                            .step_by(2.0)
-                            .suffix(" px"),
-                    );
-                    ui.end_row();
                 });
         });
         ui.add_space(12.0);
 
         card(ui, &p, |ui| {
             ui.set_width(ui.available_width());
-            card_title(ui, "Files", "Start location and listing defaults", &p);
+            card_title(ui, "Workspace", "Start folder for projects and the Terminal page", &p);
             ui.add_space(10.0);
             egui::Grid::new("files-grid")
                 .num_columns(2)
+                .min_col_width(200.0)
                 .spacing([22.0, 14.0])
                 .show(ui, |ui| {
                     setting_label(ui, "Start directory", "Validated on save", &p);
@@ -1005,33 +1087,6 @@ impl App {
                         }
                     });
                     ui.end_row();
-
-                    setting_label(ui, "Defaults", "Applied to new listings", &p);
-                    ui.vertical(|ui| {
-                        ui.checkbox(&mut self.settings.show_hidden, "Show hidden files");
-                        ui.checkbox(&mut self.settings.human, "Human-readable sizes");
-                        ui.checkbox(&mut self.settings.dirs_first, "Folders first");
-                    });
-                    ui.end_row();
-
-                    setting_label(ui, "Sorting", "Default order", &p);
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("sort-key")
-                            .selected_text(self.settings.sort.label())
-                            .width(130.0)
-                            .show_ui(ui, |ui| {
-                                for key in SortKey::ALL {
-                                    ui.selectable_value(&mut self.settings.sort, key, key.label());
-                                }
-                            });
-                        if segment(ui, "Ascending", Icon::SortAsc, self.settings.ascending, &p).clicked() {
-                            self.settings.ascending = true;
-                        }
-                        if segment(ui, "Descending", Icon::SortDesc, !self.settings.ascending, &p).clicked() {
-                            self.settings.ascending = false;
-                        }
-                    });
-                    ui.end_row();
                 });
         });
         ui.add_space(12.0);
@@ -1042,22 +1097,23 @@ impl App {
             ui.add_space(10.0);
             egui::Grid::new("dbx-grid")
                 .num_columns(2)
+                .min_col_width(200.0)
                 .spacing([22.0, 14.0])
                 .show(ui, |ui| {
-                    setting_label(ui, "Path", "Empty means /usr/bin/dbx, /usr/local/bin/dbx, then GLINT_DBX", &p);
+                    setting_label(ui, "Path", "Empty means glint's active DBX from the Environment page", &p);
                     ui.vertical(|ui| {
                         let mut path = self.settings.dbx_path.clone();
                         let edit = ui.add(
                             TextEdit::singleline(&mut path)
                                 .desired_width(340.0)
                                 .font(FontId::monospace(11.5))
-                                .hint_text("/usr/bin/dbx"),
+                                .hint_text("empty = glint's DBX"),
                         );
                         if edit.changed() {
                             self.settings.dbx_path = path;
                         }
                         ui.label(
-                            RichText::new(match dbx_gui_path(&self.settings.dbx_path) {
+                            RichText::new(match dbx_gui_path(&self.settings.dbx_path, &self.env) {
                                 Some(b) => format!("Resolved: {}", b.display()),
                                 None => String::from("No DBX executable resolved"),
                             })
@@ -1089,6 +1145,23 @@ impl App {
             );
         });
         ui.add_space(14.0);
+        match self.updater.show(ui, &p) {
+            Some(update::UpdateAction::OpenUrl(url)) => {
+                if let Err(e) = open_path(Path::new(&url)) {
+                    self.notify(ui.ctx(), e);
+                }
+            }
+            Some(update::UpdateAction::StopStackThenApply) => {
+                self.env.stop_stack();
+                self.updater.apply();
+            }
+            Some(update::UpdateAction::Restart) => match update::relaunch() {
+                Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                Err(e) => self.notify(ui.ctx(), e),
+            },
+            None => {}
+        }
+        ui.add_space(14.0);
         ui.horizontal(|ui| {
             if primary_button(ui, "Save changes", Icon::Check, &p).clicked() {
                 self.save(ui.ctx());
@@ -1106,47 +1179,40 @@ impl App {
 // __UI_HELPERS__
 
 fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
-    Frame::new()
-        .fill(p.card)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(12)
-        .inner_margin(16)
-        .show(ui, add)
-        .inner
+    p.card_frame().inner_margin(16).show_glass(ui, p, add).inner
 }
 
 fn card_title(ui: &mut Ui, title: &str, subtitle: &str, p: &Palette) {
-    ui.label(RichText::new(title).color(p.text).size(14.5).strong());
-    ui.label(RichText::new(subtitle).color(p.faint).size(10.5));
+    ui.label(RichText::new(title).color(p.text).font(theme::bold(15.5)));
+    ui.label(RichText::new(subtitle).color(p.muted).size(11.0));
 }
 
 fn setting_label(ui: &mut Ui, title: &str, subtitle: &str, p: &Palette) {
     ui.vertical(|ui| {
-        ui.label(RichText::new(title).color(p.text).size(12.0));
-        ui.label(RichText::new(subtitle).color(p.faint).size(10.0));
+        ui.label(RichText::new(title).color(p.text).font(theme::bold(12.5)));
+        ui.label(RichText::new(subtitle).color(p.faint).size(10.5));
     });
 }
 
 fn action_button(ui: &mut Ui, label: &str, icon: Icon, primary: bool, p: &Palette, enabled: bool) -> egui::Response {
-    let font = FontId::proportional(12.0);
+    let font = theme::bold(12.5);
     let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), p.text);
-    let width = galley.size().x + 42.0;
+    let width = galley.size().x + 44.0;
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), sense);
+    let (slot, response) = ui.allocate_exact_size(Vec2::new(width, 32.0) + Vec2::splat(theme::DEPTH), sense);
+    let rect = egui::Rect::from_min_size(slot.min, Vec2::new(width, 32.0));
     let hovered = enabled && response.hovered();
-    let fill = if primary {
-        if hovered { p.accent } else { p.accent }
-    } else if hovered {
-        p.hover
+    let rect = if enabled {
+        let fill = match (primary, hovered) {
+            (true, _) => p.accent,
+            (false, true) => p.hover,
+            (false, false) => p.card,
+        };
+        theme::block(ui.painter(), rect, 10, fill, p, hovered, response.is_pointer_button_down_on())
     } else {
-        Color32::TRANSPARENT
+        ui.painter().rect(rect, CornerRadius::same(10), p.field, Stroke::new(2.0, p.border), egui::StrokeKind::Inside);
+        rect
     };
-    let stroke = if primary {
-        Stroke::NONE
-    } else {
-        Stroke::new(1.0, if hovered { p.border_strong } else { p.border })
-    };
-    ui.painter().rect(rect, CornerRadius::same(7), fill, stroke, egui::StrokeKind::Inside);
     let fg = if !enabled {
         p.faint
     } else if primary {
@@ -1155,12 +1221,12 @@ fn action_button(ui: &mut Ui, label: &str, icon: Icon, primary: bool, p: &Palett
         p.text
     };
     let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + 15.0, rect.center().y),
+        egui::pos2(rect.left() + 16.0, rect.center().y),
         Vec2::splat(14.0),
     );
-    icons::paint(ui.painter(), icon_rect, icon, fg, 1.4);
+    icons::paint(ui.painter(), icon_rect, icon, fg, 1.7);
     ui.painter().text(
-        egui::pos2(rect.left() + 27.0, rect.center().y),
+        egui::pos2(rect.left() + 28.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         font,
@@ -1182,30 +1248,35 @@ fn ghost_button(ui: &mut Ui, label: &str, icon: Icon, p: &Palette) -> egui::Resp
 }
 
 fn segment(ui: &mut Ui, label: &str, icon: Icon, selected: bool, p: &Palette) -> egui::Response {
-    let font = FontId::proportional(11.5);
+    let font = theme::bold(12.0);
     let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), p.text);
     let width = galley.size().x + 40.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+    let (slot, response) = ui.allocate_exact_size(Vec2::new(width, 30.0) + Vec2::splat(theme::DEPTH), Sense::click());
+    let hovered = response.hovered();
     let fill = if selected {
-        alpha(p.accent, 32)
-    } else if response.hovered() {
+        p.accent
+    } else if hovered {
         p.hover
     } else {
-        p.field
+        p.card
     };
-    let stroke = if selected {
-        Stroke::new(1.0, alpha(p.accent, 120))
-    } else {
-        Stroke::new(1.0, p.border)
-    };
-    ui.painter().rect(rect, CornerRadius::same(6), fill, stroke, egui::StrokeKind::Inside);
-    let fg = if selected { p.accent } else { p.muted };
+    // A selected segment stays pushed into its shadow, like a latched toggle.
+    let rect = theme::block(
+        ui.painter(),
+        egui::Rect::from_min_size(slot.min, Vec2::new(width, 30.0)),
+        10,
+        fill,
+        p,
+        hovered,
+        selected || response.is_pointer_button_down_on(),
+    );
+    let fg = if selected { p.on_accent } else { p.text };
     icons::paint(
         ui.painter(),
         egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, rect.center().y), Vec2::splat(13.0)),
         icon,
         fg,
-        1.3,
+        1.6,
     );
     ui.painter().text(
         egui::pos2(rect.left() + 25.0, rect.center().y),
@@ -1218,45 +1289,46 @@ fn segment(ui: &mut Ui, label: &str, icon: Icon, selected: bool, p: &Palette) ->
 }
 
 fn stat_card(ui: &mut Ui, width: f32, icon: Icon, label: &str, value: &str, hint: &str, p: &Palette) {
-    Frame::new()
-        .fill(p.card)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(12)
+    p.card_frame()
         .inner_margin(14)
-        .show(ui, |ui| {
-            ui.set_width(width - 28.0);
+        .show_glass(ui, p, |ui| {
+            // Width minus inner margin and outline, so a row of cards fits the computed width.
+            ui.set_width(width - 28.0 - 2.0 * theme::OUTLINE);
             ui.set_height(84.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(label).color(p.faint).size(10.5).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
-                    ui.painter().rect_filled(r, CornerRadius::same(6), alpha(p.accent, 24));
-                    icons::paint(ui.painter(), r.shrink(5.0), icon, p.accent, 1.4);
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(label).color(p.muted).font(theme::bold(11.5)));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                        ui.painter().rect(r, CornerRadius::same(9), p.accent, Stroke::new(2.0, p.ink), egui::StrokeKind::Inside);
+                        icons::paint(ui.painter(), r.shrink(7.0), icon, p.on_accent, 1.7);
+                    });
                 });
+                ui.label(RichText::new(value).color(p.text).font(theme::bold(22.0)));
+                ui.label(RichText::new(hint).color(p.muted).size(10.5));
             });
-            ui.add_space(4.0);
-            ui.label(RichText::new(value).color(p.text).size(20.0).strong());
-            ui.label(RichText::new(hint).color(p.faint).size(10.0));
         });
 }
 
 fn quick_row(ui: &mut Ui, label: &str, path: &Path, icon: Icon, p: &Palette) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
     if response.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(6), p.hover);
+        ui.painter().rect(rect, CornerRadius::same(10), p.hover, Stroke::new(2.0, p.ink), egui::StrokeKind::Inside);
     }
+    let dot = egui::pos2(rect.left() + 17.0, rect.center().y);
+    ui.painter().circle(dot, 11.0, p.accent, Stroke::new(2.0, p.ink));
     icons::paint(
         ui.painter(),
-        egui::Rect::from_center_size(egui::pos2(rect.left() + 15.0, rect.center().y), Vec2::splat(15.0)),
+        egui::Rect::from_center_size(dot, Vec2::splat(12.0)),
         icon,
-        p.accent,
-        1.4,
+        p.on_accent,
+        1.6,
     );
     ui.painter().text(
-        egui::pos2(rect.left() + 28.0, rect.center().y),
+        egui::pos2(rect.left() + 36.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(12.0),
+        theme::bold(12.5),
         p.text,
     );
     let name = path.display().to_string();
@@ -1288,19 +1360,20 @@ fn kv(ui: &mut Ui, label: &str, value: &str, p: &Palette) {
     });
 }
 
-fn empty_hint(ui: &mut Ui, icon: Icon, title: &str, text: &str, p: &Palette) {
+fn empty_hint(ui: &mut Ui, _icon: Icon, title: &str, text: &str, p: &Palette) {
     Frame::new()
-        .fill(p.field)
-        .corner_radius(9)
+        .fill(p.hover)
+        .stroke(Stroke::new(2.0, p.ink))
+        .corner_radius(14)
         .inner_margin(18)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.vertical_centered(|ui| {
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                icons::paint(ui.painter(), r.shrink(4.0), icon, p.faint, 1.5);
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(72.0), Sense::hover());
+                theme::mascot(ui.painter(), r.center(), 72.0, p.ink);
                 ui.add_space(4.0);
-                ui.label(RichText::new(title).color(p.muted).size(12.0));
-                ui.label(RichText::new(text).color(p.faint).size(10.5));
+                ui.label(RichText::new(title).color(p.text).font(theme::bold(14.0)));
+                ui.label(RichText::new(text).color(p.muted).size(11.0));
             });
         });
 }
@@ -1315,23 +1388,13 @@ fn host_name() -> String {
         .unwrap_or_else(|| String::from("localhost"))
 }
 
-fn dbx_gui_path(configured: &str) -> Option<PathBuf> {
+/// An explicit override from Settings, else glint's own active DBX; the system is not searched.
+fn dbx_gui_path(configured: &str, env: &env::EnvState) -> Option<PathBuf> {
     if !configured.trim().is_empty() {
         let path = PathBuf::from(configured.trim());
         return path.is_file().then_some(path);
     }
-    for candidate in ["/usr/bin/dbx", "/usr/local/bin/dbx"] {
-        let path = Path::new(candidate);
-        if path.is_file() {
-            return Some(path.to_path_buf());
-        }
-    }
-    if let Some(path) = std::env::var_os("GLINT_DBX").map(PathBuf::from) {
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    ai::which("dbx")
+    env.dbx_exe()
 }
 
 fn launch_dbx(path: &Path) -> Result<(), String> {
@@ -1361,10 +1424,21 @@ fn launch_dbx(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn spawn_terminal(cwd: &Path) -> Result<(), String> {
+/// `extra` dirs go in front of PATH, so the terminal finds glint's PHP, Composer and MySQL first.
+fn prepend_path(existing: &std::ffi::OsStr, extra: &[PathBuf]) -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = extra.to_vec();
+    dirs.extend(std::env::split_paths(existing));
+    std::env::join_paths(dirs).unwrap_or_else(|_| existing.to_os_string())
+}
+
+/// `extra` goes in front of PATH; `envs` are set for the terminal session (`JAVA_HOME`, ...).
+fn spawn_terminal(cwd: &Path, extra: &[PathBuf], envs: &[(&'static str, PathBuf)]) -> Result<(), String> {
+    let path = prepend_path(&std::env::var_os("PATH").unwrap_or_default(), extra);
     #[cfg(target_os = "windows")]
     {
         Command::new("cmd")
+            .env("PATH", &path)
+            .envs(envs.iter().map(|(k, v)| (*k, v.as_os_str())))
             .arg("/C")
             .arg("start")
             .arg("cmd")
@@ -1379,6 +1453,8 @@ fn spawn_terminal(cwd: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
+            .env("PATH", &path)
+            .envs(envs.iter().map(|(k, v)| (*k, v.as_os_str())))
             .arg("-a")
             .arg("Terminal")
             .arg(cwd)
@@ -1390,11 +1466,28 @@ fn spawn_terminal(cwd: &Path) -> Result<(), String> {
     {
         let mut last = String::from("no terminal emulator found");
         for term in ["x-terminal-emulator", "xfce4-terminal", "gnome-terminal", "konsole", "xterm"] {
-            match Command::new(term).current_dir(cwd).spawn() {
+            match Command::new(term).env("PATH", &path)
+            .envs(envs.iter().map(|(k, v)| (*k, v.as_os_str()))).current_dir(cwd).spawn() {
                 Ok(_) => return Ok(()),
                 Err(e) => last = format!("{term}: {e}"),
             }
         }
         Err(format!("Could not launch terminal ({last})"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_prepend() {
+        let existing = std::env::join_paths([PathBuf::from(r"C:\Windows"), PathBuf::from(r"D:\x y")]).unwrap();
+        let out = prepend_path(&existing, &[PathBuf::from(r"D:\g\php-8.3"), PathBuf::from(r"D:\g\composer")]);
+        let parts: Vec<PathBuf> = std::env::split_paths(&out).collect();
+        assert_eq!(parts[0], PathBuf::from(r"D:\g\php-8.3"));
+        assert_eq!(parts[1], PathBuf::from(r"D:\g\composer"));
+        assert_eq!(parts[3], PathBuf::from(r"D:\x y"));
+        assert_eq!(prepend_path(&existing, &[]), existing);
     }
 }

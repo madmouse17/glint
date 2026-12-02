@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::paths::EnvPaths;
-use super::sites::Site;
+use super::sites::{Site, Web};
 
 fn q(path: &Path) -> String {
     format!("\"{}\"", path.to_string_lossy().replace('\\', "/"))
@@ -56,6 +56,8 @@ pub fn httpd_conf(server_root: &Path, paths: &EnvPaths, http: u16, https: u16, s
         "ErrorLog {}\n",
         q(&paths.logs().join("apache-error.log"))
     ));
+    // User additions live in custom.conf, which glint never rewrites.
+    out.push_str(&format!("IncludeOptional {}\n", q(&paths.conf_apache().join("custom.conf"))));
     out.push_str(&format!(
         "IncludeOptional {}\n",
         q(&paths.vhosts().join("*.conf"))
@@ -63,17 +65,22 @@ pub fn httpd_conf(server_root: &Path, paths: &EnvPaths, http: u16, https: u16, s
     out
 }
 
+/// php-cgi is not FPM: GENERIC plus the regex hands it a plain `C:/...` SCRIPT_FILENAME
+/// (the default FPM mode sends `proxy:...`, and GENERIC alone `/C:/...`; both give
+/// "No input file specified"). The trailing `/` keeps the drive letter out of the URL host.
 fn php_block(balancer: &str) -> String {
     format!(
         r#"    <FilesMatch \.php$>
-        SetHandler "proxy:balancer://{balancer}"
+        SetHandler "proxy:balancer://{balancer}/"
+        ProxyFCGIBackendType GENERIC
+        ProxyFCGISetEnvIf "reqenv('SCRIPT_FILENAME') =~ m#^/?(.*)$#" SCRIPT_FILENAME "$1"
     </FilesMatch>
 "#
     )
 }
 
 fn balancer_block(balancer: &str, php_ports: &[u16]) -> String {
-    let mut out = format!("    <Proxy \"balancer://{balancer}\">\n");
+    let mut out = format!("    <Proxy \"balancer://{balancer}/\">\n");
     for port in php_ports {
         out.push_str(&format!(
             "        BalancerMember \"fcgi://127.0.0.1:{port}\"\n"
@@ -90,6 +97,7 @@ fn ssl_vhost(
     php_ports: &[u16],
     https: u16,
     logs: &Path,
+    custom: &Path,
 ) -> String {
     let mut out = format!("<VirtualHost *:{https}>\n");
     out.push_str(&format!("    ServerName {}\n", site.host));
@@ -114,6 +122,7 @@ fn ssl_vhost(
         q(&logs.join(format!("{}-ssl-error.log", site.host))),
         q(&logs.join(format!("{}-ssl-access.log", site.host)))
     ));
+    out = out.replace("</VirtualHost>\n", &format!("    IncludeOptional {}\n</VirtualHost>\n", q(custom)));
     out
 }
 
@@ -131,6 +140,7 @@ pub fn vhost_conf(
     https: u16,
     cert: Option<(&Path, &Path)>,
     logs: &Path,
+    custom: &Path,
 ) -> String {
     let balancer = balancer_name(&site.php);
     let mut out = format!("<VirtualHost *:{http}>\n");
@@ -150,17 +160,23 @@ pub fn vhost_conf(
     out.push_str(&balancer_block(&balancer, php_ports));
     out.push_str(&php_block(&balancer));
     out.push_str(&format!(
-        "    ErrorLog {}\n    CustomLog {} common\n</VirtualHost>\n",
+        "    ErrorLog {}\n    CustomLog {} common\n    IncludeOptional {}\n</VirtualHost>\n",
         q(&logs.join(format!("{}-error.log", site.host))),
-        q(&logs.join(format!("{}-access.log", site.host)))
+        q(&logs.join(format!("{}-access.log", site.host))),
+        q(custom)
     ));
     if site.ssl {
         if let Some((cert, key)) = cert {
             out.push('\n');
-            out.push_str(&ssl_vhost(site, cert, key, php_ports, https, logs));
+            out.push_str(&ssl_vhost(site, cert, key, php_ports, https, logs, custom));
         }
     }
     out
+}
+
+/// `vhosts\custom\<host>.conf`: the user's additions to one site, included inside its vhosts.
+pub fn custom_vhost(paths: &EnvPaths, host: &str) -> PathBuf {
+    paths.vhosts().join("custom").join(format!("{host}.conf"))
 }
 
 /// Rewrite httpd.conf and every vhost, deleting vhosts for removed sites.
@@ -173,6 +189,8 @@ pub fn write_all(
     https: u16,
     cert: impl Fn(&str) -> Option<(PathBuf, PathBuf)>,
 ) -> Result<(), String> {
+    // Sites served by Nginx get no vhost here.
+    let sites: Vec<&Site> = sites.iter().filter(|s| s.web == Web::Apache).collect();
     let logs = paths.logs();
     let vhosts = paths.vhosts();
     fs::create_dir_all(&logs).map_err(|e| format!("Could not create {}: {e}", logs.display()))?;
@@ -191,7 +209,7 @@ pub fn write_all(
     )
     .map_err(|e| format!("Could not write httpd.conf: {e}"))?;
 
-    for site in sites {
+    for site in &sites {
         let own = cert(&site.host);
         let cert_refs = own
             .as_ref()
@@ -205,6 +223,7 @@ pub fn write_all(
                 https,
                 cert_refs,
                 &logs,
+                &custom_vhost(paths, &site.host),
             ),
         )
         .map_err(|e| format!("Could not write vhost {}: {e}", site.host))?;
@@ -237,6 +256,7 @@ mod tests {
             root: PathBuf::from(root),
             php: String::from("8.3"),
             ssl: false,
+            web: Web::Apache,
         }
     }
 
@@ -253,6 +273,7 @@ mod tests {
             8443,
             None,
             &logs(),
+            Path::new("D:/g/custom/x.conf"),
         );
         assert!(out.contains("DocumentRoot \"D:/My Projects/a b\""), "{out}");
         assert!(out.contains("<Directory \"D:/My Projects/a b\">"), "{out}");
@@ -260,9 +281,15 @@ mod tests {
 
     #[test]
     fn balancer_members() {
-        let out = vhost_conf(&site("D:/g/site"), &[9930, 9931], 8080, 8443, None, &logs());
+        let out = vhost_conf(&site("D:/g/site"), &[9930, 9931], 8080, 8443, None, &logs(), Path::new("D:/g/custom/x.conf"));
         assert_eq!(out.matches("BalancerMember").count(), 2, "{out}");
-        assert!(out.contains("SetHandler \"proxy:balancer://php83\""), "{out}");
+        assert!(out.contains("SetHandler \"proxy:balancer://php83/\""), "{out}");
+        assert!(out.contains("<Proxy \"balancer://php83/\">"), "{out}");
+        assert!(out.contains("ProxyFCGIBackendType GENERIC"), "{out}");
+        assert!(out.contains("    IncludeOptional \"D:/g/custom/x.conf\"\n</VirtualHost>"), "{out}");
+        let main = httpd_conf(Path::new("D:/a"), &EnvPaths::new("D:\\g"), 8080, 8443, false);
+        let custom = main.find("custom.conf").unwrap();
+        assert!(custom < main.find("vhosts/*.conf").unwrap(), "{main}");
     }
 
     #[test]
@@ -278,6 +305,7 @@ mod tests {
             8443,
             Some((&cert, &key)),
             &logs(),
+            Path::new("D:/g/custom/x.conf"),
         );
         let ssl = out.split("*:8443").nth(1).expect("ssl vhost");
         assert_eq!(ssl.matches("BalancerMember").count(), 1, "{out}");
@@ -288,7 +316,7 @@ mod tests {
     fn no_ssl_block_without_cert() {
         let mut site = site("D:/g/site");
         site.ssl = true;
-        let out = vhost_conf(&site, &[9930], 8080, 8443, None, &logs());
+        let out = vhost_conf(&site, &[9930], 8080, 8443, None, &logs(), Path::new("D:/g/custom/x.conf"));
         assert!(!out.contains("*:8443"), "{out}");
     }
 }

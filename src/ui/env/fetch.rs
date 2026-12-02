@@ -2,9 +2,12 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 
 use super::catalog::{builtin, version_cmp, Release};
+use super::engines;
 use super::paths::{EnvPaths, Kind};
 use super::platform::run_hidden;
 
@@ -13,48 +16,156 @@ pub enum JobMsg {
     Done(Result<PathBuf, String>),
 }
 
+/// Set by the Cancel button; the worker kills curl or tar and removes what it wrote.
+pub type Cancel = Arc<AtomicBool>;
+
+#[cfg(test)]
 pub fn spawn_install(rel: Release, paths: EnvPaths) -> Receiver<JobMsg> {
+    spawn_install_with(rel, paths, Cancel::default())
+}
+
+pub fn spawn_install_with(rel: Release, paths: EnvPaths, cancel: Cancel) -> Receiver<JobMsg> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let result = install(&rel, &paths, &tx);
+        let result = install(&rel, &paths, &tx, &cancel);
         let _ = tx.send(JobMsg::Done(result));
     });
     rx
 }
 
-fn install(rel: &Release, paths: &EnvPaths, tx: &mpsc::Sender<JobMsg>) -> Result<PathBuf, String> {
+/// "1.87 GB", "41.1 MB".
+pub fn human_size(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1024.0 {
+        format!("{:.2} GB", mb / 1024.0)
+    } else {
+        format!("{mb:.1} MB")
+    }
+}
+
+/// The size a URL announces (`Content-Length` after redirects); `None` when it does not.
+pub fn remote_size(url: &str) -> Option<u64> {
+    let out = run_hidden(Command::new("curl").args(["-sIL", "--max-time", "30", "-A", "glint", url]))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    size_from_headers(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The `Content-Length` of the last response in a `curl -IL` header dump, if that one was a 200.
+fn size_from_headers(headers: &str) -> Option<u64> {
+    let last = headers.split("HTTP/").last()?;
+    let status = last.split_whitespace().nth(1)?;
+    if status != "200" {
+        return None;
+    }
+    last.lines()
+        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().to_string()))
+        .and_then(|v| v.parse().ok())
+}
+
+/// Download plus extraction need roughly three times the archive.
+fn check_space(paths: &EnvPaths, total: Option<u64>) -> Result<(), String> {
+    let (Some(total), Some(free)) = (total, super::platform::free_space(&paths.root)) else {
+        return Ok(());
+    };
+    let need = total.saturating_mul(3);
+    if free < need {
+        return Err(format!(
+            "Not enough disk space on the drive of {}: about {} needed (download and extraction), {} free",
+            paths.root.display(),
+            human_size(need),
+            human_size(free)
+        ));
+    }
+    Ok(())
+}
+
+/// Runs `cmd` to its end, reporting through `progress` twice a second; kills it on cancel.
+fn run_cancellable(mut cmd: Command, cancel: &Cancel, mut progress: impl FnMut()) -> Result<std::process::ExitStatus, String> {
+    let mut child = cmd.spawn().map_err(|e| format!("Could not run {}: {e}", cmd.get_program().to_string_lossy()))?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(e) => return Err(format!("{e}")),
+        }
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(String::from(CANCELLED));
+        }
+        progress();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+pub const CANCELLED: &str = "Install cancelled";
+
+fn install(rel: &Release, paths: &EnvPaths, tx: &mpsc::Sender<JobMsg>, cancel: &Cancel) -> Result<PathBuf, String> {
     fs::create_dir_all(paths.downloads())
         .map_err(|e| format!("Could not create {}: {e}", paths.downloads().display()))?;
     fs::create_dir_all(paths.root.join("apps"))
         .map_err(|e| format!("Could not create apps: {e}"))?;
 
-    let _ = tx.send(JobMsg::Progress(String::from("downloading")));
-    let part = paths.downloads().join(format!("{}.part", rel.file));
+    let _ = tx.send(JobMsg::Progress(String::from("checking size")));
+    let mut urls = vec![rel.url.clone()];
+    urls.extend(rel.mirrors.iter().cloned());
+    // windows.php.net moves a release to archives/ as soon as the next patch ships.
+    if let Some(name) = rel.url.strip_prefix("https://windows.php.net/downloads/releases/") {
+        if !name.starts_with("archives/") {
+            urls.push(format!("https://windows.php.net/downloads/releases/archives/{name}"));
+        }
+    }
+    let total = if rel.url.starts_with("http") { remote_size(&rel.url) } else { None };
+    check_space(paths, total)?;
+
+    // The version is part of the name: `mailpit-windows-amd64.zip` is the same for every release,
+    // and a kept `.part` must only ever be resumed with the same content.
+    let part = paths.downloads().join(format!("{}.{}.part", rel.file, rel.version));
     let file = paths.downloads().join(&rel.file);
-    let _ = fs::remove_file(&part);
-    let status = run_hidden(Command::new("curl").args([
-        "-fL",
-        "--retry",
-        "2",
-        "--no-progress-meter",
-        "-o",
-        &part.to_string_lossy(),
-        &rel.url,
-    ]))
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .status();
-    match status {
-        Ok(s) if s.success() => {}
-        Ok(s) => {
-            let _ = fs::remove_file(&part);
-            return Err(format!("Download failed ({s}): {}", rel.url));
+    let mut last_err = String::new();
+    'urls: for url in &urls {
+        // First try resumes a kept `.part`; a server without ranges gets a clean second try.
+        for resume in [true, false] {
+            if !resume {
+                let _ = fs::remove_file(&part);
+            } else if !part.is_file() {
+                continue;
+            }
+            let mut cmd = Command::new("curl");
+            cmd.args(["-fL", "--retry", "2", "--no-progress-meter", "-A", "glint"]);
+            if resume {
+                cmd.args(["-C", "-"]);
+            }
+            cmd.arg("-o").arg(&part).arg(url);
+            run_hidden(&mut cmd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            let status = run_cancellable(cmd, cancel, || {
+                let have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                let text = match total {
+                    Some(total) if total > 0 => format!("downloading {}% of {}", (have.saturating_mul(100) / total).min(100), human_size(total)),
+                    _ => format!("downloading {}", human_size(have)),
+                };
+                let _ = tx.send(JobMsg::Progress(text));
+            });
+            match status {
+                Ok(s) if s.success() => {
+                    last_err.clear();
+                    break 'urls;
+                }
+                Ok(s) => last_err = format!("Download failed ({s}): {url}"),
+                Err(e) if e == CANCELLED => {
+                    let _ = fs::remove_file(&part);
+                    return Err(e);
+                }
+                Err(e) => last_err = e,
+            }
         }
-        Err(e) => {
-            let _ = fs::remove_file(&part);
-            return Err(format!("Could not run curl: {e}"));
-        }
+    }
+    if !last_err.is_empty() {
+        // The `.part` stays: the next attempt resumes it.
+        return Err(last_err);
     }
     let _ = fs::remove_file(&file);
     fs::rename(&part, &file).map_err(|e| format!("Could not rename download: {e}"))?;
@@ -71,45 +182,76 @@ fn install(rel: &Release, paths: &EnvPaths, tx: &mpsc::Sender<JobMsg>) -> Result
         }
     }
 
-    let dest = paths.app_dir(rel.kind, &rel.version);
+    finish(rel.kind, &rel.version, &file, paths, tx, cancel)
+}
+
+/// Install a local archive (drag and drop or "Install from file…") without downloading.
+pub fn spawn_install_file(kind: Kind, version: String, file: PathBuf, paths: EnvPaths) -> Receiver<JobMsg> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = if file.is_file() {
+            fs::create_dir_all(paths.root.join("apps"))
+                .map_err(|e| format!("Could not create apps: {e}"))
+                .and_then(|_| finish(kind, &version, &file, &paths, &tx, &Cancel::default()))
+        } else {
+            Err(format!("{} is not a file", file.display()))
+        };
+        let _ = tx.send(JobMsg::Done(result));
+    });
+    rx
+}
+
+/// The step shared by downloads and local files: extract or copy into `apps\<kind>-<ver>`.
+fn finish(kind: Kind, version: &str, file: &Path, paths: &EnvPaths, tx: &mpsc::Sender<JobMsg>, cancel: &Cancel) -> Result<PathBuf, String> {
+    let dest = paths.app_dir(kind, version);
     let _ = tx.send(JobMsg::Progress(String::from("extracting")));
-    if rel.file.ends_with(".zip") {
-        extract(&file, &dest, tx)?;
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let lower = name.to_ascii_lowercase();
+    if [".zip", ".nupkg", ".tar.gz", ".tgz", ".tar.xz"].iter().any(|ext| lower.ends_with(ext)) {
+        extract(file, &dest, tx, cancel)?;
     } else {
-        install_file(rel, &file, &dest)?;
+        install_file(kind, file, &name, &dest)?;
     }
-    if rel.kind == Kind::Php {
-        super::phpini::prepare(&dest)?;
+    if let Some(post) = engines::get(kind).post {
+        post(&dest)?;
     }
     Ok(dest)
 }
 
-fn extract(file: &Path, dest: &Path, tx: &mpsc::Sender<JobMsg>) -> Result<(), String> {
+fn extract(file: &Path, dest: &Path, tx: &mpsc::Sender<JobMsg>, cancel: &Cancel) -> Result<(), String> {
     let partial = partial_path(dest);
     let _ = fs::remove_dir_all(&partial);
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
     }
     fs::create_dir_all(&partial).map_err(|e| format!("Could not create {}: {e}", partial.display()))?;
-    let status = run_hidden(Command::new("tar").args([
-        "-xf",
-        &file.to_string_lossy(),
-        "-C",
-        &partial.to_string_lossy(),
-    ]))
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .status();
+    // tar's own messages go to a file: a deep tree (Flutter, Android) can fail on path length.
+    let errors = partial.with_extension("tar-errors.txt");
+    let mut cmd = Command::new("tar");
+    cmd.arg("-xf").arg(file).arg("-C").arg(&partial);
+    run_hidden(&mut cmd).stdin(Stdio::null()).stdout(Stdio::null());
+    match fs::File::create(&errors) {
+        Ok(log) => cmd.stderr(Stdio::from(log)),
+        Err(_) => cmd.stderr(Stdio::null()),
+    };
+    let status = run_cancellable(cmd, cancel, || {});
+    let said = fs::read_to_string(&errors).unwrap_or_default();
+    let _ = fs::remove_file(&errors);
     match status {
         Ok(s) if s.success() => {}
         Ok(s) => {
             let _ = fs::remove_dir_all(&partial);
-            return Err(format!("Could not extract {} ({s})", file.display()));
+            let last = said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+            let hint = if partial.as_os_str().len() > 120 || said.to_lowercase().contains("too long") {
+                " Paths inside this archive are long: use a shorter data folder or enable Windows long paths (LongPathsEnabled)."
+            } else {
+                ""
+            };
+            return Err(format!("Could not extract {} ({s}): {last}{hint}", file.display()));
         }
         Err(e) => {
             let _ = fs::remove_dir_all(&partial);
-            return Err(format!("Could not run tar: {e}"));
+            return Err(if e == CANCELLED { e } else { format!("Could not run tar: {e}") });
         }
     }
     if let Some(inner) = single_top_dir(&partial) {
@@ -124,25 +266,13 @@ fn extract(file: &Path, dest: &Path, tx: &mpsc::Sender<JobMsg>) -> Result<(), St
     Ok(())
 }
 
-fn install_file(rel: &Release, file: &Path, dest: &Path) -> Result<(), String> {
+fn install_file(kind: Kind, file: &Path, name: &str, dest: &Path) -> Result<(), String> {
     let _ = fs::remove_dir_all(dest);
     fs::create_dir_all(dest).map_err(|e| format!("Could not create {}: {e}", dest.display()))?;
-    match rel.kind {
-        Kind::Composer => {
-            fs::copy(file, dest.join("composer.phar"))
-                .map_err(|e| format!("Could not copy composer.phar: {e}"))?;
-            fs::write(dest.join("composer.bat"), "@php \"%~dp0composer.phar\" %*\r\n")
-                .map_err(|e| format!("Could not write composer.bat: {e}"))?;
-        }
-        Kind::Mkcert => {
-            fs::copy(file, dest.join("mkcert.exe"))
-                .map_err(|e| format!("Could not copy mkcert.exe: {e}"))?;
-        }
-        _ => {
-            fs::copy(file, dest.join(&rel.file))
-                .map_err(|e| format!("Could not copy {}: {e}", rel.file))?;
-        }
-    }
+    // A single-file engine gets its table name (`mkcert.exe`), whatever the download was called.
+    let single = engines::get(kind).single;
+    let name = if single.is_empty() { name } else { single };
+    fs::copy(file, dest.join(name)).map_err(|e| format!("Could not copy {name}: {e}"))?;
     Ok(())
 }
 
@@ -197,18 +327,21 @@ fn single_top_dir(dir: &Path) -> Option<PathBuf> {
             if dirs.len() > 1 {
                 return None;
             }
+        } else {
+            // Programs at the top (Hurl: hurl.exe + completions\) mean the top is the root.
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if [".exe", ".dll", ".phar"].iter().any(|ext| name.ends_with(ext)) {
+                return None;
+            }
         }
     }
     dirs.pop()
 }
 
 pub fn installed(paths: &EnvPaths, kind: Kind) -> Vec<String> {
-    if matches!(kind, Kind::Composer | Kind::Mkcert) {
-        let (dir, marker) = match kind {
-            Kind::Composer => (paths.app_dir(kind, ""), "composer.phar"),
-            _ => (paths.app_dir(kind, ""), "mkcert.exe"),
-        };
-        if !dir.join(marker).is_file() {
+    let engine = engines::get(kind);
+    if !engine.versioned {
+        if !paths.app_dir(kind, "").join(engine.single).is_file() {
             return Vec::new();
         }
         return builtin()
@@ -263,6 +396,38 @@ mod tests {
     }
 
     #[test]
+    fn sizes() {
+        let headers = "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: x\r\n\r\nHTTP/2 200 \r\ncontent-type: application/zip\r\ncontent-length: 1869410092\r\n\r\n";
+        assert_eq!(size_from_headers(headers), Some(1_869_410_092));
+        assert_eq!(size_from_headers("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\n"), None);
+        assert_eq!(size_from_headers("HTTP/1.1 200 OK\r\n\r\n"), None);
+        assert_eq!(human_size(1_869_410_092), "1.74 GB");
+        assert_eq!(human_size(11_348_991), "10.8 MB");
+    }
+
+    #[test]
+    fn cancel_removes_the_part() {
+        let root = temp_root("cancel");
+        let paths = EnvPaths::new(root.to_str().unwrap());
+        let cancel = Cancel::default();
+        cancel.store(true, Ordering::Relaxed);
+        // Cancelled before it starts: nothing may be downloaded or left behind.
+        let rel = Release::new(Kind::Hurl, "9.9.9", "file:///glint-no-such-file/hurl-9.9.9.zip");
+        let rx = spawn_install_with(rel, paths.clone(), cancel);
+        let mut done = None;
+        while let Ok(msg) = rx.recv_timeout(std::time::Duration::from_secs(60)) {
+            if let JobMsg::Done(result) = msg {
+                done = Some(result);
+                break;
+            }
+        }
+        assert_eq!(done.expect("install did not finish").unwrap_err(), CANCELLED);
+        let left: Vec<_> = fs::read_dir(paths.downloads()).map(|d| d.flatten().collect()).unwrap_or_default();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn partial_not_installed() {
         let root = temp_root("partial");
         let paths = EnvPaths::new(root.to_str().unwrap());
@@ -278,11 +443,12 @@ mod tests {
             let root = temp_root(&format!("real-{}-{}", rel.kind.slug(), rel.version));
             let paths = EnvPaths::new(root.to_str().unwrap());
             let (tx, _rx) = mpsc::channel();
-            let dest = install(&rel, &paths, &tx)
+            let dest = install(&rel, &paths, &tx, &Cancel::default())
                 .unwrap_or_else(|e| panic!("{} {}: {e}", rel.kind.label(), rel.version));
+            let engine = engines::get(rel.kind);
+            assert!(engines::resolve(&dest, engine.exe).is_file(), "{} layout", engine.label);
             match rel.kind {
                 Kind::Php => {
-                    assert!(dest.join("php.exe").is_file());
                     let ini = fs::read_to_string(dest.join("php.ini")).unwrap();
                     assert!(ini.contains("extension_dir = \"ext\""), "no extension_dir");
                     let out = run_hidden(
@@ -297,20 +463,51 @@ mod tests {
                     assert!(mods.contains("pdo_mysql"), "{} modules: {mods}", rel.version);
                     assert!(mods.contains("mbstring"), "{} modules: {mods}", rel.version);
                 }
-                Kind::Apache => {
-                    assert!(dest.join("bin").join("httpd.exe").is_file(), "apache layout");
-                }
-                Kind::Mysql => {
-                    assert!(dest.join("bin").join("mysqld.exe").is_file(), "mysql layout");
-                }
-                Kind::Composer => {
-                    assert!(dest.join("composer.phar").is_file());
-                    assert!(dest.join("composer.bat").is_file());
-                }
-                Kind::Mkcert => assert!(dest.join("mkcert.exe").is_file()),
+                Kind::Composer => assert!(dest.join("composer.bat").is_file()),
+                _ => {}
             }
             let _ = fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn no_flatten_with_top_level_exe() {
+        let root = temp_root("noflat");
+        fs::create_dir_all(root.join("completions")).unwrap();
+        fs::write(root.join("hurl.exe"), "x").unwrap();
+        assert_eq!(single_top_dir(&root), None);
+        fs::remove_file(root.join("hurl.exe")).unwrap();
+        fs::write(root.join("ReadMe.txt"), "x").unwrap();
+        assert_eq!(single_top_dir(&root), Some(root.join("completions")));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_zip_install_flattens() {
+        let root = temp_root("local");
+        let src = root.join("src");
+        fs::create_dir_all(src.join("Apache24").join("bin")).unwrap();
+        fs::write(src.join("Apache24").join("bin").join("httpd.txt"), "x").unwrap();
+        fs::write(src.join("ReadMe.txt"), "x").unwrap();
+        let zip = root.join("httpd-2.4.1-x-Win64-VS17.zip");
+        let ok = run_hidden(Command::new("tar").arg("-a").arg("-cf").arg(&zip).arg("-C").arg(&src).args(["Apache24", "ReadMe.txt"]))
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "tar -a failed");
+        let paths = EnvPaths::new(root.join("data").to_str().unwrap());
+        let rx = spawn_install_file(Kind::Apache, "2.4.1".into(), zip, paths.clone());
+        let mut done = None;
+        while let Ok(msg) = rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            if let JobMsg::Done(result) = msg {
+                done = Some(result);
+                break;
+            }
+        }
+        let dest = done.expect("install did not finish").unwrap();
+        assert!(dest.join("bin").join("httpd.txt").is_file());
+        assert_eq!(installed(&paths, Kind::Apache), vec!["2.4.1".to_string()]);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -321,11 +518,9 @@ mod tests {
         fs::write(&source, b"not a zip").unwrap();
         let url = format!("file:///{}", source.to_string_lossy().replace('\\', "/"));
         let rel = Release {
-            kind: Kind::Php,
-            version: "8.3.32".to_string(),
-            url,
             sha256: Some("deadbeef".to_string()),
             file: "php-8.3.32.zip".to_string(),
+            ..Release::new(Kind::Php, "8.3.32", &url)
         };
         let rx = spawn_install(rel, paths.clone());
         let mut done = None;
@@ -339,6 +534,67 @@ mod tests {
         assert!(err.contains("SHA256"), "{err}");
         assert!(!paths.root.join("apps").join("php-8.3.32").exists());
         assert!(!paths.root.join("apps").join("php-8.3.32.partial").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Resume and cancel against a real server (Mailpit zip, 11 MB) in a temp root.
+    #[test]
+    #[ignore]
+    fn real_resume_and_cancel() {
+        let root = temp_root("resume");
+        let paths = EnvPaths::new(root.to_str().unwrap());
+        let listed = super::super::catalog::fetch_index(Kind::Mailpit).unwrap();
+        println!("index: {} Mailpit versions, {} with sha256 (none means the GitHub API was rate-limited and the atom feed answered)", listed.len(), listed.iter().filter(|r| r.sha256.is_some()).count());
+        // The digest GitHub publishes for this asset, so the resumed file is verified.
+        let rel = Release {
+            sha256: Some(String::from("6a562cb4d37d5806fa024e0614de7513e0b132934d47bd9b249bed1ff31eced3")),
+            ..Release::new(Kind::Mailpit, "1.34.1", "https://github.com/axllent/mailpit/releases/download/v1.34.1/mailpit-windows-amd64.zip")
+        };
+        fs::create_dir_all(paths.downloads()).unwrap();
+        let part = paths.downloads().join(format!("{}.{}.part", rel.file, rel.version));
+        // A kept `.part` holding the first 4 MB, as an interrupted download leaves it.
+        let ok = run_hidden(Command::new("curl").args(["-fsL", "-r", "0-3999999", "-o"]).arg(&part).arg(&rel.url)).status().unwrap().success();
+        assert!(ok && fs::metadata(&part).unwrap().len() == 4_000_000);
+        let rx = spawn_install(rel.clone(), paths.clone());
+        let mut first = None;
+        let mut done = None;
+        while let Ok(msg) = rx.recv_timeout(std::time::Duration::from_secs(600)) {
+            match msg {
+                JobMsg::Progress(text) if text.starts_with("downloading") && first.is_none() => first = Some(text),
+                JobMsg::Progress(_) => {}
+                JobMsg::Done(result) => {
+                    done = Some(result);
+                    break;
+                }
+            }
+        }
+        let dest = done.expect("finished").unwrap();
+        println!("resume: {} {} first progress {:?}; sha256 {} verified; installed {}", rel.kind.label(), rel.version, first, rel.sha256.as_deref().unwrap_or(""), dest.join("mailpit.exe").is_file());
+        assert!(dest.join("mailpit.exe").is_file() && !part.exists());
+
+        let node = Release::new(Kind::Node, "26.14.0", "https://nodejs.org/dist/v26.14.0/node-v26.14.0-win-x64.zip");
+        let cancel = Cancel::default();
+        let rx = spawn_install_with(node.clone(), paths.clone(), cancel.clone());
+        let mut done = None;
+        let mut last = String::new();
+        while let Ok(msg) = rx.recv_timeout(std::time::Duration::from_secs(600)) {
+            match msg {
+                JobMsg::Progress(text) => {
+                    if text.starts_with("downloading") {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    last = text;
+                }
+                JobMsg::Done(result) => {
+                    done = Some(result);
+                    break;
+                }
+            }
+        }
+        let left: Vec<String> = fs::read_dir(paths.downloads()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("node")).collect();
+        println!("cancel: last progress {last:?}; result {:?}; node files left in downloads: {left:?}; installed: {:?}", done, installed(&paths, Kind::Node));
+        assert_eq!(done.expect("finished").unwrap_err(), CANCELLED);
+        assert!(left.is_empty() && installed(&paths, Kind::Node).is_empty());
         let _ = fs::remove_dir_all(root);
     }
 }

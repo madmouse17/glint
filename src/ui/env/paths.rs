@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use super::platform;
+use super::{engines, platform};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
@@ -9,29 +9,67 @@ pub enum Kind {
     Mysql,
     Composer,
     Mkcert,
+    Dbx,
+    Hurl,
+    Nginx,
+    Mariadb,
+    Redis,
+    Memcached,
+    Mailpit,
+    Node,
+    Postgres,
+    Mongo,
+    Python,
+    Bun,
+    Deno,
+    Go,
+    Cloudflared,
+    Adminer,
+    Caddy,
+    Dart,
+    Flutter,
+    Jdk,
+    AndroidTools,
+    PlatformTools,
 }
 
 impl Kind {
-    pub const ALL: [Self; 5] = [Self::Php, Self::Apache, Self::Mysql, Self::Composer, Self::Mkcert];
+    pub const ALL: [Self; 27] = [
+        Self::Php,
+        Self::Apache,
+        Self::Mysql,
+        Self::Composer,
+        Self::Mkcert,
+        Self::Dbx,
+        Self::Hurl,
+        Self::Nginx,
+        Self::Mariadb,
+        Self::Redis,
+        Self::Memcached,
+        Self::Mailpit,
+        Self::Node,
+        Self::Postgres,
+        Self::Mongo,
+        Self::Python,
+        Self::Bun,
+        Self::Deno,
+        Self::Go,
+        Self::Cloudflared,
+        Self::Adminer,
+        Self::Caddy,
+        Self::Dart,
+        Self::Flutter,
+        Self::Jdk,
+        Self::AndroidTools,
+        Self::PlatformTools,
+    ];
 
     pub fn slug(self) -> &'static str {
-        match self {
-            Self::Php => "php",
-            Self::Apache => "apache",
-            Self::Mysql => "mysql",
-            Self::Composer => "composer",
-            Self::Mkcert => "mkcert",
-        }
+        engines::get(self).slug
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Php => "PHP",
-            Self::Apache => "Apache",
-            Self::Mysql => "MySQL",
-            Self::Composer => "Composer",
-            Self::Mkcert => "mkcert",
-        }
+        engines::get(self).label
     }
 }
 
@@ -56,14 +94,30 @@ impl EnvPaths {
 
     /// Composer and mkcert are single files, not versioned directories.
     pub fn app_dir(&self, kind: Kind, ver: &str) -> PathBuf {
-        match kind {
-            Kind::Composer | Kind::Mkcert => self.root.join("apps").join(kind.slug()),
-            _ => self.apps(kind, ver),
+        if engines::get(kind).versioned {
+            self.apps(kind, ver)
+        } else {
+            self.root.join("apps").join(kind.slug())
         }
     }
 
-    pub fn data_mysql(&self, ver: &str) -> PathBuf {
-        self.root.join("data").join(format!("mysql-{ver}"))
+    /// `data\<slug>-<ver>`: a database's files belong to the version that wrote them.
+    pub fn data_ver(&self, kind: Kind, ver: &str) -> PathBuf {
+        self.root.join("data").join(format!("{}-{ver}", kind.slug()))
+    }
+
+    /// `data\<slug>`, shared by every version of a kind.
+    pub fn data(&self, kind: Kind) -> PathBuf {
+        self.root.join("data").join(kind.slug())
+    }
+
+    pub fn conf(&self, kind: Kind) -> PathBuf {
+        self.root.join("conf").join(kind.slug())
+    }
+
+    /// Version indexes, one JSON file per kind.
+    pub fn cache(&self, kind: Kind) -> PathBuf {
+        self.root.join("cache").join(format!("{}.json", kind.slug()))
     }
 
     pub fn conf_apache(&self) -> PathBuf {
@@ -95,6 +149,6 @@ mod tests {
     fn layout() {
         let paths = EnvPaths::new("D:\\g");
         assert!(paths.apps(Kind::Php, "8.3.32").ends_with("apps\\php-8.3.32"));
-        assert!(paths.data_mysql("8.4.3").ends_with("data\\mysql-8.4.3"));
+        assert!(paths.data_ver(Kind::Mysql, "8.4.3").ends_with("data\\mysql-8.4.3"));
     }
 }

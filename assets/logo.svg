@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>glint crab</title>
+  <!-- Original cartoon crab holding a glint sparkle. Geometry is mirrored in
+       src/ui/theme.rs (mascot) and scripts/make_icons.py; keep the three in sync. -->
+  <g stroke="#1B1B2F" stroke-linecap="round" stroke-linejoin="round">
+    <!-- legs -->
+    <g stroke-width="18">
+      <path d="M70 186 L40 210 M84 198 L60 230 M100 208 L88 240"/>
+      <path d="M186 186 L216 210 M172 198 L196 230 M156 208 L168 240"/>
+    </g>
+    <g stroke="#FF6B4A" stroke-width="8">
+      <path d="M70 186 L40 210 M84 198 L60 230 M100 208 L88 240"/>
+      <path d="M186 186 L216 210 M172 198 L196 230 M156 208 L168 240"/>
+    </g>
+    <!-- arms -->
+    <path d="M70 158 L46 106 M186 158 L210 106" stroke-width="20"/>
+    <path d="M70 158 L46 106 M186 158 L210 106" stroke="#FF6B4A" stroke-width="10"/>
+    <!-- hard shadow, then shell -->
+    <ellipse cx="136" cy="176" rx="78" ry="50" fill="#1B1B2F" stroke="none"/>
+    <ellipse cx="128" cy="168" rx="78" ry="50" fill="#FF6B4A" stroke-width="8"/>
+    <!-- eye stalks and eyes -->
+    <path d="M110 124 L102 88 M146 124 L154 88" stroke-width="9"/>
+    <circle cx="102" cy="78" r="18" fill="#FFFFFF" stroke-width="7"/>
+    <circle cx="154" cy="78" r="18" fill="#FFFFFF" stroke-width="7"/>
+    <circle cx="107" cy="75" r="8" fill="#1B1B2F" stroke="none"/>
+    <circle cx="159" cy="75" r="8" fill="#1B1B2F" stroke="none"/>
+    <circle cx="104" cy="72" r="3" fill="#FFFFFF" stroke="none"/>
+    <circle cx="156" cy="72" r="3" fill="#FFFFFF" stroke="none"/>
+    <!-- cheeks and smile -->
+    <circle cx="94" cy="178" r="9" fill="#FF9EBB" stroke="none"/>
+    <circle cx="162" cy="178" r="9" fill="#FF9EBB" stroke="none"/>
+    <path d="M109.2 174.8 A20 20 0 0 0 146.8 174.8" fill="none" stroke-width="7"/>
+    <!-- claws, each with a pincer slit -->
+    <circle cx="44" cy="90" r="25" fill="#FF6B4A" stroke-width="8"/>
+    <circle cx="212" cy="90" r="25" fill="#FF6B4A" stroke-width="8"/>
+    <path d="M44 90 L26 70 M212 90 L230 70" stroke-width="7"/>
+    <!-- the glint sparkle pinched by the right claw -->
+    <path d="M222 6 L230 34 L252 42 L230 50 L222 74 L214 50 L192 42 L214 34 Z" fill="#FFC93C" stroke-width="7"/>
+  </g>
+</svg>

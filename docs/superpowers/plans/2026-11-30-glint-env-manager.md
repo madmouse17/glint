@@ -15,7 +15,7 @@
 - No new crates. `cargo check --no-default-features` must still build with zero dependencies, and the `ls` CLI output must not change.
 - Windows 10 1803+ x64 is the only tested target. All OS-specific commands and paths live in `src/ui/env/platform.rs`. Linux/macOS must still compile; there, functions in that file may return `Err("unsupported on this platform")`.
 - Bind every service to `127.0.0.1` only.
-- Default ports: Apache `8080`/`8443`, MySQL `3307`. The PHP FastCGI port is `php_port_base + (major*10+minor)*10 + i`, with `php_port_base = 9100` and pool index `i` in `0..4` (PHP 8.3 → 9930–9933, 7.4 → 9840–9843). All of these are editable in Settings.
+- Default ports: Apache `8080`/`8443`, MySQL `3306`. The PHP FastCGI port is `php_port_base + (major*10+minor)*10 + i`, with `php_port_base = 9100` and pool index `i` in `0..4` (PHP 8.3 → 9930–9933, 7.4 → 9840–9843). All of these are editable in Settings.
 - Data root defaults to `%LOCALAPPDATA%\glint` (layout in the spec, *Tata letak data*). Settings live in `%APPDATA%\glint` (existing `config_dir()`).
 - Never store the MySQL root password or any source-system password. The only stored secret is the random `glint_shutdown` password in `%APPDATA%\glint\mysql-<ver>-shutdown.cnf`. Pass passwords to MySQL tools via `--defaults-extra-file`, never on the command line.
 - Write paths into Apache config with forward slashes, quoted.
@@ -25,7 +25,7 @@
 
 ## Review Focus
 
-1. **Port already in use** (FlyEnv/Laragon/another app on 8080, 3307, or a FastCGI port): start fails with a message naming the port, and no partially started set of processes is left running. Test in Task 6.
+1. **Port already in use** (FlyEnv/Laragon/another app on 8080, 3306, or a FastCGI port): start fails with a message naming the port, and no partially started set of processes is left running. Test in Task 6.
 2. **Paths with spaces or backslashes** (`C:\Program Files\...`, `D:\My Projects\x`): generated Apache config and commands quote them and use forward slashes. Tests in Tasks 7 and 8.
 3. **Interrupted or corrupt download / SHA mismatch:** the version never shows as installed. Extract to `<dir>.partial`, then rename on success. Test in Task 3.
 4. **glint closes, or crashed earlier, while MySQL runs:** closing glint shuts MySQL down gracefully. On the next start, a live PID from `logs\<svc>.pid` is detected and shown as running (adopted), so a second `mysqld` is not started. Test in Task 6.
@@ -47,7 +47,7 @@
 - Produces: `platform::default_data_root() -> PathBuf`, `platform::run_hidden(cmd: &mut Command) -> &mut Command` (sets `CREATE_NO_WINDOW` (0x08000000) via `std::os::windows::process::CommandExt` on Windows; no-op elsewhere).
 - Produces: `pub struct EnvState` with `fn load(settings: &Settings) -> Self`, `fn tick(&mut self, ctx: &egui::Context)`, `fn show_environment(&mut self, ui: &mut Ui, p: &Palette)`, `fn show_sites(&mut self, ui: &mut Ui, p: &Palette)`. Empty pages are fine in this task.
 
-- [ ] **Step 1: Write failing tests** `env::paths::tests::layout` (with `EnvPaths::new("D:\\g")`, `apps(Kind::Php,"8.3.32")` ends with `apps\php-8.3.32` and `data_mysql("8.4.3")` ends with `data\mysql-8.4.3`) and `config::tests::env_settings_roundtrip` (serialize → parse keeps `mysql_port = 3307`, `php_port_base = 9100`, `env_root = ""`).
+- [ ] **Step 1: Write failing tests** `env::paths::tests::layout` (with `EnvPaths::new("D:\\g")`, `apps(Kind::Php,"8.3.32")` ends with `apps\php-8.3.32` and `data_mysql("8.4.3")` ends with `data\mysql-8.4.3`) and `config::tests::env_settings_roundtrip` (serialize → parse keeps `mysql_port = 3306`, `php_port_base = 9100`, `env_root = ""`).
 - [ ] **Step 2:** `cargo test env::paths:: config::tests::env` → FAIL (missing items).
 - [ ] **Step 3:** Implement. `Kind` lives in Task 2's `catalog.rs`; create it here as `pub enum Kind { Php, Apache, Mysql, Composer, Mkcert }` with `fn slug(self) -> &'static str` (`"php"`, `"apache"`, `"mysql"`, `"composer"`, `"mkcert"`).
 - [ ] **Step 4:** `cargo test` → PASS. `cargo run -- --ui` shows a "STACK" group with two pages.
@@ -197,7 +197,7 @@
 - Row buttons: open `http://<host>:<http>/` (via `open_path`), edit, terminal (Task 15), delete.
 - Environment page: "Start stack" uses `start_group` to start php-cgi pools for the versions used by sites, then Apache (`bin\httpd.exe -f <conf>\httpd.conf`, after `httpd -t` passes; on failure show its stderr). "Stop stack" does the reverse. An autostart checkbox is stored in `config.conf` key `env_autostart`.
 
-- [ ] **Step 1:** Manual check: with FlyEnv/Laragon still running, add `tisera-pembeli.test` → `D:\laragon\www\tisera-pembeli` on PHP 8.3. Accept UAC. Start the stack. `curl -s -o NUL -w "%{http_code}" http://tisera-pembeli.test:8080/` should return the same status code as the FlyEnv URL. Open ten tabs at once; none should hang (pool).
+- [ ] **Step 1:** Manual check: with FlyEnv/Laragon still running, add `proyek-a.test` → `D:\laragon\www\proyek-a` on PHP 8.3. Accept UAC. Start the stack. `curl -s -o NUL -w "%{http_code}" http://proyek-a.test:8080/` should return the same status code as the FlyEnv URL. Open ten tabs at once; none should hang (pool).
 - [ ] **Step 2:** `cargo test` → PASS.
 - [ ] **Step 3:** Stop for review. **Milestone 2 done (first usable version).**
 
@@ -230,7 +230,7 @@
 - The random password comes from 32 bytes of `std::collections::hash_map::RandomState`-seeded hashing over time + PID, hex-encoded. `shortcut: not a CSPRNG; it only guards a SHUTDOWN-only local account, upgrade if it ever guards data.`
 - UI: on MySQL install, show a dialog asking for the root password (with a note that it can match the projects' `.env`; empty is allowed), then `init` → start → `secure`. The service starts via `Supervisor` with the graceful closure registered (Task 6).
 
-- [ ] **Step 1: Tests.** `mysql::tests::quote` expects `sql_quote("a'b\\c") == "'a\\'b\\\\c'"` (Rust literals). `mysql::tests::ini_contents` expects the generated ini to contain `bind-address=127.0.0.1` and `port=3307` (pure fn `my_ini(datadir, port) -> String`).
+- [ ] **Step 1: Tests.** `mysql::tests::quote` expects `sql_quote("a'b\\c") == "'a\\'b\\\\c'"` (Rust literals). `mysql::tests::ini_contents` expects the generated ini to contain `bind-address=127.0.0.1` and `port=3306` (pure fn `my_ini(datadir, port) -> String`).
 - [ ] **Step 2:** Run → FAIL → implement → PASS.
 - [ ] **Step 3:** Manual: install MySQL 8.4, set a password, then close glint. `logs\mysql-8.4.*.log` should end with `Shutdown complete`, and must not show "crash recovery" on the next start.
 - [ ] **Step 4:** Stop for review.
@@ -277,6 +277,6 @@
 
 - [ ] **Step 1: Test.** `ui::tests::path_prepend` (pure fn `prepend_path(existing: &OsStr, extra: &[PathBuf]) -> OsString`) puts the extras first, joined with `;` on Windows.
 - [ ] **Step 2:** Run → FAIL → implement → PASS.
-- [ ] **Step 3:** Manual: the terminal from the `tisera-pembeli.test` row shows `php -v` 8.3 and `composer -V` working.
+- [ ] **Step 3:** Manual: the terminal from the `proyek-a.test` row shows `php -v` 8.3 and `composer -V` working.
 - [ ] **Step 4:** Orchestrator: full `cargo test`, `cargo check --no-default-features`, `cargo build --release`, and a smoke of all 10 pages.
 - [ ] **Step 5:** Stop for review. Report to the user, and do not commit unless asked.

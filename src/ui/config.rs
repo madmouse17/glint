@@ -4,58 +4,12 @@ use std::path::{Path, PathBuf};
 
 use crate::err_text;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SortKey {
-    Name,
-    Size,
-    Modified,
-    Mode,
-}
-
-impl SortKey {
-    pub const ALL: [Self; 4] = [Self::Name, Self::Size, Self::Modified, Self::Mode];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Name => "Name",
-            Self::Size => "Size",
-            Self::Modified => "Modified",
-            Self::Mode => "Mode",
-        }
-    }
-
-    pub fn config_value(self) -> &'static str {
-        match self {
-            Self::Name => "name",
-            Self::Size => "size",
-            Self::Modified => "modified",
-            Self::Mode => "mode",
-        }
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "name" => Some(Self::Name),
-            "size" => Some(Self::Size),
-            "modified" => Some(Self::Modified),
-            "mode" => Some(Self::Mode),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub dark: bool,
     pub accent: usize,
     pub font_scale: f32,
     pub start_dir: PathBuf,
-    pub show_hidden: bool,
-    pub human: bool,
-    pub dirs_first: bool,
-    pub sort: SortKey,
-    pub ascending: bool,
-    pub row_height: f32,
     pub dbx_path: String,
     pub env_root: String,
     pub apache_http: u16,
@@ -63,6 +17,20 @@ pub struct Settings {
     pub mysql_port: u16,
     pub php_port_base: u16,
     pub env_autostart: bool,
+    /// Background: "" = auto scene, "none", "builtin:<id>", or an image path.
+    pub bg_image: String,
+    pub bg_opacity: f32,
+    pub bg_dim: f32,
+    pub env_apache: bool,
+    pub env_mysql: bool,
+    /// `active_<kind slug>` -> version; missing means the newest installed.
+    pub env_active: std::collections::BTreeMap<String, String>,
+    /// `port_<key>` for the engines added after the first four port settings.
+    pub env_ports: std::collections::BTreeMap<String, u16>,
+    /// `use_<slug>`: does the engine join "Start stack"? Missing means yes.
+    pub env_use: std::collections::BTreeMap<String, bool>,
+    /// Self-update preferences (`update_*` keys); the Updater owns the live copy.
+    pub update: super::update::UpdateSettings,
 }
 
 impl Default for Settings {
@@ -72,24 +40,68 @@ impl Default for Settings {
             accent: 0,
             font_scale: 1.0,
             start_dir: home_dir(),
-            show_hidden: false,
-            human: true,
-            dirs_first: true,
-            sort: SortKey::Name,
-            ascending: true,
-            row_height: 32.0,
             dbx_path: String::new(),
             env_root: String::new(),
             apache_http: 8080,
             apache_https: 8443,
-            mysql_port: 3307,
+            mysql_port: 3306,
             php_port_base: 9100,
             env_autostart: false,
+            bg_image: String::new(),
+            bg_opacity: 0.86,
+            bg_dim: 0.35,
+            env_apache: true,
+            env_mysql: true,
+            env_active: std::collections::BTreeMap::new(),
+            env_ports: std::collections::BTreeMap::new(),
+            env_use: std::collections::BTreeMap::new(),
+            update: Default::default(),
         }
     }
 }
 
 impl Settings {
+    /// A port by its engine-table key; the default when it was never saved.
+    pub fn port(&self, key: &str) -> u16 {
+        match key {
+            "apache_http" => self.apache_http,
+            "apache_https" => self.apache_https,
+            "mysql_port" => self.mysql_port,
+            "php_port_base" => self.php_port_base,
+            _ => self.env_ports.get(key).copied().unwrap_or_else(|| super::env::port_default(key)),
+        }
+    }
+
+    pub fn set_port(&mut self, key: &str, port: u16) {
+        match key {
+            "apache_http" => self.apache_http = port,
+            "apache_https" => self.apache_https = port,
+            "mysql_port" => self.mysql_port = port,
+            "php_port_base" => self.php_port_base = port,
+            _ => {
+                self.env_ports.insert(key.to_string(), port);
+            }
+        }
+    }
+
+    pub fn uses(&self, slug: &str) -> bool {
+        match slug {
+            "apache" => self.env_apache,
+            "mysql" => self.env_mysql,
+            _ => self.env_use.get(slug).copied().unwrap_or(true),
+        }
+    }
+
+    pub fn set_use(&mut self, slug: &str, on: bool) {
+        match slug {
+            "apache" => self.env_apache = on,
+            "mysql" => self.env_mysql = on,
+            _ => {
+                self.env_use.insert(slug.to_string(), on);
+            }
+        }
+    }
+
     pub fn load() -> (Self, Option<String>) {
         let mut settings = Self::default();
         let path = config_path();
@@ -140,22 +152,6 @@ impl Settings {
                         settings.start_dir = PathBuf::from(value);
                     }
                 }
-                "show_hidden" => settings.show_hidden = value != "0",
-                "human" => settings.human = value != "0",
-                "dirs_first" => settings.dirs_first = value != "0",
-                "sort" => {
-                    if let Some(sort) = SortKey::parse(&value) {
-                        settings.sort = sort;
-                    }
-                }
-                "ascending" => settings.ascending = value != "0",
-                "row_height" => {
-                    if let Ok(n) = value.parse::<f32>() {
-                        if (24.0..=48.0).contains(&n) {
-                            settings.row_height = n;
-                        }
-                    }
-                }
                 "dbx_path" => settings.dbx_path = value,
                 "env_root" => settings.env_root = value,
                 "apache_http" => {
@@ -179,8 +175,33 @@ impl Settings {
                     }
                 }
                 "env_autostart" => settings.env_autostart = value != "0",
+                "bg_image" => settings.bg_image = value,
+                "bg_opacity" => {
+                    if let Ok(n) = value.parse::<f32>() {
+                        settings.bg_opacity = n.clamp(0.8, 1.0);
+                    }
+                }
+                "bg_dim" => {
+                    if let Ok(n) = value.parse::<f32>() {
+                        settings.bg_dim = n.clamp(0.0, 0.9);
+                    }
+                }
+                "env_apache" => settings.env_apache = value != "0",
+                "env_mysql" => settings.env_mysql = value != "0",
+                _ if key.starts_with("active_") && !value.is_empty() => {
+                    settings.env_active.insert(key["active_".len()..].to_string(), value);
+                }
+                _ if key.starts_with("port_") => {
+                    if let Ok(n) = value.parse() {
+                        settings.env_ports.insert(key["port_".len()..].to_string(), n);
+                    }
+                }
+                _ if key.starts_with("use_") => {
+                    settings.env_use.insert(key["use_".len()..].to_string(), value != "0");
+                }
                 _ => {
                     let _ = line_no;
+                    settings.update.apply(key, &value);
                 }
             }
         }
@@ -207,12 +228,6 @@ impl Settings {
         out.push_str(&format!("accent\t{}\n", self.accent));
         out.push_str(&format!("font_scale\t{}\n", self.font_scale));
         out.push_str(&format!("start_dir\t{}\n", escape(&self.start_dir.to_string_lossy())));
-        out.push_str(&format!("show_hidden\t{}\n", u8::from(self.show_hidden)));
-        out.push_str(&format!("human\t{}\n", u8::from(self.human)));
-        out.push_str(&format!("dirs_first\t{}\n", u8::from(self.dirs_first)));
-        out.push_str(&format!("sort\t{}\n", self.sort.config_value()));
-        out.push_str(&format!("ascending\t{}\n", u8::from(self.ascending)));
-        out.push_str(&format!("row_height\t{}\n", self.row_height));
         out.push_str(&format!("dbx_path\t{}\n", escape(&self.dbx_path)));
         out.push_str(&format!("env_root\t{}\n", escape(&self.env_root)));
         out.push_str(&format!("apache_http\t{}\n", self.apache_http));
@@ -220,6 +235,23 @@ impl Settings {
         out.push_str(&format!("mysql_port\t{}\n", self.mysql_port));
         out.push_str(&format!("php_port_base\t{}\n", self.php_port_base));
         out.push_str(&format!("env_autostart\t{}\n", u8::from(self.env_autostart)));
+        out.push_str(&format!("bg_image\t{}\n", escape(&self.bg_image)));
+        out.push_str(&format!("bg_opacity\t{}\n", self.bg_opacity));
+        out.push_str(&format!("bg_dim\t{}\n", self.bg_dim));
+        out.push_str(&format!("env_apache\t{}\n", u8::from(self.env_apache)));
+        out.push_str(&format!("env_mysql\t{}\n", u8::from(self.env_mysql)));
+        for (kind, ver) in &self.env_active {
+            out.push_str(&format!("active_{kind}\t{}\n", escape(ver)));
+        }
+        for (key, port) in &self.env_ports {
+            out.push_str(&format!("port_{key}\t{port}\n"));
+        }
+        for (slug, on) in &self.env_use {
+            out.push_str(&format!("use_{slug}\t{}\n", u8::from(*on)));
+        }
+        for (key, value) in self.update.to_pairs() {
+            out.push_str(&format!("{key}\t{}\n", escape(&value)));
+        }
         out
     }
 }
@@ -336,22 +368,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_files_keys_ignored() {
+        let mut parsed = Settings::default();
+        parsed.apply("# glint config v1\nshow_hidden\t1\nsort\tsize\nrow_height\t40\nmysql_port\t3310\n");
+        assert_eq!(parsed.mysql_port, 3310);
+    }
+
+    #[test]
     fn env_settings_roundtrip() {
         let mut settings = Settings::default();
-        settings.mysql_port = 3307;
+        settings.mysql_port = 3306;
         settings.php_port_base = 9100;
         settings.env_root = String::new();
         settings.apache_http = 8080;
         settings.apache_https = 8443;
         settings.env_autostart = true;
+        settings.env_mysql = false;
+        settings.env_active.insert(String::from("php"), String::from("8.3.37"));
+        settings.update.apply("update_mode", "auto");
+        settings.update.skipped = String::from("0.3.0");
         let text = settings.to_text();
         let mut parsed = Settings::default();
         parsed.apply(&text);
-        assert_eq!(parsed.mysql_port, 3307);
+        assert_eq!(parsed.mysql_port, 3306);
         assert_eq!(parsed.php_port_base, 9100);
         assert_eq!(parsed.env_root, "");
         assert_eq!(parsed.apache_http, 8080);
         assert_eq!(parsed.apache_https, 8443);
         assert!(parsed.env_autostart);
+        assert_eq!(parsed.update, settings.update);
+        assert!(parsed.env_apache && !parsed.env_mysql);
+        assert_eq!(parsed.env_active.get("php").map(String::as_str), Some("8.3.37"));
+    }
+
+    #[test]
+    fn background_settings_roundtrip() {
+        let mut settings = Settings::default();
+        settings.bg_image = String::from("C:\\pics\\bg one.png");
+        settings.bg_opacity = 0.9;
+        settings.bg_dim = 0.5;
+        let mut parsed = Settings::default();
+        parsed.apply(&settings.to_text());
+        assert_eq!(parsed.bg_image, settings.bg_image);
+        assert_eq!(parsed.bg_opacity, 0.9);
+        assert_eq!(parsed.bg_dim, 0.5);
+        parsed.apply("bg_opacity\t0.1\nbg_dim\t7\n");
+        assert_eq!((parsed.bg_opacity, parsed.bg_dim), (0.8, 0.9));
     }
 }
