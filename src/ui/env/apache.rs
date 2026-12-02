@@ -115,6 +115,7 @@ fn ssl_vhost(
         q(cert),
         q(key)
     ));
+    out.push_str(&super::framework::apache_guard(&site.root));
     out.push_str(&balancer_block(&balancer_name(&site.php), php_ports));
     out.push_str(&php_block(&balancer_name(&site.php)));
     out.push_str(&format!(
@@ -157,6 +158,7 @@ pub fn vhost_conf(
     </Directory>\n",
         q(&site.root)
     ));
+    out.push_str(&super::framework::apache_guard(&site.root));
     out.push_str(&balancer_block(&balancer, php_ports));
     out.push_str(&php_block(&balancer));
     out.push_str(&format!(

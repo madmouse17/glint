@@ -423,6 +423,10 @@ impl EnvState {
             );
         });
         ui.add_space(10.0);
+        if matches!(engines::get(d.kind).run, Run::Sql(_)) {
+            self.db_tools(ui, p, d.kind, &d.ver);
+            ui.add_space(10.0);
+        }
         if back {
             if d.dirty() {
                 d.leave = Some(Leave::Back);

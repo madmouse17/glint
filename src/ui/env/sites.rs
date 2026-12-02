@@ -152,15 +152,6 @@ pub fn validate_host(host: &str) -> Result<String, String> {
     Ok(host)
 }
 
-/// Laravel apps serve from public/, everything else from the folder itself.
-pub fn suggest_root(dir: &Path) -> PathBuf {
-    if dir.join("artisan").is_file() {
-        dir.join("public")
-    } else {
-        dir.to_path_buf()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,14 +199,5 @@ mod tests {
         assert!(validate_host("-a.test").is_err());
         assert!(validate_host("a b.test").is_err());
         assert!(validate_host("a.test\r").is_err());
-    }
-
-    #[test]
-    fn laravel_public() {
-        let dir = std::env::temp_dir().join(format!("glint-laravel-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("artisan"), "").unwrap();
-        assert_eq!(suggest_root(&dir), dir.join("public"));
-        let _ = fs::remove_dir_all(dir);
     }
 }

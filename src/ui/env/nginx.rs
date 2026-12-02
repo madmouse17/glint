@@ -86,6 +86,7 @@ fn server_block(site: &Site, listen: &str, tls: Option<(&Path, &Path)>, app_dir:
     ));
     // Front-controller routing for Laravel and CodeIgniter; `index.php/segment` URLs work too.
     out.push_str("    location / {\n        try_files $uri $uri/ /index.php?$query_string;\n    }\n");
+    out.push_str(&super::framework::nginx_guard(&site.root));
     out.push_str("    location ~ [^/]\\.php(/|$) {\n");
     out.push_str("        fastcgi_split_path_info ^(.+?\\.php)(/.*)$;\n");
     out.push_str("        if (!-f $document_root$fastcgi_script_name) {\n            return 404;\n        }\n");

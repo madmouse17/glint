@@ -34,20 +34,24 @@ enum Page {
     Api,
     Environment,
     Sites,
+    Logs,
     Settings,
+    Doctor,
 }
 
 impl Page {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 11] = [
         Self::Dashboard,
         Self::Database,
         Self::Terminal,
         Self::Services,
         Self::Environment,
         Self::Sites,
+        Self::Logs,
         Self::Ai,
         Self::Api,
         Self::Settings,
+        Self::Doctor,
     ];
 
     fn label(self) -> &'static str {
@@ -60,7 +64,9 @@ impl Page {
             Self::Api => "API Client",
             Self::Environment => "Environment",
             Self::Sites => "Sites",
+            Self::Logs => "Logs",
             Self::Settings => "Settings",
+            Self::Doctor => "Doctor",
         }
     }
 
@@ -74,7 +80,9 @@ impl Page {
             Self::Api => "Run .hurl request files with Hurl",
             Self::Environment => "Download and run PHP, Apache and MySQL",
             Self::Sites => "Local *.test sites and their PHP versions",
+            Self::Logs => "Laravel and CodeIgniter logs of every site, plus glint's own",
             Self::Settings => "Appearance, behaviour and integrations",
+            Self::Doctor => "Ports, runtime, hosts, PATH and processes checked in one place",
         }
     }
 
@@ -88,7 +96,9 @@ impl Page {
             Self::Api => Icon::Send,
             Self::Environment => Icon::Server,
             Self::Sites => Icon::Link,
+            Self::Logs => Icon::FileText,
             Self::Settings => Icon::Settings,
+            Self::Doctor => Icon::Wrench,
         }
     }
 
@@ -97,8 +107,8 @@ impl Page {
             Self::Dashboard => "GENERAL",
             Self::Database | Self::Terminal | Self::Services => "WORKSPACE",
             Self::Ai | Self::Api => "TOOLING",
-            Self::Environment | Self::Sites => "STACK",
-            Self::Settings => "SYSTEM",
+            Self::Environment | Self::Sites | Self::Logs => "STACK",
+            Self::Settings | Self::Doctor => "SYSTEM",
         }
     }
 }
@@ -276,6 +286,14 @@ impl App {
                 ui.separator();
                 ui.add_space(4.0);
 
+                // The nav scrolls on short windows so the theme toggle and version stay visible.
+                let footer_h = if compact { 60.0 } else { 110.0 };
+                let nav_h = (ui.available_height() - footer_h).max(60.0);
+                ScrollArea::vertical()
+                    .id_salt("glint-nav")
+                    .max_height(nav_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                 let mut last_group = "";
                 for page in Page::ALL {
                     if page.group() != last_group {
@@ -340,7 +358,7 @@ impl App {
                         }
                     });
                 }
-                let footer_h = if compact { 60.0 } else { 110.0 };
+                    });
                 let pad = (ui.available_height() - footer_h).max(0.0);
                 ui.add_space(pad);
                 ui.separator();
@@ -447,6 +465,7 @@ impl App {
                         .inner_margin(Margin { left: 22, right: 22, top: 18, bottom: 22 })
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            self.env.instance_banner(ui, &p);
                             match self.page {
                                 Page::Dashboard => self.dashboard(ui),
                                 Page::Database => self.database(ui),
@@ -456,7 +475,9 @@ impl App {
                                 Page::Api => self.api_page(ui),
                                 Page::Environment => self.env.show_environment(ui, &p, &mut self.settings),
                                 Page::Sites => self.env.show_sites(ui, &p),
+                                Page::Logs => self.env.show_logs(ui, &p),
                                 Page::Settings => self.settings_page(ui),
+                                Page::Doctor => self.env.show_doctor(ui, &p),
                             }
                         });
                 });

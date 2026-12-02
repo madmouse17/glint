@@ -1,18 +1,26 @@
 mod apache;
 mod catalog;
+mod dbtools;
 mod detail;
+mod doctor;
 mod engines;
 mod envpage;
 mod fetch;
+mod framework;
 pub(crate) mod hosts;
 pub mod import;
+mod logview;
 pub mod mysql;
 mod nginx;
+mod osprobe;
 mod paths;
 mod phpini;
 mod platform;
 mod procs;
+#[cfg(test)]
+mod scratch;
 mod shims;
+mod siteprocs;
 mod sites;
 pub mod ssl;
 mod svc;
@@ -88,6 +96,7 @@ struct Form {
     ssl: bool,
     web: Web,
     error: Option<String>,
+    fw: framework::RootPick,
 }
 
 enum SiteAction {
@@ -153,6 +162,12 @@ pub struct EnvState {
     /// A large release waiting for "Download" or "Cancel": (release, bytes).
     big: Option<(Release, u64)>,
     env_rx: Option<Receiver<Result<usize, String>>>,
+    /// Wave A: the data-root lock, the Doctor page.
+    instance: doctor::Instance,
+    doctor: doctor::Doctor,
+    dbtools: dbtools::DbTools,
+    site_procs: siteprocs::SiteProcs,
+    logs_view: logview::LogView,
 }
 
 impl EnvState {
@@ -179,7 +194,11 @@ impl EnvState {
         let conflicts = hosts::foreign_conflicts(&system_hosts, &listed);
         let applied_hosts = hosts::managed_hosts(&system_hosts);
         let mut sup = procs::Supervisor::new(paths.logs());
-        sup.adopt(&paths.logs());
+        // A second glint on the same root leaves the first one's services alone.
+        let instance = doctor::Instance::acquire(&paths.root);
+        if instance.other.is_none() {
+            sup.adopt(&paths.logs());
+        }
         let autostart = settings.env_autostart;
         let ports: BTreeMap<&'static str, u16> = engines::ports().map(|(_, p)| (p.key, settings.port(p.key))).collect();
         let port_draft = engines::ports().map(|(_, p)| settings.port(p.key)).collect();
@@ -224,13 +243,18 @@ impl EnvState {
             size_rx: None,
             big: None,
             env_rx: None,
+            instance,
+            doctor: doctor::Doctor::default(),
+            dbtools: dbtools::DbTools::default(),
+            site_procs: siteprocs::SiteProcs::load(),
+            logs_view: logview::LogView::new(),
         };
         state.check_ca();
         state.path_job(None);
         if let Err(e) = state.write_shims() {
             state.last_error = Some(e);
         }
-        if autostart {
+        if autostart && state.instance.other.is_none() {
             if let Err(e) = state.start_stack() {
                 state.last_error = Some(e);
             }
@@ -333,6 +357,7 @@ impl EnvState {
             ssl: false,
             web: if self.is_installed(Kind::Apache) || !self.is_installed(Kind::Nginx) { Web::Apache } else { Web::Nginx },
             error: None,
+            fw: framework::RootPick::default(),
         });
     }
 
@@ -802,6 +827,7 @@ impl EnvState {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         self.sup.tick();
+        self.site_procs_tick(ctx);
         if self.stack_running() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
@@ -1121,6 +1147,8 @@ impl EnvState {
                             }
                         });
                         ui.end_row();
+                        form.fw.sync(&form.root);
+                        form.fw.row(ui, &p);
 
                         ui.label(RichText::new("PHP").color(p.muted).size(11.0));
                         let selected = if form.php.is_empty() {
@@ -1182,14 +1210,16 @@ impl EnvState {
             Some(SiteAction::Add) => self.begin_add_site(),
             Some(SiteAction::Edit(idx)) => {
                 if let Some(site) = self.sites.get(idx) {
+                    let (root, fw) = framework::RootPick::for_site(&site.root);
                     self.form = Some(Form {
                         index: Some(idx),
                         host: site.host.clone(),
-                        root: site.root.display().to_string(),
+                        root,
                         php: site.php.clone(),
                         ssl: site.ssl,
                         web: site.web,
                         error: None,
+                        fw,
                     });
                 }
             }
@@ -1240,6 +1270,7 @@ impl EnvState {
             }
             None => {}
         }
+        self.show_site_procs(ui, &p);
     }
 
     fn sites_path(&self) -> PathBuf {
@@ -1375,7 +1406,11 @@ impl EnvState {
             self.form_error(format!("{} is not a folder", typed.display()));
             return;
         }
-        let root = sites::suggest_root(&typed);
+        let root = form.fw.resolve(&typed);
+        if !root.is_dir() {
+            self.form_error(format!("Document root {} is not a folder", root.display()));
+            return;
+        }
         if form.php.is_empty() {
             self.form_error(String::from("Select a PHP version"));
             return;
