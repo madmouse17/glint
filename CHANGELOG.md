@@ -2,6 +2,45 @@
 
 All notable changes to glint. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.3.0 - 2026-12-02
+
+Windows x64 is the tested platform. Linux and macOS now build and have a
+platform layer, but have not been run on a real machine yet.
+
+### Added
+- **Doctor** page: port conflicts with the owning process, Visual C++
+  runtime, hosts block, PATH order, stale and orphan processes, disk space,
+  Defender advice. A second glint window on the same data folder no longer
+  adopts or stops the first window's services.
+- **Database tools** for MySQL and MariaDB: create a database and user,
+  drop, import `.sql`/`.sql.gz`/`.zip`, export, named snapshots and restore.
+- **Site processes**: queue workers, schedulers and dev servers that start
+  and stop with the stack and restart after a crash.
+- **Logs** page: Laravel and CodeIgniter logs parsed into entries, with
+  level filter, search, folded stack traces and live tail.
+- **Framework detection** picks the document root (Laravel, CodeIgniter 3
+  and 4, WordPress).
+- **DBX inside glint**: the Database page shows DBX in place on Windows and
+  Linux X11, with Detach/Reattach. macOS and Wayland open it in its own
+  window.
+- **Collapsible sidebar** with Ctrl+B (Cmd+B on macOS).
+- **Linux and macOS platform layer**: process groups, PHP-FPM from
+  static-php builds, system Apache with glint's config, MySQL sockets,
+  hosts edits via pkexec/osascript, terminal with PATH, shims, extraction.
+  See `docs/superpowers/specs/2026-12-02-linux-macos-test-guide.md`.
+
+### Changed
+- Importing databases from a data folder now copies it first; the source
+  folder is never modified.
+- Apache and Nginx vhosts (HTTP and HTTPS) deny `.env`, `.git`, Composer
+  files and private framework folders.
+
+### Not yet verified
+- Linux and macOS: compile-checked only.
+- DBX embedding on Linux X11: compile-checked only.
+- Doctor's hosts and PATH fix buttons were not clicked during testing.
+- PostgreSQL has no database tools yet.
+
 ## 0.2.0 - 2026-12-01
 
 First release of the local dev stack manager. Windows x64 is the tested platform.
