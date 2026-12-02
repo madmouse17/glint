@@ -33,10 +33,11 @@ pub enum Kind {
     PlatformTools,
     Frankenphp,
     Roadrunner,
+    Rust,
 }
 
 impl Kind {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Php,
         Self::Apache,
         Self::Mysql,
@@ -66,6 +67,7 @@ impl Kind {
         Self::PlatformTools,
         Self::Frankenphp,
         Self::Roadrunner,
+        Self::Rust,
     ];
 
     pub fn slug(self) -> &'static str {

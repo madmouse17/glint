@@ -505,6 +505,7 @@ pub fn fetch_index(kind: Kind) -> Result<Vec<Release>, String> {
             }
             list
         }
+        Index::Rust => super::rust::index(&get("https://static.rust-lang.org/manifests.txt")?),
     };
     if list.is_empty() {
         return Err(format!("The {} index lists no build for this machine", engine.label));
@@ -617,7 +618,8 @@ pub fn merged(builtin: Vec<Release>, live: Vec<Release>) -> Vec<Release> {
     let mut seen: Vec<Kind> = Vec::new();
     for rel in &mut out {
         rel.tags.retain(|t| t != "latest");
-        let pre = rel.tags.iter().any(|t| t == "prerelease" || t == "RC" || t == "Alpha" || t == "Beta");
+        // A suffixed name (`stable-x86_64-pc-windows-gnu`) is a variant, never "latest".
+        let pre = rel.version.contains('-') || rel.tags.iter().any(|t| t == "prerelease" || t == "RC" || t == "Alpha" || t == "Beta");
         if !pre && !seen.contains(&rel.kind) {
             seen.push(rel.kind);
             rel.tags.insert(0, String::from("latest"));
@@ -680,7 +682,8 @@ pub fn cache_parse(text: &str, kind: Kind) -> Option<(u64, Vec<Release>)> {
         let url = item.get("url")?.as_str()?;
         // The file name becomes a path: never trust a cached one with separators.
         let file = item.get("file").and_then(Value::as_str).filter(|f| !f.contains(['/', '\\']) && !f.is_empty());
-        if !valid_version(version) || !url.starts_with("https://") {
+        let valid = if kind == Kind::Rust { super::rust::valid(version) } else { valid_version(version) };
+        if !valid || !url.starts_with("https://") {
             continue;
         }
         let mut rel = Release::new(kind, version, url);

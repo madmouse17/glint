@@ -65,7 +65,7 @@ fn size_from_headers(headers: &str) -> Option<u64> {
 }
 
 /// Download plus extraction need roughly three times the archive.
-fn check_space(paths: &EnvPaths, total: Option<u64>) -> Result<(), String> {
+pub(super) fn check_space(paths: &EnvPaths, total: Option<u64>) -> Result<(), String> {
     let (Some(total), Some(free)) = (total, super::platform::free_space(&paths.root)) else {
         return Ok(());
     };
@@ -82,7 +82,7 @@ fn check_space(paths: &EnvPaths, total: Option<u64>) -> Result<(), String> {
 }
 
 /// Runs `cmd` to its end, reporting through `progress` twice a second; kills it on cancel.
-fn run_cancellable(mut cmd: Command, cancel: &Cancel, mut progress: impl FnMut()) -> Result<std::process::ExitStatus, String> {
+pub(super) fn run_cancellable(mut cmd: Command, cancel: &Cancel, mut progress: impl FnMut()) -> Result<std::process::ExitStatus, String> {
     let mut child = cmd.spawn().map_err(|e| format!("Could not run {}: {e}", cmd.get_program().to_string_lossy()))?;
     loop {
         match child.try_wait() {
@@ -107,6 +107,9 @@ fn install(rel: &Release, paths: &EnvPaths, tx: &mpsc::Sender<JobMsg>, cancel: &
         .map_err(|e| format!("Could not create {}: {e}", paths.downloads().display()))?;
     fs::create_dir_all(paths.root.join("apps"))
         .map_err(|e| format!("Could not create apps: {e}"))?;
+    if rel.kind == Kind::Rust {
+        return super::rust::install(rel, paths, tx, cancel);
+    }
 
     // Engines the OS provides (Apache on Linux/macOS): link it, nothing to download.
     if rel.url.starts_with(SYSTEM) {
@@ -163,7 +166,7 @@ fn install(rel: &Release, paths: &EnvPaths, tx: &mpsc::Sender<JobMsg>, cancel: &
 
 /// Downloads the first URL that works into `file`, resuming a kept `<name>.<version>.part`.
 #[allow(clippy::too_many_arguments)]
-fn download(
+pub(super) fn download(
     urls: &[String],
     name: &str,
     version: &str,
@@ -263,6 +266,9 @@ pub fn spawn_install_file(kind: Kind, version: String, file: PathBuf, paths: Env
 
 /// The step shared by downloads and local files: extract or copy, then the engine's `post`.
 fn finish(kind: Kind, version: &str, file: &Path, paths: &EnvPaths, tx: &mpsc::Sender<JobMsg>, cancel: &Cancel) -> Result<PathBuf, String> {
+    if kind == Kind::Rust {
+        return Err(String::from("Rust installs through rustup: use Install… instead of a local file"));
+    }
     let dest = place(kind, version, file, paths, tx, cancel)?;
     if let Some(post) = engines::get(kind).post {
         post(&dest)?;
@@ -412,6 +418,9 @@ fn is_program(path: &Path) -> bool {
 }
 
 pub fn installed(paths: &EnvPaths, kind: Kind) -> Vec<String> {
+    if kind == Kind::Rust {
+        return super::rust::installed(paths);
+    }
     let engine = engines::get(kind);
     if !engine.versioned {
         if !paths.app_dir(kind, "").join(engine.single).is_file() {
@@ -441,6 +450,9 @@ pub fn installed(paths: &EnvPaths, kind: Kind) -> Vec<String> {
 }
 
 pub fn uninstall(paths: &EnvPaths, kind: Kind, ver: &str) -> Result<(), String> {
+    if kind == Kind::Rust {
+        return super::rust::uninstall(paths, ver);
+    }
     let dir = paths.app_dir(kind, ver);
     if !dir.exists() {
         return Ok(());

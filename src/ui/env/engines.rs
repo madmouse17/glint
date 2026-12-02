@@ -71,6 +71,8 @@ pub enum Index {
     Flutter { url: &'static str },
     /// Eclipse Temurin through api.adoptium.net: every GA build of every feature release.
     Temurin { os: &'static str, arch: &'static str },
+    /// `https://static.rust-lang.org/manifests.txt`: rustup toolchains (channels and releases).
+    Rust,
 }
 
 /// One (os, arch) build of an engine. `url` placeholders: `{v}` version, `{mm}` major.minor,
@@ -1396,6 +1398,46 @@ pub static ENGINES: &[Engine] = &[
         ],
         ..tool(Kind::Roadrunner, "roadrunner", "RoadRunner", "PHP application server (rr) for Laravel Octane", Group::Tool)
     },
+    // Toolchains through the official rustup, isolated in `apps/rust` (see `rust.rs`).
+    Engine {
+        versioned: false,
+        exe: "cargo/bin/rustup",
+        shims: &[
+            shim("cargo", "cargo/bin/cargo"),
+            shim("rustc", "cargo/bin/rustc"),
+            shim("rustup", "cargo/bin/rustup"),
+            shim("rustfmt", "cargo/bin/rustfmt"),
+            shim("cargo-clippy", "cargo/bin/cargo-clippy"),
+            shim("clippy-driver", "cargo/bin/clippy-driver"),
+        ],
+        env: &[("RUSTUP_HOME", "rustup"), ("CARGO_HOME", "cargo")],
+        sources: &[
+            Source {
+                note: "the default x86_64-pc-windows-msvc host links with Visual Studio Build Tools (C++); stable-x86_64-pc-windows-gnu needs no Visual Studio",
+                ..src("windows", "x86_64", Index::Rust, RUST_URL, RUST_WINDOWS_PINS)
+            },
+            src("windows", "aarch64", Index::Rust, RUST_URL, RUST_PINS),
+            src("linux", "x86_64", Index::Rust, RUST_URL, RUST_PINS),
+            src("linux", "aarch64", Index::Rust, RUST_URL, RUST_PINS),
+            src("macos", "x86_64", Index::Rust, RUST_URL, RUST_PINS),
+            src("macos", "aarch64", Index::Rust, RUST_URL, RUST_PINS),
+        ],
+        ..tool(Kind::Rust, "rust", "Rust", "rustc and cargo through the official rustup, kept inside glint's data", Group::Runtime)
+    },
+];
+
+/// A toolchain's channel manifest: what rustup reads to install it.
+const RUST_URL: &str = "https://static.rust-lang.org/dist/channel-rust-{v}.toml";
+const RUST_PINS: &[Pin] = &[
+    pin("stable", "https://static.rust-lang.org/dist/channel-rust-stable.toml", None),
+    pin("beta", "https://static.rust-lang.org/dist/channel-rust-beta.toml", None),
+    pin("nightly", "https://static.rust-lang.org/dist/channel-rust-nightly.toml", None),
+];
+const RUST_WINDOWS_PINS: &[Pin] = &[
+    pin("stable", "https://static.rust-lang.org/dist/channel-rust-stable.toml", None),
+    pin("beta", "https://static.rust-lang.org/dist/channel-rust-beta.toml", None),
+    pin("nightly", "https://static.rust-lang.org/dist/channel-rust-nightly.toml", None),
+    pin(super::rust::GNU, "https://static.rust-lang.org/dist/channel-rust-stable.toml", None),
 ];
 
 /// Base URL of a GitHub repository (release pages, the atom feed).

@@ -21,6 +21,7 @@ mod paths;
 mod phpini;
 pub(crate) mod platform;
 mod procs;
+mod rust;
 #[cfg(test)]
 mod scratch;
 mod shims;
@@ -348,14 +349,20 @@ impl EnvState {
     /// Newest installed version unless config.conf names another installed one.
     pub fn active(&self, kind: Kind) -> Option<String> {
         let list = self.installed.get(&kind)?;
+        // Rust: rustup's default is the truth (`rustup default` may run by hand); it is listed last.
         self.active
             .get(kind.slug())
+            .filter(|_| kind != Kind::Rust)
             .filter(|v| list.contains(v))
             .cloned()
             .or_else(|| list.last().cloned())
     }
 
     fn set_active(&mut self, kind: Kind, ver: String, settings: &mut Settings) -> Result<(), String> {
+        if kind == Kind::Rust {
+            rust::set_default(&self.paths, &ver)?;
+            self.installed.insert(kind, fetch::installed(&self.paths, kind));
+        }
         // One process per kind: the running version stops before another becomes active.
         let single = matches!(engines::get(kind).run, Run::Apache | Run::Nginx | Run::Frankenphp | Run::Simple(_));
         let old = self.active(kind).unwrap_or_default();
@@ -1024,7 +1031,8 @@ impl EnvState {
             );
             // Shims and the glint Terminal already set these; writing them for the whole user
             // account is a separate choice.
-            let vars = self.tool_env();
+            // Never RUSTUP_HOME/CARGO_HOME: user-wide they would take over the user's own rustup.
+            let vars: Vec<_> = self.tool_env().into_iter().filter(|(k, _)| !matches!(*k, "RUSTUP_HOME" | "CARGO_HOME")).collect();
             if !vars.is_empty() {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {

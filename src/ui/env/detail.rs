@@ -252,11 +252,14 @@ pub(super) struct Detail {
     log_at: f64,
     leave: Option<Leave>,
     xdebug: xdebug::Panel,
+    /// Rust: `rustc -V`, `cargo -V` and rustup's toolchain list, read once on open.
+    info: String,
 }
 
 impl Detail {
     pub(super) fn new(kind: Kind, ver: String, paths: &EnvPaths, hosts: &[String]) -> Self {
         let files = files_for(kind, &ver, paths, hosts);
+        let info = if kind == Kind::Rust { super::rust::summary(paths, &ver) } else { String::new() };
         let mut d = Self {
             kind,
             ver,
@@ -277,6 +280,7 @@ impl Detail {
             log_at: 0.0,
             leave: None,
             xdebug: xdebug::Panel::default(),
+            info,
         };
         if !d.files.is_empty() {
             d.select(0);
@@ -499,6 +503,10 @@ impl EnvState {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new(format!("{} {}", d.kind.label(), d.ver)).color(p.text).font(crate::ui::theme::bold(12.0)));
                 ui.label(RichText::new(dir.display().to_string()).color(p.muted).size(11.0));
+                if !d.info.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(&d.info).font(FontId::monospace(11.0)).color(p.text));
+                }
                 ui.add_space(8.0);
                 if ghost_button(ui, "Open folder", Icon::Folder, p).clicked() {
                     if let Err(e) = open_path(&dir) {

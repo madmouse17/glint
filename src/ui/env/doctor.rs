@@ -124,6 +124,8 @@ pub struct Input {
     pub shim_dir: PathBuf,
     pub hosts: Vec<String>,
     pub other_instance: Option<u32>,
+    /// glint's Rust is installed: check the linker and which `cargo` wins.
+    pub rust: bool,
 }
 
 fn under(path: &Path, dir: &Path) -> bool {
@@ -263,6 +265,54 @@ pub fn path_checks(path: &[PathBuf], machine_len: usize, shim_dir: &Path, window
         }
     }
     out
+}
+
+/// Every `cargo` on PATH in order: glint's shim, the user's own rustup (`~/.cargo/bin`), ...
+/// Only reported; glint never reorders PATH.
+pub fn cargo_check(path: &[PathBuf], shim_dir: &Path, windows: bool) -> Check {
+    let all: Vec<PathBuf> = path.iter().filter_map(|d| resolve_on(std::slice::from_ref(d), "cargo", windows)).map(|(_, f)| f).collect();
+    let Some(first) = all.first() else {
+        return check(Level::Info, "`cargo` is not on PATH", format!("Add {} to PATH (Environment > Command line) to use glint's Rust in new terminals.", shim_dir.display()), Fix::None);
+    };
+    let order: Vec<String> = all.iter().enumerate().map(|(i, f)| format!("{}. {}", i + 1, f.display())).collect();
+    let detail = format!("PATH order: {}", order.join("; "));
+    if same_dir(first.parent().unwrap_or(first), shim_dir) {
+        let level = if all.len() > 1 { Level::Info } else { Level::Pass };
+        check(level, "`cargo` runs glint's shim", format!("{detail}. Later entries (another Rust) are not used by new terminals."), Fix::None)
+    } else {
+        check(
+            Level::Warn,
+            format!("`cargo` runs {}, not glint's Rust", first.display()),
+            format!("{detail}. glint leaves PATH as it is; the glint Terminal and site processes still use glint's Rust."),
+            Fix::Note(format!("To use glint's Rust in every terminal, move {} above {} in PATH.", shim_dir.display(), first.parent().map(|d| d.display().to_string()).unwrap_or_default())),
+        )
+    }
+}
+
+/// `link.exe` of a Visual Studio (Build Tools) with the x64 C++ tools, found through vswhere.
+#[cfg(windows)]
+pub fn msvc_install() -> Option<PathBuf> {
+    let programs = PathBuf::from(std::env::var_os("ProgramFiles(x86)").unwrap_or_else(|| r"C:\Program Files (x86)".into()));
+    let mut cmd = std::process::Command::new(programs.join(r"Microsoft Visual Studio\Installer\vswhere.exe"));
+    platform::run_hidden(&mut cmd).args(["-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"]);
+    let out = cmd.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).find_map(|install| {
+        let tools = Path::new(install).join(r"VC\Tools\MSVC");
+        fs::read_dir(tools).ok()?.flatten().map(|v| v.path().join(r"bin\Hostx64\x64\link.exe")).find(|l| l.is_file())
+    })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn msvc_check(link: Option<PathBuf>) -> Check {
+    match link {
+        Some(link) => check(Level::Pass, "MSVC linker for Rust found", link.display().to_string(), Fix::None),
+        None => check(
+            Level::Warn,
+            "MSVC linker (link.exe) for Rust is missing",
+            "Rust's default Windows toolchain (x86_64-pc-windows-msvc) links with link.exe from Visual Studio Build Tools, workload \"Desktop development with C++\"; without it `cargo build` fails with \"linker `link.exe` not found\". Or install stable-x86_64-pc-windows-gnu from Environment > Rust (no Visual Studio needed).",
+            Fix::Open("Open Build Tools page", String::from("https://visualstudio.microsoft.com/visual-cpp-build-tools/")),
+        ),
+    }
 }
 
 /// Expected glint hosts vs the managed block in the hosts file.
@@ -425,6 +475,11 @@ pub fn run(input: Input) -> Vec<Check> {
     }
     let (path, machine) = effective_path();
     out.extend(path_checks(&path, machine, &input.shim_dir, cfg!(windows)));
+    if input.rust {
+        out.push(cargo_check(&path, &input.shim_dir, cfg!(windows)));
+        #[cfg(windows)]
+        out.push(msvc_check(msvc_install()));
+    }
     let stale: Vec<PathBuf> = pids.iter().filter(|(_, _, alive)| !alive).map(|(p, _, _)| p.clone()).collect();
     if !stale.is_empty() {
         let names: Vec<String> = stale.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
@@ -486,6 +541,7 @@ impl EnvState {
             shim_dir: self.shim_dir(),
             hosts: self.host_list(),
             other_instance: self.instance.other,
+            rust: self.is_installed(Kind::Rust),
         }
     }
 
@@ -680,6 +736,19 @@ mod tests {
         assert!(rows.iter().all(|c| c.level == Level::Pass), "{rows:?}");
         let rows = path_checks(&[laragon.clone()], 0, &shims, cfg!(windows));
         assert_eq!(rows[0].fix, Fix::ShimPath);
+        // The user's own rustup (`~/.cargo/bin`) next to glint's cargo shim: reported, in order.
+        let own = dir.join("dot-cargo-bin");
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join(if cfg!(windows) { "cargo.exe" } else { "cargo" }), "").unwrap();
+        fs::write(shims.join(if cfg!(windows) { "cargo.cmd" } else { "cargo" }), "").unwrap();
+        let row = cargo_check(&[shims.clone(), own.clone()], &shims, cfg!(windows));
+        assert_eq!(row.level, Level::Info, "{row:?}");
+        assert!(row.detail.contains("1. ") && row.detail.contains("2. ") && row.detail.contains("dot-cargo-bin"), "{row:?}");
+        let row = cargo_check(&[own.clone(), shims.clone()], &shims, cfg!(windows));
+        assert!(row.level == Level::Warn && row.title.contains("dot-cargo-bin") && matches!(row.fix, Fix::Note(_)), "{row:?}");
+        assert_eq!(cargo_check(&[laragon.clone()], &shims, cfg!(windows)).level, Level::Info);
+        assert_eq!(msvc_check(None).level, Level::Warn);
+        assert!(matches!(msvc_check(None).fix, Fix::Open(_, url) if url.contains("visual-cpp-build-tools")));
         let _ = fs::remove_dir_all(dir);
     }
 

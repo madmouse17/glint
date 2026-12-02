@@ -678,7 +678,7 @@ fn engine_block(ui: &mut Ui, p: &Palette, engine: &Engine, view: &CardView, sql_
                 }
                 muted(ui, p, format!("{}: {}", job.version, job.progress));
             } else if engine.source().is_some() {
-                let label = if engine.versioned { "Add version…" } else { "Reinstall…" };
+                let label = if engine.versioned || engine.multi { "Add version…" } else { "Reinstall…" };
                 if ghost_button(ui, label, Icon::Download, p).clicked() {
                     actions.push(Action::OpenPicker(kind));
                 }
