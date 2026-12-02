@@ -2,6 +2,33 @@
 
 All notable changes to glint. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.4.0 - 2026-12-02
+
+### Added
+- **Reverse-proxy sites**: a site can forward `name.test` to a dev server
+  (Vite, Next, Nuxt, Astro, SvelteKit, Bun, Node, Flutter web) on Apache or
+  Nginx, over HTTP and HTTPS, with WebSocket/HMR upgrades. The dev port and
+  command are detected from the project, and the command can run as a site
+  process. The Sites list shows the target and whether it is reachable.
+
+### Changed
+- MySQL and MariaDB are set up with `root` and no password by default, like
+  Laragon (they listen on 127.0.0.1 only). "Set up with password" is still
+  available. Database tools try the empty password first.
+
+### Fixed
+- Embedded DBX:
+  - It is recovered after glint was killed.
+  - Toasts and menus are no longer hidden behind it.
+  - Ctrl+B and Ctrl+Q work while it has focus.
+  - It no longer flashes as a separate window at launch.
+  - A hung DBX is detached so glint stays responsive.
+  - Its saved window position is no longer the embedded one.
+
+### Not yet verified
+- Real key presses into embedded DBX and dragging its title bar.
+- Linux and macOS: compile-checked only.
+
 ## 0.3.0 - 2026-12-02
 
 Windows x64 is the tested platform. Linux and macOS now build and have a
