@@ -52,6 +52,7 @@ line for the stack (`glint env`), an MCP server for AI agents, and a small `ls`.
 | **Per-project versions** | `php`, `node`, `python` and friends follow `.php-version`, `.nvmrc`, `.tool-versions` or `glint.json` in the folder you are in. |
 | **One command per project** | `glint env up` sets up the site, services, database and workers that `glint.json` describes. |
 | **Built for AI agents** | `glint env mcp` lets Claude Code, Claude Desktop or Cursor check status, start services, read logs and create databases. |
+| **Lives in the tray** | Closing the window keeps the stack supervised from the tray; optionally starts when you log in. Both can be turned off. |
 | **Easy to move in** | Imports sites, PHP settings and databases from Laragon, FlyEnv and Laravel Herd without touching their folders. |
 | **Stays out of the way** | Nothing preinstalled; engines, data and logs live in glint's own folder. System changes (hosts file, PATH, certificate trust) happen only when you approve them. Self-updates with SHA256 verification. |
 
@@ -138,6 +139,14 @@ MariaDB and PostgreSQL glint creates and drops databases (with a user or login r
 imports `.sql`, `.sql.gz` and `.zip` dumps, exports, and takes and restores named
 snapshots. The **Database** page shows the DBX desktop client, embedded in the window on
 Windows and Linux X11 and in its own window elsewhere.
+
+### Tray and start at login
+
+glint keeps running in the tray when its window is closed, with Open, Start all, Stop all,
+the number of running services and Quit in the tray menu. **Start glint when I log in**
+(off by default) starts it hidden in the tray. Both are in Settings. On Linux the tray icon
+uses StatusNotifierItem (KDE, XFCE and most desktops; GNOME needs the AppIndicator
+extension); without a tray host, closing the window quits as before.
 
 ### Import from Laragon, FlyEnv or Herd
 

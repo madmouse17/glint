@@ -2,6 +2,26 @@
 
 All notable changes to glint. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.9.0 - 2026-12-02
+
+### Added
+- **Tray icon**: Open glint, Start all, Stop all, the number of running
+  services and Quit. Closing the window keeps glint running in the tray;
+  the first time, a message says how to turn that off. On Linux the icon
+  uses StatusNotifierItem (KDE, XFCE and others; GNOME needs the
+  AppIndicator extension) and needs no GTK.
+- **Start glint when I log in** (Settings, off by default): glint starts
+  hidden in the tray.
+- Opening glint again brings the running window back instead of a second
+  one.
+- Logs page: the list of logs folds away behind an arrow, giving the
+  entries the full width.
+
+### Fixed
+- Services and site processes were not restarted after a crash while the
+  window was minimized; they now are, also while it is hidden in the tray.
+- Logs page: on a narrow window the entries card ran past the right edge.
+
 ## 0.8.0 - 2026-12-02
 
 ### Added
