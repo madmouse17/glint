@@ -14,7 +14,7 @@ use super::super::{action_button, badge, card, ghost_button, open_path};
 use super::engines::{self, Run};
 use super::paths::{EnvPaths, Kind};
 use super::platform::run_hidden;
-use super::{apache, mysql, nginx, phpini, EnvState};
+use super::{apache, frankenphp, mysql, nginx, phpini, EnvState};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Role {
@@ -25,6 +25,8 @@ pub enum Role {
     Log,
     /// php.ini's extension lines as a checklist.
     Extensions,
+    /// The extensions an embedded PHP (FrankenPHP) loads, read-only; the path is the install dir.
+    Loaded,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,6 +104,22 @@ pub fn files_for(kind: Kind, ver: &str, paths: &EnvPaths, hosts: &[String]) -> V
                 for log in ["error", "access", "ssl-error", "ssl-access"] {
                     out.push(spec(format!("{host} {log}.log"), logs.join(format!("{host}-nginx-{log}.log")), Role::Log, None));
                 }
+            }
+            out
+        }
+        Run::Frankenphp => {
+            let web = Some(Restart::Web(kind));
+            let dir = paths.app_dir(kind, ver);
+            let mut out = vec![
+                spec("custom.caddy", frankenphp::custom_main(paths), Role::Config, web.clone()),
+                spec("Caddyfile", frankenphp::caddyfile(paths), Role::Generated, None),
+                spec("php.ini", dir.join("php.ini"), Role::Config, web.clone()),
+                spec("PHP extensions", dir, Role::Loaded, None),
+                spec("frankenphp.log", logs.join("frankenphp.log"), Role::Log, None),
+            ];
+            for host in hosts {
+                out.push(spec(format!("{host} custom"), frankenphp::custom_site(paths, host), Role::Config, web.clone()));
+                out.push(spec(format!("{host} access.log"), logs.join(format!("{host}-frankenphp-access.log")), Role::Log, None));
             }
             out
         }
@@ -320,6 +338,10 @@ impl EnvState {
                 let mut cmd = self.nginx_command()?;
                 output(cmd.arg("-t"))?
             }
+            Restart::Web(Kind::Frankenphp) => match self.check_frankenphp() {
+                Ok(text) => (true, text),
+                Err(text) => (false, text),
+            },
             Restart::Web(_) => {
                 let root = self.apache_root()?;
                 output(
@@ -375,6 +397,10 @@ impl EnvState {
             Restart::Web(Kind::Nginx) => {
                 self.stop_nginx();
                 self.start_nginx()
+            }
+            Restart::Web(Kind::Frankenphp) => {
+                self.stop_frankenphp();
+                self.start_frankenphp()
             }
             Restart::Web(_) => {
                 self.sup.stop("apache", None, std::time::Duration::from_secs(3));
@@ -501,7 +527,7 @@ impl EnvState {
                         let tag = match f.role {
                             Role::Generated => " (generated)",
                             Role::Log => " (log)",
-                            Role::Config | Role::Extensions => "",
+                            Role::Config | Role::Extensions | Role::Loaded => "",
                         };
                         let text = RichText::new(format!("{}{tag}", f.label)).size(11.0).color(match f.role {
                             Role::Log => p.muted,
@@ -540,7 +566,7 @@ impl EnvState {
         ui.label(RichText::new(file.path.display().to_string()).color(p.muted).size(10.5));
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if file.role != Role::Extensions {
+            if !matches!(file.role, Role::Extensions | Role::Loaded) {
                 if ghost_button(ui, "Open in external editor", Icon::External, p).clicked() {
                     if let Err(e) = open_path(&file.path) {
                         self.last_error = Some(e);
@@ -592,6 +618,21 @@ impl EnvState {
                 self.extensions_list(ui, p, &file.path, &ver);
             }
             Role::Config => self.config_editor(ui, p, d, &file, save),
+            Role::Loaded => {
+                let php = frankenphp::embedded_php(&file.path, &self.paths).unwrap_or_else(|| String::from("?"));
+                ui.label(
+                    RichText::new(format!(
+                        "PHP {php} is built into FrankenPHP (no php-cgi, no Swoole needed). Loaded with this php.ini; a site whose composer.json requires an extension missing here gets a warning in its form."
+                    ))
+                    .color(p.muted)
+                    .size(10.5),
+                );
+                egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
+                    for name in frankenphp::extensions(&file.path, &self.paths) {
+                        ui.label(RichText::new(name).font(FontId::monospace(11.5)).color(p.text));
+                    }
+                });
+            }
         }
     }
 

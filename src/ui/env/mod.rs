@@ -7,11 +7,13 @@ mod engines;
 mod envpage;
 mod fetch;
 mod framework;
+mod frankenphp;
 pub(crate) mod hosts;
 pub mod import;
 mod logview;
 pub mod mysql;
 mod nginx;
+mod octane;
 mod osprobe;
 mod paths;
 mod phpini;
@@ -98,6 +100,10 @@ struct Form {
     error: Option<String>,
     fw: framework::RootPick,
     proxy: ProxyForm,
+    /// FrankenPHP worker mode.
+    worker: bool,
+    /// Octane state and composer.json `ext-*` of the folder, re-read when the folder changes.
+    probe: Option<(String, octane::State, Vec<String>)>,
 }
 
 /// The proxy half of the site form: target, Host handling, and the dev command to run.
@@ -166,6 +172,7 @@ enum FormAction {
     Save,
     Cancel,
     Browse,
+    Octane(OctaneAction),
 }
 
 pub struct EnvState {
@@ -225,6 +232,8 @@ pub struct EnvState {
     logs_view: logview::LogView,
     /// Proxy targets that refuse connections ("upstream down" in the site list).
     upstreams: sites::UpstreamProbe,
+    /// Octane install commands of the site form, with their output.
+    octane_task: Option<octane::Task>,
 }
 
 impl EnvState {
@@ -308,6 +317,7 @@ impl EnvState {
             site_procs: siteprocs::SiteProcs::load(),
             logs_view: logview::LogView::new(),
             upstreams: sites::UpstreamProbe::default(),
+            octane_task: None,
         };
         state.check_ca();
         state.path_job(None);
@@ -334,7 +344,7 @@ impl EnvState {
 
     fn set_active(&mut self, kind: Kind, ver: String, settings: &mut Settings) -> Result<(), String> {
         // One process per kind: the running version stops before another becomes active.
-        let single = matches!(engines::get(kind).run, Run::Apache | Run::Nginx | Run::Simple(_));
+        let single = matches!(engines::get(kind).run, Run::Apache | Run::Nginx | Run::Frankenphp | Run::Simple(_));
         let old = self.active(kind).unwrap_or_default();
         let running = single && self.version_running(kind, &old);
         if running {
@@ -415,10 +425,13 @@ impl EnvState {
                 .or_else(|| self.php_options().first().cloned())
                 .unwrap_or_default(),
             ssl: false,
-            web: if self.is_installed(Kind::Apache) || !self.is_installed(Kind::Nginx) { Web::Apache } else { Web::Nginx },
+            // Apache unless only another server is installed.
+            web: Web::ALL.into_iter().find(|w| self.is_installed(w.kind())).unwrap_or(Web::Apache),
             error: None,
             fw: framework::RootPick::default(),
             proxy: ProxyForm { run: true, ..ProxyForm::default() },
+            worker: false,
+            probe: None,
         });
     }
 
@@ -637,8 +650,8 @@ impl EnvState {
             }
             None => {
                 self.file_form = Some(FileForm {
+                    kind: catalog::guess_kind(&name).unwrap_or(Kind::Php),
                     path,
-                    kind: Kind::Php,
                     version: String::new(),
                     error: None,
                 })
@@ -668,6 +681,23 @@ impl EnvState {
     }
 
     /// The tool dirs a terminal gets in front of PATH: PHP, Composer, MySQL `bin`.
+    /// PATH entries for a site's terminal and processes. A FrankenPHP site's `php` is the PHP
+    /// FrankenPHP embeds (`php.exe` from its zip on Windows, the `bin/php` wrapper elsewhere);
+    /// on Windows Composer's own `composer.bat` comes next so `composer` runs with that PHP too.
+    fn site_tool_path(&self, site: &sites::Site) -> Vec<PathBuf> {
+        if site.web == Web::Frankenphp && site.proxy.is_none() {
+            if let Ok(dir) = self.frankenphp_root() {
+                let mut out = vec![frankenphp::php_dir(&dir)];
+                if cfg!(windows) && self.active(Kind::Composer).is_some() {
+                    out.push(self.paths.app_dir(Kind::Composer, ""));
+                }
+                out.extend(self.tool_path(None));
+                return out;
+            }
+        }
+        self.tool_path(site.php_pool())
+    }
+
     fn tool_path(&self, php: Option<&str>) -> Vec<PathBuf> {
         let mut out = Vec::new();
         if let Some(ver) = php {
@@ -722,6 +752,9 @@ impl EnvState {
         }
         if self.active(Kind::Nginx).is_some() {
             self.write_nginx()?;
+        }
+        if self.active(Kind::Frankenphp).is_some() {
+            self.write_frankenphp()?;
         }
         for engine in ENGINES {
             let Run::Sql(sql) = engine.run else { continue };
@@ -1130,6 +1163,7 @@ impl EnvState {
                 ui.ctx().request_repaint_after(Duration::from_secs(3));
             }
             self.upstreams.poll(targets);
+            let fp_php = self.embedded_php_label();
             for (idx, site) in self.sites.iter().enumerate() {
                 ui.horizontal(|ui| {
                     stack_badge(ui, running, &p);
@@ -1155,6 +1189,9 @@ impl EnvState {
                             ui.add(egui::Label::new(RichText::new(url).color(p.text).font(super::theme::bold(12.5))).truncate());
                             let kind = match &site.proxy {
                                 Some(proxy) => format!("→ {}", proxy.short()),
+                                None if site.web == Web::Frankenphp => {
+                                    format!("{fp_php}{}", if site.worker { " — worker mode" } else { "" })
+                                }
                                 None => format!("PHP {}", site.php),
                             };
                             let detail = format!(
@@ -1179,6 +1216,24 @@ impl EnvState {
             .into_iter()
             .map(|w| (w, self.is_installed(w.kind()), self.web_ports(w).0))
             .collect();
+        let fp_label = self.embedded_php_label();
+        let fp_dir = self.frankenphp_root().ok().filter(|d| d.is_dir());
+        let env_paths = self.paths.clone();
+        let mut octane_action: Option<OctaneAction> = None;
+        let was_running = self.octane_task.as_ref().is_some_and(|t| t.done.is_none());
+        let task_running = self.octane_task.as_mut().is_some_and(octane::Task::poll);
+        if task_running {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+        // Finished this frame: the form re-reads the project.
+        let task_done = was_running && !task_running;
+        let task_view = self.octane_task.as_ref().map(|t| (t.title.clone(), t.lines.clone(), t.done));
+        // Swoole: never on Windows; elsewhere only when the site's PHP has the extension (`php -m`).
+        let swoole_check = self.form.as_ref().filter(|f| f.probe.as_ref().is_some_and(|(_, s, _)| matches!(s.server(), Some("swoole" | "openswoole")))).map(|f| {
+            let php = if f.php.is_empty() { self.active(Kind::Php).unwrap_or_default() } else { f.php.clone() };
+            let modules = if cfg!(windows) { Vec::new() } else { phpini::builtin_modules(&self.paths.app_dir(Kind::Php, &php)) };
+            octane::swoole_support(cfg!(windows), &modules)
+        });
         let mut form_action = None;
         if let Some(form) = self.form.as_mut() {
             ui.add_space(12.0);
@@ -1235,8 +1290,37 @@ impl EnvState {
                         ui.end_row();
                         form.fw.sync(&form.root);
                         form.proxy.sync(&form.root, form.fw.detected, form.index.is_none());
+                        // Octane state and required extensions follow the folder (and a finished install).
+                        let folder = form.root.trim().to_string();
+                        if form.probe.as_ref().is_none_or(|(f, _, _)| *f != folder) || task_done {
+                            let dir = std::path::Path::new(&folder);
+                            form.probe = Some((folder.clone(), octane::detect(dir), octane::required_exts(dir)));
+                        }
                         if form.proxy.on {
                             proxy_rows(ui, &p, &mut form.proxy);
+                        } else if form.web == Web::Frankenphp {
+                            form.fw.row(ui, &p);
+                            ui.label(RichText::new("PHP").color(p.muted).size(11.0));
+                            ui.label(RichText::new(&fp_label).color(p.text).size(11.5))
+                                .on_hover_text("FrankenPHP runs its own PHP; the site's terminal and processes use it too (php, composer)");
+                            ui.end_row();
+                            let docroot = form.fw.resolve(std::path::Path::new(&folder));
+                            let has_worker = frankenphp::worker_script(&docroot).is_file();
+                            ui.label(RichText::new("Worker").color(p.muted).size(11.0));
+                            ui.vertical(|ui| {
+                                let mut on = form.worker && has_worker;
+                                if ui.add_enabled(has_worker, egui::Checkbox::new(&mut on, "Worker mode (Laravel Octane)")).changed() {
+                                    form.worker = on;
+                                }
+                                if !has_worker {
+                                    ui.label(
+                                        RichText::new(format!("Needs public/{}: run php artisan octane:install --server=frankenphp", frankenphp::WORKER))
+                                            .color(p.faint)
+                                            .size(10.0),
+                                    );
+                                }
+                            });
+                            ui.end_row();
                         } else {
                             form.fw.row(ui, &p);
 
@@ -1276,13 +1360,35 @@ impl EnvState {
                 if form.proxy.on {
                     ui.add_space(6.0);
                     vite_note(ui, &p, &form.host);
-                } else if form.web == Web::Nginx {
+                } else if form.web != Web::Apache {
                     ui.add_space(6.0);
+                    let label = form.web.label();
                     ui.label(
-                        RichText::new("Nginx ignores .htaccess: rewrite rules, redirects and access rules in it do not apply. Routing through index.php (Laravel, CodeIgniter) works; put anything else in this site's custom include (Environment > Nginx > Files).")
+                        RichText::new(format!("{label} ignores .htaccess: rewrite rules, redirects and access rules in it do not apply. Routing through index.php (Laravel, CodeIgniter) works; put anything else in this site's custom include (Environment > {label} > Files)."))
                             .color(p.warning)
                             .size(10.5),
                     );
+                }
+                let (octane_state, required) = form.probe.as_ref().map(|(_, s, r)| (s.clone(), r.clone())).unwrap_or((octane::State::Missing, Vec::new()));
+                if form.web == Web::Frankenphp && !form.proxy.on && !required.is_empty() {
+                    if let Some(dir) = &fp_dir {
+                        let missing = octane::missing_exts(&required, &frankenphp::extensions(dir, &env_paths));
+                        if !missing.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "composer.json requires ext-{} that FrankenPHP's PHP does not load. Enable it in FrankenPHP's php.ini (Environment > FrankenPHP > Files) if the build ships it, or use Apache/Nginx with a PHP that has it.",
+                                    missing.join(", ext-")
+                                ))
+                                .color(p.warning)
+                                .size(10.5),
+                            );
+                        }
+                    }
+                }
+                if form.fw.detected == Some(framework::Framework::Laravel) {
+                    ui.add_space(8.0);
+                    octane_action = octane_panel(ui, &p, form, &octane_state, task_running, task_view.as_ref(), swoole_check.as_ref());
                 }
                 if let Some(error) = &form.error {
                     ui.add_space(6.0);
@@ -1300,6 +1406,9 @@ impl EnvState {
             });
         }
 
+        if let Some(octane) = octane_action {
+            form_action = Some(FormAction::Octane(octane));
+        }
         match action {
             Some(SiteAction::Add) => self.begin_add_site(),
             Some(SiteAction::Edit(idx)) => {
@@ -1324,6 +1433,8 @@ impl EnvState {
                         error: None,
                         fw,
                         proxy: ProxyForm::from_site(site, command),
+                        worker: site.worker,
+                        probe: None,
                     });
                 }
             }
@@ -1349,7 +1460,7 @@ impl EnvState {
                     let result = if dir.as_os_str().is_empty() {
                         Err(format!("{} has no project folder", site.host))
                     } else {
-                        super::spawn_terminal(&dir, &self.tool_path(site.php_pool()), &self.tool_env())
+                        super::spawn_terminal(&dir, &self.site_tool_path(site), &self.tool_env())
                     };
                     if let Err(e) = result {
                         self.last_error = Some(e);
@@ -1367,6 +1478,8 @@ impl EnvState {
         match form_action {
             Some(FormAction::Save) => self.save_form(),
             Some(FormAction::Cancel) => self.form = None,
+            Some(FormAction::Octane(OctaneAction::CloseLog)) => self.octane_task = None,
+            Some(FormAction::Octane(OctaneAction::Install(server))) => self.start_octane_install(server),
             Some(FormAction::Browse) => {
                 if let (Some(form), None) = (self.form.as_ref(), self.folder_rx.as_ref()) {
                     let start = form.root.trim().to_string();
@@ -1384,6 +1497,44 @@ impl EnvState {
 
     fn sites_path(&self) -> PathBuf {
         super::config::config_dir().join("sites.tsv")
+    }
+
+    /// Runs the Octane install commands in the form's folder with the PATH its site would get
+    /// (the form's PHP, or FrankenPHP's), output in the form's log panel.
+    fn start_octane_install(&mut self, server: &'static str) {
+        let Some(form) = self.form.as_ref() else { return };
+        let folder = PathBuf::from(form.root.trim());
+        if !folder.is_dir() {
+            self.form_error(String::from("Choose the Laravel project folder first"));
+            return;
+        }
+        let site = sites::Site {
+            host: String::new(),
+            root: folder.clone(),
+            php: form.php.clone(),
+            ssl: false,
+            web: form.web,
+            proxy: None,
+            worker: false,
+        };
+        let path = platform::prepend_path(&std::env::var_os("PATH").unwrap_or_default(), &self.site_tool_path(&site));
+        let envs: Vec<(&'static str, std::ffi::OsString)> = self.tool_env().into_iter().map(|(k, v)| (k, v.into_os_string())).collect();
+        self.octane_task = Some(octane::Task::spawn(format!("Octane for {server}"), folder, octane::install_commands(server), move |line| {
+            let mut cmd = siteprocs::shell(line);
+            cmd.env("PATH", &path).envs(envs.iter().map(|(k, v)| (*k, v.clone())));
+            cmd
+        }));
+    }
+
+    /// "PHP 8.6.0 built in (FrankenPHP 1.14.0)" for the active FrankenPHP.
+    fn embedded_php_label(&self) -> String {
+        let Some(ver) = self.active(Kind::Frankenphp) else {
+            return String::from("PHP built into FrankenPHP (not installed yet)");
+        };
+        match frankenphp::embedded_php(&self.paths.app_dir(Kind::Frankenphp, &ver), &self.paths) {
+            Some(php) => format!("PHP {php} built in (FrankenPHP {ver})"),
+            None => format!("PHP built in (FrankenPHP {ver})"),
+        }
     }
 
     fn php_options(&self) -> Vec<String> {
@@ -1472,6 +1623,7 @@ impl EnvState {
             match web {
                 Web::Apache => self.write_apache()?,
                 Web::Nginx => self.write_nginx()?,
+                Web::Frankenphp => self.write_frankenphp()?,
             }
         }
         if self.host_list() != self.applied_hosts {
@@ -1484,6 +1636,10 @@ impl EnvState {
         if self.sup.is_running("nginx") {
             self.stop_nginx();
             self.start_nginx()?;
+        }
+        if self.sup.is_running("frankenphp") {
+            self.stop_frankenphp();
+            self.start_frankenphp()?;
         }
         Ok(())
     }
@@ -1549,7 +1705,8 @@ impl EnvState {
                 self.form_error(format!("Document root {} is not a folder", root.display()));
                 return;
             }
-            if form.php.is_empty() {
+            // FrankenPHP runs the PHP it embeds.
+            if form.php.is_empty() && form.web != Web::Frankenphp {
                 self.form_error(String::from("Select a PHP version"));
                 return;
             }
@@ -1571,9 +1728,10 @@ impl EnvState {
         let site = sites::Site {
             host: host.clone(),
             root,
-            php: if proxy.is_some() { String::new() } else { form.php.clone() },
+            php: if proxy.is_some() || form.web == Web::Frankenphp { String::new() } else { form.php.clone() },
             ssl: form.ssl && self.mkcert_ready(),
             web: form.web,
+            worker: form.worker && form.web == Web::Frankenphp && proxy.is_none(),
             proxy,
         };
         // The dev command becomes a site process unless the site already runs it.
@@ -1784,6 +1942,86 @@ fn proxy_rows(ui: &mut Ui, p: &Palette, form: &mut ProxyForm) {
 }
 
 /// Vite 6+ checks the Host header; the line to paste into vite.config, with a copy button.
+enum OctaneAction {
+    /// `composer require laravel/octane` + `octane:install --server=<x>`.
+    Install(&'static str),
+    CloseLog,
+}
+
+/// The Octane block of a Laravel site's form: its state, install buttons, how to run it with
+/// the chosen web server, and the output of the last install.
+fn octane_panel(
+    ui: &mut Ui,
+    p: &Palette,
+    form: &mut Form,
+    state: &octane::State,
+    running: bool,
+    task: Option<&(String, Vec<String>, Option<bool>)>,
+    swoole: Option<&Result<(), String>>,
+) -> Option<OctaneAction> {
+    let mut action = None;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(state.label()).color(p.text).size(11.5));
+        ui.add_space(8.0);
+        for (label, server) in [("Install Octane for FrankenPHP", "frankenphp"), ("Install Octane for RoadRunner", "roadrunner")] {
+            if ui.add_enabled(!running && state.server() != Some(server), egui::Button::new(label))
+                .on_hover_text(octane::install_commands(server).join("\n"))
+                .clicked()
+            {
+                action = Some(OctaneAction::Install(server));
+            }
+        }
+    });
+    match state.server() {
+        Some("frankenphp") => {
+            ui.label(RichText::new("Run it: Web server FrankenPHP, then tick Worker mode.").color(p.faint).size(10.5));
+        }
+        Some(server) => {
+            let blocked = if matches!(server, "swoole" | "openswoole") { swoole.and_then(|s| s.clone().err()) } else { None };
+            match blocked {
+                Some(why) => {
+                    ui.label(RichText::new(why).color(p.warning).size(10.5));
+                }
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Run it: a proxy site to `{}`, started as a site process.", octane::start_command(server, octane::PORT)))
+                                .color(p.faint)
+                                .size(10.5),
+                        );
+                        if ghost_button(ui, "Use octane:start", Icon::Link, p).clicked() {
+                            form.proxy.on = true;
+                            form.proxy.target = format!("127.0.0.1:{}", octane::PORT);
+                            form.proxy.command = octane::start_command(server, octane::PORT);
+                            form.proxy.run = true;
+                        }
+                    });
+                }
+            }
+        }
+        None => {}
+    }
+    if let Some((title, lines, done)) = task {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let status = match done {
+                None => "running…",
+                Some(true) => "done",
+                Some(false) => "failed",
+            };
+            ui.label(RichText::new(format!("{title}: {status}")).color(if *done == Some(false) { p.danger } else { p.muted }).size(11.0));
+            if done.is_some() && ghost_button(ui, "Close log", Icon::Close, p).clicked() {
+                action = Some(OctaneAction::CloseLog);
+            }
+        });
+        egui::ScrollArea::vertical().max_height(220.0).stick_to_bottom(true).id_salt("octane-log").show(ui, |ui| {
+            let mut text = lines.join("\n");
+            ui.add(egui::TextEdit::multiline(&mut text).font(egui::FontId::monospace(11.0)).desired_width(f32::INFINITY).interactive(false));
+        });
+    }
+    action
+}
+
 fn vite_note(ui: &mut Ui, p: &Palette, host: &str) {
     let host = host.trim().to_ascii_lowercase();
     let host = if host.is_empty() { String::from("app.test") } else { host };
@@ -1927,6 +2165,7 @@ mod tests {
             ssl: true,
             web: Web::Apache,
             proxy: None,
+            worker: false,
         });
         sites::save(&env.sites_path(), &env.sites).unwrap();
 
@@ -2150,7 +2389,7 @@ mod tests {
             let php = env.active(Kind::Php).expect("PHP installed");
             let host = "glint-nginx.test";
             env.sites.retain(|s| s.host != host);
-            env.sites.push(sites::Site { host: host.to_string(), root: site_dir.clone(), php: php.clone(), ssl: true, web: Web::Nginx, proxy: None });
+            env.sites.push(sites::Site { host: host.to_string(), root: site_dir.clone(), php: php.clone(), ssl: true, web: Web::Nginx, proxy: None, worker: false });
             env.start_web().unwrap();
             assert!(env.sup.is_running("nginx") && !env.sup.is_running("apache"));
             wait_port(http);
@@ -2560,7 +2799,7 @@ mod tests {
 
         env.picker = None;
         env.big = None;
-        env.sites.push(sites::Site { host: String::from("shop.test"), root: root.clone(), php: String::from("8.4.1"), ssl: false, web: Web::Nginx, proxy: None });
+        env.sites.push(sites::Site { host: String::from("shop.test"), root: root.clone(), php: String::from("8.4.1"), ssl: false, web: Web::Nginx, proxy: None, worker: false });
         env.begin_add_site();
         if let Some(form) = env.form.as_mut() {
             form.web = Web::Nginx;

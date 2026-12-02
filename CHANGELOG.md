@@ -2,6 +2,28 @@
 
 All notable changes to glint. Versions follow [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+- **FrankenPHP** as a third per-site web server (Apache | Nginx | FrankenPHP).
+  One FrankenPHP process serves every FrankenPHP site from a generated
+  Caddyfile (own HTTP/HTTPS ports, default 8090/8453, mkcert certificates,
+  the same secret-file rules as Apache/Nginx, proxy sites with WebSockets,
+  a `custom.caddy` and a per-site custom include). The PHP it embeds is
+  shown in the version picker (Windows builds) and on the site form; its
+  loaded extensions are listed on its detail page, and the form warns when
+  composer.json requires an `ext-*` it lacks. The site's terminal and site
+  processes run `php`/`composer` with that PHP; the `frankenphp-php` shim
+  runs it anywhere. Worker mode for Laravel Octane when
+  `public/frankenphp-worker.php` exists. The config is checked with
+  `frankenphp validate` before every start.
+- **Laravel Octane helper** on the site form of a Laravel folder: shows
+  whether Octane is installed and for which server, installs it for
+  FrankenPHP or RoadRunner with the output in a log panel, and turns a
+  RoadRunner/Swoole app into a proxy site with an `octane:start` site process.
+  Swoole is reported as unavailable on Windows.
+- **RoadRunner** (`rr`) as an installable tool for Octane.
+
 ## 0.4.0 - 2026-12-02
 
 ### Added

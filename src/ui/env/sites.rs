@@ -9,21 +9,24 @@ use super::paths::Kind;
 
 const HEADER: &str = "# glint sites v1";
 
-/// The web server that serves a site. Apache honours `.htaccess`; Nginx does not.
+/// The web server that serves a site. Apache honours `.htaccess`; Nginx and FrankenPHP do not.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Web {
     #[default]
     Apache,
     Nginx,
+    /// Caddy with PHP built in: no php-cgi pool, the PHP version is the one FrankenPHP embeds.
+    Frankenphp,
 }
 
 impl Web {
-    pub const ALL: [Self; 2] = [Self::Apache, Self::Nginx];
+    pub const ALL: [Self; 3] = [Self::Apache, Self::Nginx, Self::Frankenphp];
 
     pub fn kind(self) -> Kind {
         match self {
             Self::Apache => Kind::Apache,
             Self::Nginx => Kind::Nginx,
+            Self::Frankenphp => Kind::Frankenphp,
         }
     }
 
@@ -31,11 +34,17 @@ impl Web {
         self.kind().label()
     }
 
+    /// The value of the web-server column in sites.tsv.
+    pub fn slug(self) -> &'static str {
+        self.kind().slug()
+    }
+
     /// Settings keys of its HTTP and HTTPS ports.
     pub fn port_keys(self) -> (&'static str, &'static str) {
         match self {
             Self::Apache => ("apache_http", "apache_https"),
             Self::Nginx => ("nginx_http", "nginx_https"),
+            Self::Frankenphp => ("frankenphp_http", "frankenphp_https"),
         }
     }
 }
@@ -81,12 +90,15 @@ pub struct Site {
     pub ssl: bool,
     pub web: Web,
     pub proxy: Option<Proxy>,
+    /// FrankenPHP worker mode (Laravel Octane's `public/frankenphp-worker.php`).
+    pub worker: bool,
 }
 
 impl Site {
-    /// The PHP version whose pool this site needs; `None` for a proxy site.
+    /// The PHP version whose pool this site needs; `None` for a proxy site and for FrankenPHP,
+    /// which runs PHP itself.
     pub fn php_pool(&self) -> Option<&str> {
-        (self.proxy.is_none() && !self.php.is_empty()).then_some(self.php.as_str())
+        (self.proxy.is_none() && self.web != Web::Frankenphp && !self.php.is_empty()).then_some(self.php.as_str())
     }
 }
 
@@ -146,11 +158,13 @@ pub fn load(path: &Path) -> (Vec<Site>, Option<String>) {
         }
         let cols: Vec<&str> = line.split('\t').collect();
         // The fifth column (web server) came later; four-column lines are Apache sites. Proxy
-        // sites add two more: the target and whether the Host header is rewritten.
-        if !matches!(cols.len(), 4 | 5 | 7) {
-            error = Some(format!("{}:{}: expected 4, 5 or 7 columns", path.display(), line_no + 1));
+        // sites add two more: the target and whether the Host header is rewritten. An eighth
+        // column holds options (`worker`), after an empty target for a PHP site.
+        if !matches!(cols.len(), 4 | 5 | 7 | 8) {
+            error = Some(format!("{}:{}: expected 4, 5, 7 or 8 columns", path.display(), line_no + 1));
             continue;
         }
+        let worker = cols.get(7).is_some_and(|opts| opts.split(',').any(|o| o == "worker"));
         let proxy = match cols.get(5).map(|t| unescape(t)) {
             None => None,
             Some(target) if target.is_empty() => None,
@@ -165,6 +179,7 @@ pub fn load(path: &Path) -> (Vec<Site>, Option<String>) {
         let web = match cols.get(4).copied() {
             None | Some("apache") => Web::Apache,
             Some("nginx") => Web::Nginx,
+            Some("frankenphp") => Web::Frankenphp,
             Some(other) => {
                 error = Some(format!("{}:{}: unknown web server {other}", path.display(), line_no + 1));
                 continue;
@@ -189,6 +204,7 @@ pub fn load(path: &Path) -> (Vec<Site>, Option<String>) {
             ssl,
             web,
             proxy,
+            worker,
         });
     }
     (sites, error)
@@ -209,16 +225,18 @@ pub fn save(path: &Path, sites: &[Site]) -> Result<(), String> {
         out.push('\t');
         out.push(if site.ssl { '1' } else { '0' });
         out.push('\t');
-        out.push_str(match site.web {
-            Web::Apache => "apache",
-            Web::Nginx => "nginx",
-        });
+        out.push_str(site.web.slug());
         // PHP sites keep five columns, so an older glint still reads them.
         if let Some(proxy) = &site.proxy {
             out.push('\t');
             out.push_str(&escape(&proxy.target));
             out.push('\t');
             out.push(if proxy.rewrite_host { '1' } else { '0' });
+        } else if site.worker {
+            out.push_str("\t\t0");
+        }
+        if site.worker {
+            out.push_str("\tworker");
         }
         out.push('\n');
     }
@@ -319,6 +337,7 @@ mod tests {
             ssl: true,
             web: Web::Nginx,
             proxy: None,
+            worker: false,
         }];
         save(&path, &sites).unwrap();
         let (loaded, error) = load(&path);
@@ -336,7 +355,7 @@ mod tests {
     fn proxy_roundtrip() {
         let path = temp_file("proxy");
         let sites = vec![
-            Site { host: String::from("php.test"), root: PathBuf::from("D:/p"), php: String::from("8.3"), ssl: false, web: Web::Apache, proxy: None },
+            Site { host: String::from("php.test"), root: PathBuf::from("D:/p"), php: String::from("8.3"), ssl: false, web: Web::Apache, proxy: None, worker: false },
             Site {
                 host: String::from("vite.test"),
                 root: PathBuf::from("D:/My Projects/vite app"),
@@ -344,6 +363,7 @@ mod tests {
                 ssl: true,
                 web: Web::Nginx,
                 proxy: Some(Proxy { target: String::from("http://127.0.0.1:5173"), rewrite_host: true }),
+                worker: false,
             },
             Site {
                 host: String::from("api.test"),
@@ -352,6 +372,7 @@ mod tests {
                 ssl: false,
                 web: Web::Apache,
                 proxy: Some(Proxy { target: String::from("https://10.0.0.5:8443"), rewrite_host: false }),
+                worker: false,
             },
         ];
         save(&path, &sites).unwrap();
@@ -372,7 +393,7 @@ mod tests {
         assert_eq!(loaded.len(), 2);
         assert!(loaded.iter().all(|s| s.proxy.is_none() && s.php_pool().is_some()));
         assert_eq!(loaded[1].web, Web::Nginx);
-        assert!(error.unwrap().contains("expected 4, 5 or 7 columns"));
+        assert!(error.unwrap().contains("expected 4, 5, 7 or 8 columns"));
         let _ = fs::remove_file(path);
     }
 
@@ -413,6 +434,39 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(probe.is_down(&down) && !probe.is_down(&up));
+    }
+
+    #[test]
+    fn frankenphp_roundtrip() {
+        let path = temp_file("frankenphp");
+        let fp = |host: &str, worker: bool, proxy: Option<Proxy>| Site {
+            host: host.to_string(),
+            root: PathBuf::from("D:/My Projects/app/public"),
+            php: String::new(),
+            ssl: true,
+            web: Web::Frankenphp,
+            proxy,
+            worker,
+        };
+        let sites = vec![
+            fp("plain.test", false, None),
+            fp("octane.test", true, None),
+            fp("vite.test", false, Some(Proxy { target: String::from("http://localhost:5173"), rewrite_host: true })),
+        ];
+        save(&path, &sites).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("plain.test\tD:/My Projects/app/public\t\t1\tfrankenphp\n"), "{text}");
+        assert!(text.contains("octane.test\tD:/My Projects/app/public\t\t1\tfrankenphp\t\t0\tworker\n"), "{text}");
+        let (loaded, error) = load(&path);
+        assert_eq!(error, None);
+        assert_eq!(loaded, sites);
+        assert!(loaded.iter().all(|s| s.php_pool().is_none()), "FrankenPHP runs its own PHP");
+        // Files from before FrankenPHP still load; an unknown server is reported.
+        fs::write(&path, "# glint sites v1\nold.test\tD:/old\t8.3\t0\nng.test\tD:/n\t8.4\t0\tnginx\nx.test\tD:/x\t8.4\t0\tlighttpd\n").unwrap();
+        let (loaded, error) = load(&path);
+        assert_eq!(loaded.iter().map(|s| (s.web, s.worker)).collect::<Vec<_>>(), [(Web::Apache, false), (Web::Nginx, false)]);
+        assert!(error.unwrap().contains("unknown web server lighttpd"));
+        let _ = fs::remove_file(path);
     }
 
     #[test]

@@ -534,6 +534,13 @@ pub fn guess_file(name: &str) -> Option<(Kind, String)> {
     None
 }
 
+/// The engine of a file whose name carries no version (`frankenphp-windows-x86_64.zip`,
+/// `frankenphp-linux-x86_64`): the "install from file" form starts on it and asks the version.
+pub fn guess_kind(name: &str) -> Option<Kind> {
+    let lower = name.to_ascii_lowercase();
+    ENGINES.iter().find(|e| e.files.iter().any(|(prefix, ext)| lower.starts_with(prefix) && (ext_matches(&lower, ext) || !lower.contains('.')))).map(|e| e.kind)
+}
+
 /// The table lists the Windows extension; the same engine ships as `.tar.gz`/`.tar.xz`/
 /// `.AppImage` on Linux and macOS, and mkcert as a bare `mkcert-v1.4.4-linux-amd64`.
 fn ext_matches(lower: &str, ext: &str) -> bool {
@@ -890,6 +897,14 @@ mod tests {
         assert_eq!(g("flutter_windows_3.50.1-stable.zip"), Some((Kind::Flutter, "3.50.1".into())));
         assert_eq!(g("commandlinetools-win-15859902_latest.zip"), Some((Kind::AndroidTools, "15859902".into())));
         assert_eq!(g("platform-tools_r37.0.3-win.zip"), Some((Kind::PlatformTools, "37.0.3".into())));
+        assert_eq!(g("roadrunner-3.3.1-windows-amd64.zip"), Some((Kind::Roadrunner, "3.3.1".into())));
+        assert_eq!(g("roadrunner-3.3.1-darwin-arm64.tar.gz"), Some((Kind::Roadrunner, "3.3.1".into())));
+        // FrankenPHP's assets carry no version: the form opens on FrankenPHP and asks it.
+        for name in ["frankenphp-windows-x86_64.zip", "frankenphp-linux-x86_64", "frankenphp-linux-aarch64-gnu", "frankenphp-mac-arm64"] {
+            assert_eq!(g(name), None, "{name}");
+            assert_eq!(guess_kind(name), Some(Kind::Frankenphp), "{name}");
+        }
+        assert_eq!(guess_kind("frankenphp-windows-x86_64.msi"), None);
         // No version in the name: the form asks for the engine and version.
         assert_eq!(g("mailpit-windows-amd64.zip"), None);
         assert_eq!(g("google-chrome.zip"), None);

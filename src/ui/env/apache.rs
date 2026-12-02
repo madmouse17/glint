@@ -452,6 +452,7 @@ mod tests {
             ssl: false,
             web: Web::Apache,
             proxy: None,
+            worker: false,
         }
     }
 
@@ -467,6 +468,7 @@ mod tests {
             ssl,
             web: Web::Apache,
             proxy: Some(Proxy { target: target.to_string(), rewrite_host }),
+            worker: false,
         }
     }
 

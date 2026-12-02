@@ -11,7 +11,7 @@ use super::engines::{self, Ctx, Run, Stop, ENGINES};
 use super::paths::Kind;
 use super::platform::run_hidden;
 use super::sites::Web;
-use super::{mysql, nginx, phpini, procs, EnvState};
+use super::{frankenphp, mysql, nginx, phpini, procs, EnvState};
 
 /// SQL first-run: `init` on a worker, start on the UI thread, then wait for the port and `secure`.
 pub(super) enum SqlPhase {
@@ -71,7 +71,7 @@ impl EnvState {
                     "needs setup"
                 }
             }
-            Run::Simple(_) | Run::Nginx | Run::Apache => {
+            Run::Simple(_) | Run::Nginx | Run::Apache | Run::Frankenphp => {
                 if self.init_job.as_ref().is_some_and(|(k, v, _)| *k == kind && v == ver) {
                     "initializing…"
                 } else if self.version_running(kind, ver) {
@@ -91,7 +91,7 @@ impl EnvState {
             Run::None => false,
             Run::PhpPool => (0..4u8).any(|i| self.sup.is_running(&procs::Svc::PhpCgi { ver: ver.to_string(), i }.key())),
             Run::Sql(_) => self.sup.is_running(&svc_key(kind, ver)),
-            Run::Apache | Run::Nginx | Run::Simple(_) => {
+            Run::Apache | Run::Nginx | Run::Frankenphp | Run::Simple(_) => {
                 self.sup.is_running(&svc_key(kind, ver)) && self.active(kind).as_deref() == Some(ver)
             }
         }
@@ -102,7 +102,7 @@ impl EnvState {
         match engines::get(kind).run {
             Run::Sql(_) => self.start_sql(kind, ver),
             Run::Simple(_) => self.start_simple(kind, ver),
-            Run::Apache | Run::Nginx | Run::PhpPool => self.start_web(),
+            Run::Apache | Run::Nginx | Run::Frankenphp | Run::PhpPool => self.start_web(),
             Run::None => Ok(()),
         }
     }
@@ -112,6 +112,7 @@ impl EnvState {
             Run::Sql(_) => self.stop_sql(kind, ver),
             Run::Simple(_) => self.stop_simple(kind, ver),
             Run::Nginx => self.stop_nginx(),
+            Run::Frankenphp => self.stop_frankenphp(),
             Run::Apache => self.sup.stop("apache", None, Duration::from_secs(3)),
             Run::PhpPool => {
                 for i in 0..4u8 {
@@ -486,6 +487,74 @@ impl EnvState {
         }
     }
 
+    // ---- FrankenPHP ---------------------------------------------------------------------------
+
+    pub(super) fn frankenphp_root(&self) -> Result<PathBuf, String> {
+        let version = self.active(Kind::Frankenphp).ok_or_else(|| String::from("Install FrankenPHP first"))?;
+        Ok(self.paths.app_dir(Kind::Frankenphp, &version))
+    }
+
+    pub(super) fn write_frankenphp(&self) -> Result<(), String> {
+        self.ensure_certs()?;
+        let (http, https) = self.web_ports(Web::Frankenphp);
+        frankenphp::write_all(&self.paths, &self.sites, http, https, |host| self.cert_for(host))
+    }
+
+    /// `frankenphp <args> --config <Caddyfile> --adapter caddyfile` for the active version.
+    pub(super) fn frankenphp_command(&self, sub: &str) -> Result<Command, String> {
+        let root = self.frankenphp_root()?;
+        let exe = engines::resolve(&root, engines::get(Kind::Frankenphp).exe);
+        if !exe.is_file() {
+            return Err(format!("{} is missing", exe.display()));
+        }
+        let mut cmd = frankenphp::command(&root, &self.paths);
+        cmd.arg(sub).args(frankenphp::config_args(&self.paths));
+        Ok(cmd)
+    }
+
+    /// `frankenphp validate`: Ok(message) or the Caddyfile error, like `httpd -t`.
+    pub(super) fn check_frankenphp(&self) -> Result<String, String> {
+        let mut check = self.frankenphp_command("validate")?;
+        let output = run_hidden(&mut check)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Could not run frankenphp validate: {e}"))?;
+        let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        if output.status.success() {
+            return Ok(String::from("Valid configuration"));
+        }
+        // Caddy logs JSON lines; the reason is an error-level `msg` or an `Error:` line.
+        let reason: Vec<String> = text
+            .lines()
+            .filter_map(|l| match serde_json::from_str::<serde_json::Value>(l) {
+                Ok(v) if v.get("level").and_then(|x| x.as_str()) == Some("error") => v.get("msg").and_then(|m| m.as_str()).map(str::to_string),
+                Ok(_) => None,
+                Err(_) => l.starts_with("Error:").then(|| l.to_string()),
+            })
+            .collect();
+        Err(match (reason.is_empty(), text.trim().is_empty()) {
+            (false, _) => format!("frankenphp validate: {}", reason.join("\n")),
+            (true, false) => text.trim().to_string(),
+            (true, true) => String::from("frankenphp validate failed"),
+        })
+    }
+
+    pub(super) fn start_frankenphp(&mut self) -> Result<(), String> {
+        self.check_frankenphp()?;
+        let (http, https) = self.web_ports(Web::Frankenphp);
+        let mut ports = vec![http];
+        if self.sites.iter().any(|s| s.web == Web::Frankenphp && s.ssl && self.cert_for(&s.host).is_some()) {
+            ports.push(https);
+        }
+        let cmd = self.frankenphp_command("run")?;
+        self.sup.start(procs::Svc::Named(String::from("frankenphp")), cmd, &ports)
+    }
+
+    /// No admin endpoint and no state to flush: Caddy is stopped with its process tree.
+    pub(super) fn stop_frankenphp(&mut self) {
+        self.sup.stop("frankenphp", None, Duration::from_secs(3));
+    }
+
     // ---- the stack ----------------------------------------------------------------------------
 
     /// Services start independently: a busy database port must not keep sites down.
@@ -493,7 +562,7 @@ impl EnvState {
         let mut errors = Vec::new();
         let web = ENGINES
             .iter()
-            .any(|e| matches!(e.run, Run::Apache | Run::Nginx) && self.uses(e.slug));
+            .any(|e| matches!(e.run, Run::Apache | Run::Nginx | Run::Frankenphp) && self.uses(e.slug));
         if web {
             if let Err(e) = self.start_web() {
                 errors.push(e);
@@ -519,13 +588,9 @@ impl EnvState {
     }
 
     fn wants(&self, web: Web) -> bool {
-        let other = match web {
-            Web::Apache => Web::Nginx,
-            Web::Nginx => Web::Apache,
-        };
         let has_site = self.sites.iter().any(|s| s.web == web);
-        // Apache stays the default: with neither server installed, it is the one asked for.
-        let fallback = web == Web::Apache && !self.is_installed(other.kind());
+        // Apache stays the default: with no web server installed, it is the one asked for.
+        let fallback = web == Web::Apache && !Web::ALL.into_iter().any(|w| w != Web::Apache && self.is_installed(w.kind()));
         self.uses(web.kind().slug()) && (self.is_installed(web.kind()) || has_site || fallback)
     }
 
@@ -542,6 +607,7 @@ impl EnvState {
                     }
                 }
                 Web::Nginx => self.write_nginx()?,
+                Web::Frankenphp => self.write_frankenphp()?,
             }
         }
         let mut work: Vec<(procs::Svc, PathBuf, u16)> = Vec::new();
@@ -593,6 +659,7 @@ impl EnvState {
             let result = match web {
                 Web::Apache => self.start_apache(),
                 Web::Nginx => self.start_nginx(),
+                Web::Frankenphp => self.start_frankenphp(),
             };
             if let Err(e) = result {
                 for key in started {
@@ -640,7 +707,7 @@ impl EnvState {
                         self.stop_engine(engine.kind, &ver);
                     }
                 }
-                Run::Apache | Run::Nginx | Run::Simple(_) => {
+                Run::Apache | Run::Nginx | Run::Frankenphp | Run::Simple(_) => {
                     let ver = self.active(engine.kind).unwrap_or_default();
                     self.stop_engine(engine.kind, &ver);
                 }

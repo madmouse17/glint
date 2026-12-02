@@ -135,6 +135,20 @@ pub fn nginx_guard(root: &Path) -> String {
     out
 }
 
+/// Lines inside a Caddy (FrankenPHP) site block: dot files except `.well-known` (`.env`,
+/// `.git`), Composer files and, for a project-root document root, the private folders answer
+/// 403. `respond` runs before `php_server` in Caddy's directive order, so a `.php` file in a
+/// private folder is refused instead of run. Go regexps have no look-ahead, hence the `not`.
+pub fn caddy_guard(root: &Path) -> String {
+    let mut pattern = String::from("(?i)(/\\.|/composer\\.(json|lock)$");
+    let dirs = private_dirs(root);
+    if !dirs.is_empty() {
+        pattern.push_str(&format!("|^/({})(/|$)", dirs.join("|")));
+    }
+    pattern.push(')');
+    format!("\t@glint_private {{\n\t\tpath_regexp glint_private `{pattern}`\n\t\tnot path /.well-known/*\n\t}}\n\trespond @glint_private 403\n")
+}
+
 /// A JavaScript (or Flutter web) dev server that a proxy site forwards to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevServer {
@@ -428,7 +442,7 @@ mod tests {
     }
 
     fn site(root: &Path, web: Web) -> Site {
-        Site { host: String::from("ci3.test"), root: root.to_path_buf(), php: String::from("8.3"), ssl: true, web, proxy: None }
+        Site { host: String::from("ci3.test"), root: root.to_path_buf(), php: String::from("8.3"), ssl: true, web, proxy: None, worker: false }
     }
 
     #[test]

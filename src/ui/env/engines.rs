@@ -194,6 +194,8 @@ pub enum Run {
     PhpPool,
     Apache,
     Nginx,
+    /// One FrankenPHP (Caddy + embedded PHP) process for every FrankenPHP site.
+    Frankenphp,
     Sql(&'static Sql),
     Simple(&'static Simple),
 }
@@ -369,6 +371,24 @@ const fn tool(kind: Kind, slug: &'static str, label: &'static str, hint: &'stati
 fn nginx_branch(version: &str) -> Option<&'static str> {
     let minor: u32 = version.split('.').nth(1)?.parse().ok()?;
     Some(if minor % 2 == 0 { "stable" } else { "mainline" })
+}
+
+/// The PHP inside each Windows FrankenPHP zip (its `snapshot.txt`), shown in the picker.
+/// Linux/macOS builds embed their own PHP; glint reads it from `frankenphp version` once installed.
+fn frankenphp_windows_php(version: &str) -> Option<&'static str> {
+    Some(match version {
+        "1.14.0" => "PHP 8.6.0",
+        "1.13.6" => "PHP 8.5.13",
+        "1.13.1" | "1.13.2" | "1.13.3" | "1.13.4" | "1.13.5" => "PHP 8.5.12",
+        "1.12.7" | "1.13.0" => "PHP 8.5.11",
+        "1.12.6" => "PHP 8.5.9",
+        "1.12.4" | "1.12.5" => "PHP 8.5.8",
+        "1.12.3" => "PHP 8.5.7",
+        "1.12.2" => "PHP 8.5.6",
+        "1.12.1" => "PHP 8.5.5",
+        "1.12.0" => "PHP 8.5.3",
+        _ => return None,
+    })
 }
 
 fn composer_bat(dest: &Path) -> Result<(), String> {
@@ -576,6 +596,11 @@ const PHP_ENV: &[(&str, &str)] = &[];
 #[cfg(not(windows))]
 const PHP_ENV: &[(&str, &str)] = &[("PHPRC", "")];
 const PHP_HINT: &str = if cfg!(windows) { "CLI, php-cgi and php.ini per version" } else { "CLI, php-fpm and php.ini per version" };
+#[cfg(windows)]
+const FRANKENPHP_SHIMS: &[Shim] = &[shim("frankenphp", "frankenphp"), shim("frankenphp-php", "php")];
+// The static Unix binary has no php CLI; `bin/php` (written on install) runs `frankenphp php-cli`.
+#[cfg(not(windows))]
+const FRANKENPHP_SHIMS: &[Shim] = &[shim("frankenphp", "frankenphp"), shim("frankenphp-php", "bin/php")];
 const MKCERT_FILE: &str = if cfg!(windows) { "mkcert.exe" } else { "mkcert" };
 
 pub static ENGINES: &[Engine] = &[
@@ -917,6 +942,69 @@ pub static ENGINES: &[Engine] = &[
             )
         }],
         ..tool(Kind::Nginx, "nginx", "Nginx", "Web server per site; ignores .htaccess", Group::Web)
+    },
+    Engine {
+        single: "frankenphp",
+        exe: "frankenphp",
+        files: &[("frankenphp-", ".zip")],
+        shims: FRANKENPHP_SHIMS,
+        ports: &[port("frankenphp_http", "FrankenPHP HTTP", 8090), port("frankenphp_https", "FrankenPHP HTTPS", 8453)],
+        run: Run::Frankenphp,
+        post: Some(super::frankenphp::layout),
+        sources: &[
+            Source {
+                tagger: Some(frankenphp_windows_php),
+                note: "PHP is built in (thread-safe, with its ext folder and php.exe); no php-cgi pool",
+                ..src(
+                    "windows",
+                    "x86_64",
+                    Index::Github { repo: "php/frankenphp", tag: "v{v}" },
+                    "https://github.com/php/frankenphp/releases/download/v{v}/frankenphp-windows-x86_64.zip",
+                    &[pin("1.14.0", "https://github.com/php/frankenphp/releases/download/v1.14.0/frankenphp-windows-x86_64.zip", Some("9000f7b9bd2ab0d979a3c66c3b5de3f745278e683ee1b96c53c648f4025dc01c"))],
+                )
+            },
+            Source {
+                note: "static binary; PHP and its extensions are built in",
+                ..src(
+                    "linux",
+                    "x86_64",
+                    Index::Github { repo: "php/frankenphp", tag: "v{v}" },
+                    "https://github.com/php/frankenphp/releases/download/v{v}/frankenphp-linux-x86_64",
+                    &[pin("1.14.0", "https://github.com/php/frankenphp/releases/download/v1.14.0/frankenphp-linux-x86_64", Some("7c4c1428aec2ead2c1394bbc09d8b24ba9a75601e6c868fd526a30080f155f31"))],
+                )
+            },
+            Source {
+                note: "static binary; PHP and its extensions are built in",
+                ..src(
+                    "linux",
+                    "aarch64",
+                    Index::Github { repo: "php/frankenphp", tag: "v{v}" },
+                    "https://github.com/php/frankenphp/releases/download/v{v}/frankenphp-linux-aarch64",
+                    &[pin("1.14.0", "https://github.com/php/frankenphp/releases/download/v1.14.0/frankenphp-linux-aarch64", Some("5621ea1e6a61ca2eb4ba4e30cff46b57cd4e12d41a9154cc00e522c68b1ff8f0"))],
+                )
+            },
+            Source {
+                note: "static binary; PHP and its extensions are built in",
+                ..src(
+                    "macos",
+                    "aarch64",
+                    Index::Github { repo: "php/frankenphp", tag: "v{v}" },
+                    "https://github.com/php/frankenphp/releases/download/v{v}/frankenphp-mac-arm64",
+                    &[pin("1.14.0", "https://github.com/php/frankenphp/releases/download/v1.14.0/frankenphp-mac-arm64", Some("cfd30243fe78d6d1f0670142236c57a0b68e50e041880a97716a4dac705f0871"))],
+                )
+            },
+            Source {
+                note: "Intel Mac builds stop at 1.13.1",
+                ..src(
+                    "macos",
+                    "x86_64",
+                    Index::Github { repo: "php/frankenphp", tag: "v{v}" },
+                    "https://github.com/php/frankenphp/releases/download/v{v}/frankenphp-mac-x86_64",
+                    &[pin("1.13.1", "https://github.com/php/frankenphp/releases/download/v1.13.1/frankenphp-mac-x86_64", Some("6ff01978f8bfa519c9e806d3dde549c52daff23dcfc7c677ec6d7ffd65b7117a"))],
+                )
+            },
+        ],
+        ..tool(Kind::Frankenphp, "frankenphp", "FrankenPHP", "Web server per site with PHP built in (Caddy); ignores .htaccess", Group::Web)
     },
     Engine {
         exe: "bin/mariadb",
@@ -1264,6 +1352,50 @@ pub static ENGINES: &[Engine] = &[
         )],
         ..tool(Kind::PlatformTools, "platform-tools", "Android platform-tools", "adb and fastboot", Group::Runtime)
     },
+    Engine {
+        exe: "rr",
+        files: &[("roadrunner-", ".zip")],
+        shims: &[shim("rr", "rr")],
+        note: "installable; Laravel Octane starts it (php artisan octane:start --server=roadrunner)",
+        sources: &[
+            src(
+                "windows",
+                "x86_64",
+                Index::Github { repo: "roadrunner-server/roadrunner", tag: "v{v}" },
+                "https://github.com/roadrunner-server/roadrunner/releases/download/v{v}/roadrunner-{v}-windows-amd64.zip",
+                &[pin("3.3.1", "https://github.com/roadrunner-server/roadrunner/releases/download/v3.3.1/roadrunner-3.3.1-windows-amd64.zip", Some("c459e3a898844b9a82842a0368a3f0164b2e1361bfaa7d9a8f774147e5c23a15"))],
+            ),
+            src(
+                "linux",
+                "x86_64",
+                Index::Github { repo: "roadrunner-server/roadrunner", tag: "v{v}" },
+                "https://github.com/roadrunner-server/roadrunner/releases/download/v{v}/roadrunner-{v}-linux-amd64.tar.gz",
+                &[pin("3.3.1", "https://github.com/roadrunner-server/roadrunner/releases/download/v3.3.1/roadrunner-3.3.1-linux-amd64.tar.gz", Some("20fced31d58671a1fb96a51fa89c190a5e334174eecd647c188bb0e961323cf7"))],
+            ),
+            src(
+                "linux",
+                "aarch64",
+                Index::Github { repo: "roadrunner-server/roadrunner", tag: "v{v}" },
+                "https://github.com/roadrunner-server/roadrunner/releases/download/v{v}/roadrunner-{v}-linux-arm64.tar.gz",
+                &[pin("3.3.1", "https://github.com/roadrunner-server/roadrunner/releases/download/v3.3.1/roadrunner-3.3.1-linux-arm64.tar.gz", Some("19836a54ff144b88dfbb661183d334359f98e3e8df79fbc1d4eb72087cb24617"))],
+            ),
+            src(
+                "macos",
+                "aarch64",
+                Index::Github { repo: "roadrunner-server/roadrunner", tag: "v{v}" },
+                "https://github.com/roadrunner-server/roadrunner/releases/download/v{v}/roadrunner-{v}-darwin-arm64.tar.gz",
+                &[pin("3.3.1", "https://github.com/roadrunner-server/roadrunner/releases/download/v3.3.1/roadrunner-3.3.1-darwin-arm64.tar.gz", Some("4c05bd6066c3ee6e7d10bb6e89369e9462278201d824348e81b52a5d16e03e72"))],
+            ),
+            src(
+                "macos",
+                "x86_64",
+                Index::Github { repo: "roadrunner-server/roadrunner", tag: "v{v}" },
+                "https://github.com/roadrunner-server/roadrunner/releases/download/v{v}/roadrunner-{v}-darwin-amd64.zip",
+                &[pin("3.3.1", "https://github.com/roadrunner-server/roadrunner/releases/download/v3.3.1/roadrunner-3.3.1-darwin-amd64.zip", Some("e8f4a992c567495f9190e90929081f943618f1fc709508bfdea8173908752928"))],
+            ),
+        ],
+        ..tool(Kind::Roadrunner, "roadrunner", "RoadRunner", "PHP application server (rr) for Laravel Octane", Group::Tool)
+    },
 ];
 
 /// Base URL of a GitHub repository (release pages, the atom feed).
@@ -1354,6 +1486,38 @@ mod tests {
         assert!(validate_ports(&named(&[("redis_port", 9931)]), 9100, &php).unwrap_err().contains("PHP 8.3.37"));
         assert!(validate_ports(&named(&[]), 65000, &php).unwrap_err().contains("65535"));
         assert!(validate_ports(&named(&[("memcached_port", 0)]), 9100, &php).is_err());
+        assert_eq!((port_default("frankenphp_http"), port_default("frankenphp_https")), (8090, 8453));
+        let err = validate_ports(&named(&[("frankenphp_http", 8088)]), 9100, &php).unwrap_err();
+        assert!(err.contains("FrankenPHP HTTP") && err.contains("Nginx HTTP"), "{err}");
+        let err = validate_ports(&named(&[("frankenphp_https", 8443)]), 9100, &php).unwrap_err();
+        assert!(err.contains("FrankenPHP HTTPS") && err.contains("Apache HTTPS"), "{err}");
+        assert!(validate_ports(&named(&[("frankenphp_http", 9930)]), 9100, &php).unwrap_err().contains("PHP 8.3.37"));
+    }
+
+    #[test]
+    fn frankenphp_and_roadrunner_rows() {
+        let fp = get(Kind::Frankenphp);
+        assert!(matches!(fp.run, Run::Frankenphp) && fp.group == Group::Web && fp.toggle() == Some("frankenphp"));
+        for (os, arch, asset) in [
+            ("windows", "x86_64", "frankenphp-windows-x86_64.zip"),
+            ("linux", "x86_64", "frankenphp-linux-x86_64"),
+            ("linux", "aarch64", "frankenphp-linux-aarch64"),
+            ("macos", "aarch64", "frankenphp-mac-arm64"),
+            ("macos", "x86_64", "frankenphp-mac-x86_64"),
+        ] {
+            let source = fp.source_for(os, arch).unwrap();
+            assert!(source.url.ends_with(asset), "{os} {arch}");
+            assert!(source.pins[0].sha256.is_some(), "{os} {arch}");
+        }
+        assert_eq!(fp.source_for("macos", "x86_64").unwrap().pins[0].version, "1.13.1");
+        let tag = fp.source_for("windows", "x86_64").unwrap().tagger.unwrap();
+        assert_eq!((tag("1.14.0"), tag("1.12.0"), tag("1.11.3")), (Some("PHP 8.6.0"), Some("PHP 8.5.3"), None));
+        assert_eq!(resolve_for(Path::new("/a"), fp.exe, false), Path::new("/a/frankenphp"));
+        let rr = get(Kind::Roadrunner);
+        for (os, arch) in [("windows", "x86_64"), ("linux", "x86_64"), ("linux", "aarch64"), ("macos", "aarch64"), ("macos", "x86_64")] {
+            assert!(rr.source_for(os, arch).is_some_and(|s| s.pins[0].sha256.is_some()), "{os} {arch}");
+        }
+        assert_eq!(rr.shims[0].name, "rr");
     }
 
     #[test]

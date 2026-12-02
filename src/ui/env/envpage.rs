@@ -373,10 +373,15 @@ impl EnvState {
             return format!("ports {first}-{}", first + 3);
         }
         let list: Vec<String> = engine.ports.iter().map(|port| self.port(port.key).to_string()).collect();
-        match list.len() {
+        let ports = match list.len() {
             0 => String::new(),
             1 => format!("port {}", list[0]),
             _ => format!("ports {}", list.join(", ")),
+        };
+        // FrankenPHP: the PHP it embeds, read once from `frankenphp version`.
+        match matches!(engine.run, Run::Frankenphp).then(|| super::frankenphp::embedded_php(&self.paths.app_dir(engine.kind, ver), &self.paths)).flatten() {
+            Some(php) => format!("{ports} · PHP {php} built in"),
+            None => ports,
         }
     }
 

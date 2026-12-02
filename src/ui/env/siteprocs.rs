@@ -91,7 +91,7 @@ pub fn save(path: &Path, defs: &[ProcDef]) -> Result<(), String> {
 }
 
 /// The command through the platform shell, so `npm` (a `.cmd` on Windows) and pipes work.
-fn shell(command: &str) -> Command {
+pub(super) fn shell(command: &str) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -237,7 +237,7 @@ impl EnvState {
         log_line(&log, &line);
         let out = OpenOptions::new().create(true).append(true).open(&log).map_err(|e| format!("Could not open {}: {e}", log.display()))?;
         let err = out.try_clone().map_err(|e| format!("Could not open {}: {e}", log.display()))?;
-        let path = super::super::prepend_path(&std::env::var_os("PATH").unwrap_or_default(), &self.tool_path(php.as_deref()));
+        let path = super::super::prepend_path(&std::env::var_os("PATH").unwrap_or_default(), &self.site_tool_path(site));
         let mut cmd = shell(&def.command);
         cmd.current_dir(&cwd).env("PATH", path).envs(self.tool_env().into_iter().map(|(k, v)| (k, v.into_os_string())));
         let child = run_hidden(&mut cmd)
@@ -514,7 +514,7 @@ mod tests {
         fs::write(app.join("artisan"), "<?php").unwrap();
         fs::write(app.join("public").join("index.php"), "<?php echo 'ok';").unwrap();
         let php = env.active(Kind::Php).unwrap();
-        env.sites = vec![Site { host: String::from("procs.test"), root: app.join("public"), php: php.clone(), ssl: false, web: Web::Apache, proxy: None }];
+        env.sites = vec![Site { host: String::from("procs.test"), root: app.join("public"), php: php.clone(), ssl: false, web: Web::Apache, proxy: None, worker: false }];
         let def = ProcDef {
             host: String::from("procs.test"),
             command: String::from(r#"php -r "echo 'cwd=', getcwd(), ' php=', PHP_VERSION, ' bin=', PHP_BINARY, PHP_EOL; while (true) { echo 'tick ', time(), PHP_EOL; sleep(1); }""#),

@@ -219,7 +219,7 @@ mod tests {
     use super::*;
 
     fn site(root: &str, ssl: bool) -> Site {
-        Site { host: String::from("shop.test"), root: PathBuf::from(root), php: String::from("8.4.1"), ssl, web: Web::Nginx, proxy: None }
+        Site { host: String::from("shop.test"), root: PathBuf::from(root), php: String::from("8.4.1"), ssl, web: Web::Nginx, proxy: None, worker: false }
     }
 
     fn proxy_site(target: &str, rewrite_host: bool, ssl: bool) -> Site {

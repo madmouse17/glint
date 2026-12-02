@@ -743,7 +743,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("index.php"), "<?php echo 'doctor ok';").unwrap();
         let php = env.active(Kind::Php).unwrap();
-        env.sites = vec![Site { host: String::from("doc.test"), root: dir, php, ssl: false, web: Web::Apache, proxy: None }];
+        env.sites = vec![Site { host: String::from("doc.test"), root: dir, php, ssl: false, web: Web::Apache, proxy: None, worker: false }];
         env.start_web().unwrap();
         let http = DOCTOR_PORTS[0].1;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);

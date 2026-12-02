@@ -1,7 +1,8 @@
 use std::fs;
 use std::path::Path;
 
-const DEFAULT_EXTENSIONS: [&str; 10] = [
+// pdo_sqlite and sqlite3: a fresh Laravel app keeps its sessions and cache in SQLite.
+const DEFAULT_EXTENSIONS: [&str; 12] = [
     "curl",
     "fileinfo",
     "gd",
@@ -12,6 +13,8 @@ const DEFAULT_EXTENSIONS: [&str; 10] = [
     "mysqli",
     "zip",
     "sodium",
+    "pdo_sqlite",
+    "sqlite3",
 ];
 
 /// php.ini for the static Linux/macOS builds, which ship no `php.ini-development`. Their
