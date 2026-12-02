@@ -184,7 +184,8 @@ sementara saat impor database, tidak dipakai untuk menjalankan apa pun sesudahny
 **Alur wizard** (halaman Environment → *Import*):
 
 1. **Deteksi**: mencari Laragon (`C:\laragon`, `D:\laragon`, atau folder pilihan pengguna yang
-   berisi `laragon.exe`) dan FlyEnv (`C:\Program Files\FlyEnv-Data`). Pengguna juga bisa
+   berisi `laragon.exe`), FlyEnv (`C:\Program Files\FlyEnv-Data`) dan Laravel Herd (lihat
+   di bawah). Pengguna juga bisa
    memilih *Sistem lain* (lihat di bawah).
 2. **Situs**: daftar situs dengan checkbox (sesuai keputusan "manual", tidak ada yang
    dicentang otomatis; tersedia tombol "pilih semua").
@@ -220,8 +221,17 @@ ginx\sites-enabled\*.conf`. Kalau
    reload Apache → laporan per item (berhasil, dilewati, gagal + alasan).
 
 **Sistem lain**: (a) server MySQL apa pun lewat host/port/user/password (tujuan 6), dan
-(b) folder proyek apa pun lewat form tambah situs. Format sistem lain (XAMPP, Herd) bisa
+(b) folder proyek apa pun lewat form tambah situs. Format sistem lain (XAMPP) bisa
 ditambah nanti sebagai parser baru di wizard yang sama.
+
+**Laravel Herd** (Windows `%USERPROFILE%\.config\herd`, macOS
+`~/Library/Application Support/Herd`; Linux tidak ada build Herd): dibaca dari layout Valet di
+`config\valet`: `config.json` (`tld`, `paths` = folder parked), `Sites\<nama>` (link), file
+`Nginx\<nama>.<tld>` (baris pertama `# ISOLATED_PHP_VERSION=…` = PHP per situs), dan
+`Certificates\<nama>.<tld>.crt` (= HTTPS). Host = nama folder + tld Herd. Situs tanpa isolasi
+memakai seri PHP Herd tertinggi. `php.ini` dari `bin\php<NN>` (Windows) atau
+`config/php/<NN>` (macOS). Database Herd Pro hanya lewat dump dari server yang sedang jalan;
+datadir dan kredensial Herd tidak pernah dibaca.
 
 ## File hosts (usulan)
 

@@ -1,8 +1,9 @@
-//! Import sites, PHP settings and databases from Laragon, FlyEnv or any MySQL server.
+//! Import sites, PHP settings and databases from Laragon, FlyEnv, Herd or any MySQL server.
 //! Source files are only read; see `db` for the one exception (a temporary source mysqld).
 
 pub mod db;
 pub mod flyenv;
+pub mod herd;
 pub mod laragon;
 
 use std::fs;
@@ -67,10 +68,18 @@ pub(crate) fn version_key(name: &str) -> Vec<u32> {
         .collect()
 }
 
-/// `php-8.3.33-Win32-vs16-x64` → `8.3`.
+/// `php-8.3.33-Win32-vs16-x64` → `8.3`; Herd's `php83` / `83` → `8.3`.
 pub(crate) fn series(dir: &Path) -> Option<String> {
-    let key = version_key(&dir.file_name()?.to_string_lossy());
-    (key.len() >= 2).then(|| format!("{}.{}", key[0], key[1]))
+    match version_key(&dir.file_name()?.to_string_lossy())[..] {
+        [major, minor, ..] => Some(format!("{major}.{minor}")),
+        [compact] => short_series(compact),
+        [] => None,
+    }
+}
+
+/// `83` → `8.3`.
+fn short_series(n: u32) -> Option<String> {
+    (10..100).contains(&n).then(|| format!("{}.{}", n / 10, n % 10))
 }
 
 /// Subdirectories sorted by version, oldest first.
@@ -142,5 +151,8 @@ mod tests {
         assert_eq!(version_key("mysql-8.4.3-winx64"), vec![8, 4, 3]);
         assert_eq!(series(Path::new("php-8.3.33-Win32-vs16-x64")).as_deref(), Some("8.3"));
         assert_eq!(series(Path::new("php")), None);
+        assert_eq!(series(Path::new("php83")).as_deref(), Some("8.3"));
+        assert_eq!(series(Path::new("74")).as_deref(), Some("7.4"));
+        assert_eq!(series(Path::new("php8")), None);
     }
 }

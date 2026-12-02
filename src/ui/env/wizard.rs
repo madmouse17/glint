@@ -1,5 +1,5 @@
-//! Environment > Import: sites, PHP settings and databases from Laragon, FlyEnv or a running
-//! MySQL. Nothing is preselected and nothing is written before "Apply".
+//! Environment > Import: sites, PHP settings and databases from Laragon, FlyEnv, Herd or a
+//! running MySQL. Nothing is preselected and nothing is written before "Apply".
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use super::super::theme::Palette;
 use super::super::{action_button, badge, card, card_title, ghost_button};
 use super::fetch::JobMsg;
 use super::import::db::{self, DbSource};
-use super::import::{self, flyenv, laragon, Found};
+use super::import::{self, flyenv, herd, laragon, Found};
 use super::sites::{Site, Web};
 use super::{engines, EnvState, Kind, Release};
 
@@ -100,7 +100,8 @@ impl Wizard {
         w
     }
 
-    /// Reads Laragon (C:\laragon, D:\laragon, or the typed folder) and FlyEnv; never writes there.
+    /// Reads Laragon (C:\laragon, D:\laragon, or the typed folder), FlyEnv and Herd; never
+    /// writes there.
     fn detect(&mut self) {
         let mut candidates = vec![PathBuf::from(r"C:\laragon"), PathBuf::from(r"D:\laragon")];
         if !self.laragon_dir.trim().is_empty() {
@@ -109,6 +110,7 @@ impl Wizard {
         self.found = laragon::detect(&candidates)
             .into_iter()
             .chain(flyenv::detect(Path::new(r"C:\Program Files\FlyEnv-Data")))
+            .chain(herd::default_root().and_then(|root| herd::detect(&root)))
             .collect();
     }
 
@@ -301,7 +303,7 @@ impl EnvState {
 
     fn wizard_detect(&mut self, ui: &mut Ui, p: &Palette, w: &mut Wizard, installed_php: &[String]) {
         if w.found.is_empty() {
-            muted(ui, p, "No Laragon or FlyEnv found.");
+            muted(ui, p, "No Laragon, FlyEnv or Herd found.");
         }
         let mut chosen = None;
         for (i, f) in w.found.iter().enumerate() {
@@ -414,6 +416,9 @@ impl EnvState {
             }
             ui.radio_value(&mut pick, DbPick::Running, "Running server");
         });
+        if w.source.as_ref().is_some_and(|f| f.kind == "Herd") {
+            muted(ui, p, "Herd databases are dumped from the running Herd Pro service: start it in Herd and enter the port Herd shows.");
+        }
         if pick != w.db_pick {
             w.db_pick = pick;
             w.dbs.clear();
@@ -668,6 +673,151 @@ mod tests {
                 println!("  {} -> {} (source {})", r.site.host, r.php, r.site.php);
             }
         }
+    }
+
+    use super::super::import::herd::tests::{base, fixture};
+
+    fn herd_wizard(base: &Path, installed: &[String]) -> Wizard {
+        let found = herd::detect(&fixture(base)).unwrap();
+        let mut w = Wizard::new();
+        w.found = vec![found.clone()];
+        let active = installed.last().map(String::as_str);
+        w.use_source(Some(found), installed, active);
+        w
+    }
+
+    /// Each Herd site maps to the newest glint PHP of its series, else the active one.
+    #[test]
+    fn herd_plan() {
+        let base = base("plan");
+        let installed = [String::from("8.3.30"), String::from("8.4.15")];
+        let w = herd_wizard(&base, &installed);
+        let plan: Vec<(&str, &str, &str, bool, bool)> =
+            w.rows.iter().map(|r| (r.site.host.as_str(), r.site.php.as_str(), r.php.as_str(), r.site.ssl, w.visible(r))).collect();
+        assert_eq!(
+            plan,
+            vec![
+                ("api.test", "8.4", "8.4.15", false, true),
+                ("blog.test", "8.4", "8.4.15", true, true),
+                ("shop.test", "8.3", "8.3.30", false, true),
+            ]
+        );
+        assert!(w.rows.iter().all(|r| !r.pick) && w.db_pick == DbPick::Skip && w.step == Step::Sites);
+        let only_84 = herd_wizard(&base, &installed[1..]);
+        assert!(only_84.rows.iter().all(|r| r.php == "8.4.15"));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    /// Every file and link of `dir`, with contents, hashed without following links.
+    fn tree_hash(dir: &Path) -> (usize, u64) {
+        use std::hash::{Hash, Hasher};
+        fn walk(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+            let mut entries: Vec<PathBuf> = fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for path in entries {
+                let meta = fs::symlink_metadata(&path).unwrap();
+                if meta.file_type().is_symlink() {
+                    out.push((path.clone(), fs::read_link(&path).unwrap().to_string_lossy().into_owned().into_bytes()));
+                } else if meta.is_dir() {
+                    out.push((path.clone(), Vec::new()));
+                    walk(&path, out);
+                } else {
+                    out.push((path.clone(), fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut items = Vec::new();
+        walk(dir, &mut items);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        items.hash(&mut h);
+        (items.len(), h.finish())
+    }
+
+    /// Headless render: the Detect step lists Herd with its counts, the Sites step its sites.
+    #[test]
+    #[ignore]
+    fn real_herd_wizard_render() {
+        let (mut env, settings) = super::super::scratch::env("herd-ui", &[], &[]);
+        let base = base("ui");
+        let mut w = herd_wizard(&base, &[]);
+        w.step = Step::Detect;
+        let ctx = egui::Context::default();
+        super::super::super::theme::install_fonts(&ctx);
+        super::super::super::theme::apply(&ctx, &settings);
+        let p = Palette::from_settings(&settings);
+        let frame = |env: &mut EnvState| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| env.show_wizard(ui, &p));
+            out.textures_delta.clear();
+            let mut text = String::new();
+            for s in &out.shapes {
+                if let egui::epaint::Shape::Text(t) = &s.shape {
+                    text.push_str(&t.galley.job.text);
+                    text.push('\n');
+                }
+            }
+            text
+        };
+        env.wizard = Some(w);
+        frame(&mut env);
+        let detect = frame(&mut env);
+        println!("--- Detect\n{detect}");
+        assert!(detect.contains("Herd\n") && detect.contains("3 sites, 2 PHP, 0 MySQL data dirs"), "{detect}");
+        env.wizard.as_mut().unwrap().step = Step::Sites;
+        frame(&mut env);
+        let sites = frame(&mut env);
+        println!("--- Sites\n{sites}");
+        for host in ["api.test", "blog.test", "shop.test"] {
+            assert!(sites.contains(host), "{host}: {sites}");
+        }
+        assert!(sites.contains("3 of 3 sites shown") && sites.contains("source PHP 8.3"), "{sites}");
+        env.wizard.as_mut().unwrap().step = Step::Databases;
+        frame(&mut env);
+        let dbs = frame(&mut env);
+        println!("--- Databases\n{dbs}");
+        assert!(dbs.contains("Running server") && dbs.contains("Herd Pro service"), "{dbs}");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    /// The import plan applied to a scratch glint root (APPDATA redirected; the hosts file is
+    /// left alone because the new hosts count as applied): sites.tsv gets the Herd rows and the
+    /// fixture Herd tree is byte-identical afterwards.
+    #[test]
+    #[ignore]
+    fn real_herd_import() {
+        let (mut env, _) = super::super::scratch::env("herd-import", &[], &[]);
+        let config = super::super::super::config::config_dir();
+        assert!(config.starts_with(super::super::scratch::root("herd-import")), "{}", config.display());
+        let _ = fs::remove_file(env.sites_path());
+        env.sites.clear();
+        let base = base("import");
+        let mut w = herd_wizard(&base, &[String::from("8.3.30"), String::from("8.4.15")]);
+        let before = tree_hash(&base);
+        for row in &mut w.rows {
+            row.pick = true;
+        }
+        env.applied_hosts = w.rows.iter().map(|r| r.site.host.clone()).collect();
+        env.wizard_apply(&mut w);
+        println!("report: {:?}", w.report);
+        let after = tree_hash(&base);
+        println!("fixture tree: {} entries, hash before {:016x}, after {:016x}", before.0, before.1, after.1);
+        assert_eq!(before, after);
+        let (saved, error) = super::super::sites::load(&env.sites_path());
+        assert!(error.is_none(), "{error:?}");
+        let text = fs::read_to_string(env.sites_path()).unwrap();
+        println!("sites.tsv:\n{text}");
+        let rows: Vec<(&str, PathBuf, &str, bool)> = saved.iter().map(|s| (s.host.as_str(), s.root.clone(), s.php.as_str(), s.ssl)).collect();
+        let api = w.rows[0].site.root.clone();
+        assert_eq!(
+            rows,
+            vec![
+                ("api.test", api, "8.4.15", false),
+                ("blog.test", base.join("Herd").join("blog"), "8.4.15", true),
+                ("shop.test", base.join("Herd").join("shop").join("public"), "8.3.30", false),
+            ]
+        );
+        let _ = fs::remove_file(env.sites_path());
+        let _ = fs::remove_dir_all(base);
     }
 }
 
