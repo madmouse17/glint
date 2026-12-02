@@ -12,6 +12,8 @@ mod framework;
 mod frankenphp;
 pub(crate) mod hosts;
 pub mod import;
+#[cfg(test)]
+mod links;
 mod logview;
 mod mcp;
 pub mod mysql;

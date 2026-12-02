@@ -314,8 +314,12 @@ fn stage(rel: &Release, work: &Path, tx: &Sender<Msg>) -> Result<(), String> {
     let staged = work.join("staged");
     let _ = fs::remove_dir_all(&staged);
     fs::create_dir_all(&staged).map_err(|e| format!("Could not create {}: {e}", staged.display()))?;
-    let extracted = hidden(&tar()).arg("-xf").arg(&zip).arg("-C").arg(&staged).stdout(Stdio::null()).status();
-    if !extracted.map(|s| s.success()).unwrap_or(false) {
+    let ok = |cmd: &mut Command| cmd.stdout(Stdio::null()).status().is_ok_and(|s| s.success());
+    // GNU tar (most Linux) cannot read zip: fall back to unzip, then Python's zipfile.
+    let extracted = ok(hidden(&tar()).arg("-xf").arg(&zip).arg("-C").arg(&staged))
+        || (cfg!(unix) && ok(hidden("unzip").arg("-oq").arg(&zip).arg("-d").arg(&staged)))
+        || (cfg!(unix) && ok(hidden("python3").args(["-m", "zipfile", "-e"]).arg(&zip).arg(&staged)));
+    if !extracted {
         return Err(format!("Could not extract {}.", rel.asset));
     }
     if fs::metadata(staged.join(BIN)).map(|m| m.len()).unwrap_or(0) == 0 {

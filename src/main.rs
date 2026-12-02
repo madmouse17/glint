@@ -61,6 +61,12 @@ fn main() -> ExitCode {
     if is_env_command(env::args_os().nth(1).as_deref()) {
         #[cfg(feature = "gui")]
         {
+            ui::crash::install();
+            // Debug builds only: lets tests/crash_log.rs prove the hook writes the log.
+            #[cfg(debug_assertions)]
+            if env::var_os("GLINT_TEST_PANIC").is_some() {
+                panic!("GLINT_TEST_PANIC set");
+            }
             let rest: Vec<String> = env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
             return ExitCode::from(ui::env::cli::run(&rest));
         }
@@ -86,6 +92,7 @@ fn main() -> ExitCode {
                 };
             }
             Some(flag) if flag == std::ffi::OsStr::new("--ui") => {
+                ui::crash::install();
                 let start = args.next().map(PathBuf::from);
                 return match ui::run(start) {
                     Ok(()) => ExitCode::SUCCESS,

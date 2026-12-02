@@ -2,6 +2,7 @@ mod ai;
 mod backdrop;
 pub(crate) mod env;
 mod config;
+pub(crate) mod crash;
 mod embed;
 mod hurlpage;
 mod icons;
@@ -158,7 +159,7 @@ pub(crate) fn run(_start: Option<PathBuf>) -> Result<(), String> {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, settings: Settings, warning: Option<String>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, mut settings: Settings, warning: Option<String>) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, &settings);
         let palette = Palette::from_settings(&settings);
@@ -167,6 +168,17 @@ impl App {
         let (mut services, service_warning) = ServiceManager::load();
         let env = env::EnvState::load(&settings);
         let (_, autostart_error) = services.start_autostart();
+        // Remember the crash log as seen; not when the config could not be read (saving would
+        // replace it with defaults).
+        let crashed = crash::unseen(&crash::log_path(&settings), &settings.crash_seen).map(|(text, stamp)| {
+            if warning.is_none() {
+                let (mut disk, _) = Settings::load();
+                disk.crash_seen = stamp.clone();
+                let _ = disk.save();
+                settings.crash_seen = stamp;
+            }
+            text
+        });
         let first_warning = service_warning.or(autostart_error).or(warning);
         update::cleanup_old();
         let mut updater = update::Updater::new(env!("CARGO_PKG_VERSION"), settings.update.clone());
@@ -181,7 +193,11 @@ impl App {
             applied: settings.clone(),
             settings,
             palette,
-            toast: first_warning.or(recovered.map(String::from)).map(|w| (w, 4.0)),
+            toast: match (first_warning.or(recovered.map(String::from)), crashed) {
+                (Some(w), Some(c)) => Some((format!("{w}\n{c}"), 12.0)),
+                (None, Some(c)) => Some((c, 12.0)),
+                (w, None) => w.map(|w| (w, 4.0)),
+            },
             services,
             projects,
             ai,

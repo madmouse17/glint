@@ -38,6 +38,8 @@ pub struct Settings {
     pub env_default_web: String,
     /// `default_db`: database server slug of new projects; empty = Auto.
     pub env_default_db: String,
+    /// `crash_seen`: stamp of the crash log the last launch already reported.
+    pub crash_seen: String,
     /// Self-update preferences (`update_*` keys); the Updater owns the live copy.
     pub update: super::update::UpdateSettings,
 }
@@ -69,6 +71,7 @@ impl Default for Settings {
             env_use: std::collections::BTreeMap::new(),
             env_default_web: String::new(),
             env_default_db: String::new(),
+            crash_seen: String::new(),
             update: Default::default(),
         }
     }
@@ -207,6 +210,7 @@ impl Settings {
                 "env_mysql" => settings.env_mysql = value != "0",
                 "default_web" => settings.env_default_web = value,
                 "default_db" => settings.env_default_db = value,
+                "crash_seen" => settings.crash_seen = value,
                 _ if key.starts_with("active_") && !value.is_empty() => {
                     settings.env_active.insert(key["active_".len()..].to_string(), value);
                 }
@@ -267,6 +271,7 @@ impl Settings {
 ", escape(&self.env_default_web)));
         out.push_str(&format!("default_db	{}
 ", escape(&self.env_default_db)));
+        out.push_str(&format!("crash_seen\t{}\n", escape(&self.crash_seen)));
         for (kind, ver) in &self.env_active {
             out.push_str(&format!("active_{kind}\t{}\n", escape(ver)));
         }
