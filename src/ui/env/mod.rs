@@ -368,20 +368,18 @@ impl EnvState {
         }
     }
 
-    /// One data dir for every DBX version, so connections survive upgrades.
-    pub fn launch_dbx(&self) -> Result<(), String> {
+    /// Command for glint's DBX. One data dir for every DBX version, so connections survive upgrades.
+    pub fn dbx_command(&self) -> Result<Command, String> {
         let exe = self.dbx_exe().ok_or_else(|| String::from("DBX is not installed"))?;
         let data = self.paths.data(Kind::Dbx);
         fs::create_dir_all(&data).map_err(|e| format!("Could not create {}: {e}", data.display()))?;
-        Command::new(&exe)
-            .env("DBX_DATA_DIR", &data)
+        let mut cmd = Command::new(&exe);
+        cmd.env("DBX_DATA_DIR", &data)
             .current_dir(exe.parent().unwrap_or(&self.paths.root))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Could not launch DBX: {e}"))
+            .stderr(std::process::Stdio::null());
+        Ok(cmd)
     }
 
     /// Starts installing the newest known release of `kind` (pinned or cached; no index fetch).
@@ -1647,7 +1645,7 @@ mod tests {
     fn real_dbx_launch() {
         use super::*;
         let env = EnvState::load(&Settings::default());
-        env.launch_dbx().unwrap();
+        env.dbx_command().unwrap().spawn().unwrap();
         std::thread::sleep(Duration::from_secs(12));
         let db = env.paths.data(Kind::Dbx).join("dbx.db");
         println!("DBX data: {} exists={}", db.display(), db.is_file());

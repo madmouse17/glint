@@ -2,6 +2,7 @@ mod ai;
 mod backdrop;
 pub(crate) mod env;
 mod config;
+mod embed;
 mod hurlpage;
 mod icons;
 mod projects;
@@ -10,7 +11,7 @@ mod theme;
 mod update;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, RichText,
@@ -73,7 +74,7 @@ impl Page {
     fn subtitle(self) -> &'static str {
         match self {
             Self::Dashboard => "Stack status, sites and quick actions",
-            Self::Database => "Launches the external DBX desktop application",
+            Self::Database => "The DBX desktop application, hosted inside glint where the OS allows",
             Self::Terminal => "Open a shell in the current workspace",
             Self::Services => "Service definitions, processes and listening ports",
             Self::Ai => "Coding clients and MCP configuration inventory",
@@ -126,6 +127,9 @@ struct App {
     hurl: hurlpage::HurlPage,
     dbx_launched: bool,
     dbx_error: Option<String>,
+    dbx: embed::Dbx,
+    /// The Database page's DBX area this frame (points); `None` on other pages.
+    dbx_slot: Option<egui::Rect>,
     backdrop: backdrop::Backdrop,
     updater: update::Updater,
 }
@@ -178,6 +182,8 @@ impl App {
             hurl: hurlpage::HurlPage::new(),
             dbx_launched: false,
             dbx_error: None,
+            dbx: embed::Dbx::default(),
+            dbx_slot: None,
             backdrop: backdrop::Backdrop::default(),
             updater,
         }
@@ -225,15 +231,18 @@ impl App {
     }
 
     fn open_dbx(&mut self, ctx: &egui::Context) {
-        let result = if self.settings.dbx_path.trim().is_empty() {
-            self.env.launch_dbx()
+        if self.dbx.running() {
+            self.notify(ctx, "DBX is already running");
+            return;
+        }
+        let cmd = if self.settings.dbx_path.trim().is_empty() {
+            self.env.dbx_command()
         } else {
-            match dbx_gui_path(&self.settings.dbx_path, &self.env) {
-                Some(path) => launch_dbx(&path),
-                None => Err(String::from("The DBX executable set in Settings does not exist")),
-            }
+            dbx_gui_path(&self.settings.dbx_path, &self.env)
+                .map(Command::new)
+                .ok_or_else(|| String::from("The DBX executable set in Settings does not exist"))
         };
-        match result {
+        match cmd.and_then(|cmd| self.dbx.launch(cmd)) {
             Ok(()) => {
                 self.dbx_error = None;
                 self.notify(ctx, "DBX launched");
@@ -455,6 +464,17 @@ impl App {
 
     fn body(&mut self, ui: &mut Ui) {
         let p = self.palette;
+        if self.page == Page::Database {
+            // No scroll area: the page is one fixed rect that DBX's window fills.
+            Frame::new()
+                .fill(p.bg)
+                .inner_margin(Margin { left: 22, right: 22, top: 14, bottom: 18 })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    self.database(ui);
+                });
+            return;
+        }
         {
             ScrollArea::vertical()
                 .id_salt("glint-page-scroll")
@@ -567,6 +587,32 @@ impl eframe::App for App {
         ui.painter().vline(side.right(), side.y_range(), p.outline());
         self.toast(ui);
         theme::focus_ring(&ctx, &p);
+        self.tick_dbx(&ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.dbx.shutdown(self.settings.dbx_close_with_glint);
+    }
+}
+
+impl App {
+    /// Places, hides or detaches the DBX window after the page laid out its slot this frame.
+    fn tick_dbx(&mut self, ctx: &egui::Context) {
+        let ppp = ctx.pixels_per_point();
+        let slot = self.dbx_slot.take().filter(|_| self.page == Page::Database).map(|r| {
+            let px = |v: f32| (v * ppp).round() as i32;
+            [px(r.min.x), px(r.min.y), px(r.max.x) - px(r.min.x), px(r.max.y) - px(r.min.y)]
+        });
+        self.dbx.tick(slot, self.settings.dbx_embed);
+        if let Some(note) = self.dbx.note.take() {
+            self.notify(ctx, note.clone());
+            self.dbx_error = Some(note);
+        }
+        if self.dbx.running() {
+            // Polls for DBX's window, its exit, and DBX moving itself inside the page.
+            let starting = self.dbx.state(self.settings.dbx_embed) == embed::State::Starting;
+            ctx.request_repaint_after(std::time::Duration::from_millis(if starting { 200 } else { 500 }));
+        }
     }
 }
 
@@ -877,6 +923,10 @@ impl App {
     fn database(&mut self, ui: &mut Ui) {
         let p = self.palette;
         let path = dbx_gui_path(&self.settings.dbx_path, &self.env);
+        if path.is_some() {
+            self.dbx_host(ui);
+            return;
+        }
         card(ui, &p, |ui| {
             ui.set_width(ui.available_width());
             card_title(ui, "DBX desktop", "Schema browsing and queries open in the external DBX application", &p);
@@ -896,14 +946,6 @@ impl App {
                         None => {
                             badge(ui, "Not found", p.danger_fill, &p);
                         }
-                    }
-                    ui.end_row();
-
-                    setting_label(ui, "Handoff", "This page launches DBX; glint never proxies SQL", &p);
-                    if self.dbx_launched {
-                        badge(ui, "Launch requested", p.success_fill, &p);
-                    } else {
-                        badge(ui, "Not launched yet", p.idle_fill, &p);
                     }
                     ui.end_row();
                 });
@@ -936,13 +978,69 @@ impl App {
                     self.page = Page::Settings;
                 }
             });
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("DBX starts detached; closing glint leaves it running. The executable path is stored in config.conf.")
-                    .color(p.faint)
-                    .size(10.5),
-            );
         });
+    }
+
+    /// A slim toolbar over the rect that DBX's window fills (or a note where it cannot).
+    fn dbx_host(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        let embed = self.settings.dbx_embed;
+        let state = self.dbx.state(embed);
+        let unsupported = embed::unsupported();
+        ui.horizontal(|ui| {
+            let (text, fill) = match state {
+                embed::State::Idle => ("Not running", p.idle_fill),
+                embed::State::Starting => ("Starting", p.warning_fill),
+                embed::State::Embedded => ("Embedded", p.success_fill),
+                embed::State::OwnWindow => ("Own window", p.accent),
+            };
+            ui.label(RichText::new("DBX").color(p.text).font(theme::bold(15.0)));
+            badge(ui, text, fill, &p);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if state == embed::State::Idle {
+                    if primary_button(ui, "Launch DBX", Icon::Database, &p).clicked() {
+                        self.open_dbx(ui.ctx());
+                    }
+                    return;
+                }
+                if ghost_button(ui, "Close DBX", Icon::Close, &p).clicked() {
+                    self.dbx.close();
+                }
+                if ghost_button(ui, "Relaunch", Icon::Refresh, &p).on_hover_text("Stop DBX and start it again").clicked() {
+                    self.dbx.kill();
+                    self.open_dbx(ui.ctx());
+                }
+                if embed && unsupported.is_none() {
+                    if self.dbx.detached() {
+                        if ghost_button(ui, "Reattach", Icon::Download, &p).on_hover_text("Show DBX inside this page").clicked() {
+                            self.dbx.set_detached(false);
+                        }
+                    } else if ghost_button(ui, "Open in own window", Icon::External, &p)
+                        .on_hover_text("Detach DBX from glint")
+                        .clicked()
+                    {
+                        self.dbx.set_detached(true);
+                    }
+                }
+            });
+        });
+        ui.add_space(10.0);
+        let rect = ui.available_rect_before_wrap();
+        ui.allocate_rect(rect, Sense::hover());
+        ui.painter().rect_filled(rect, CornerRadius::same(10), p.card);
+        let note = match state {
+            embed::State::Idle => self.dbx_error.clone().unwrap_or_else(|| String::from("DBX is not running")),
+            embed::State::Starting => String::from("Starting DBX..."),
+            embed::State::Embedded => String::new(),
+            embed::State::OwnWindow if self.dbx.detached() => String::from("DBX is in its own window. Reattach shows it here again."),
+            embed::State::OwnWindow => match unsupported {
+                Some(reason) => format!("{reason}, so DBX opens in its own window beside glint."),
+                None if !embed => String::from("Embedding is off in Settings; DBX runs in its own window."),
+                None => String::from("DBX's window was not found, so it stays in its own window."),
+            },
+        };
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, note, FontId::proportional(13.0), p.muted);
+        self.dbx_slot = Some(rect);
     }
 
     fn terminal(&mut self, ui: &mut Ui) {
@@ -1187,6 +1285,19 @@ impl App {
                             .size(10.0),
                         );
                     });
+                    ui.end_row();
+
+                    setting_label(ui, "Embed", "Show DBX inside the Database page (Windows, Linux X11)", &p);
+                    ui.vertical(|ui| {
+                        ui.checkbox(&mut self.settings.dbx_embed, "Embed DBX inside glint");
+                        if let Some(reason) = embed::unsupported() {
+                            ui.label(RichText::new(format!("{reason}; DBX uses its own window")).color(p.faint).size(10.0));
+                        }
+                    });
+                    ui.end_row();
+
+                    setting_label(ui, "On exit", "Applies to the DBX that glint started", &p);
+                    ui.checkbox(&mut self.settings.dbx_close_with_glint, "Close DBX with glint");
                     ui.end_row();
                 });
             ui.add_space(10.0);
@@ -1461,33 +1572,6 @@ fn dbx_gui_path(configured: &str, env: &env::EnvState) -> Option<PathBuf> {
         return path.is_file().then_some(path);
     }
     env.dbx_exe()
-}
-
-fn launch_dbx(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg("exec \"$1\" >/dev/null 2>&1 &")
-            .arg("glint-dbx")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Could not launch DBX: {e}"))?;
-        child.wait().map_err(|e| format!("Could not launch DBX: {e}"))?;
-    }
-    #[cfg(not(unix))]
-    {
-        Command::new(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Could not launch DBX: {e}"))?;
-    }
-    Ok(())
 }
 
 /// `extra` dirs go in front of PATH, so the terminal finds glint's PHP, Composer and MySQL first.

@@ -11,6 +11,10 @@ pub struct Settings {
     pub font_scale: f32,
     pub start_dir: PathBuf,
     pub dbx_path: String,
+    /// Show DBX inside the Database page where the platform allows it.
+    pub dbx_embed: bool,
+    /// Close the DBX that glint started when glint exits.
+    pub dbx_close_with_glint: bool,
     pub env_root: String,
     pub apache_http: u16,
     pub apache_https: u16,
@@ -42,6 +46,8 @@ impl Default for Settings {
             font_scale: 1.0,
             start_dir: home_dir(),
             dbx_path: String::new(),
+            dbx_embed: true,
+            dbx_close_with_glint: false,
             env_root: String::new(),
             apache_http: 8080,
             apache_https: 8443,
@@ -155,6 +161,8 @@ impl Settings {
                     }
                 }
                 "dbx_path" => settings.dbx_path = value,
+                "dbx_embed" => settings.dbx_embed = value != "0",
+                "dbx_close_with_glint" => settings.dbx_close_with_glint = value != "0",
                 "env_root" => settings.env_root = value,
                 "apache_http" => {
                     if let Ok(n) = value.parse() {
@@ -232,6 +240,8 @@ impl Settings {
         out.push_str(&format!("font_scale\t{}\n", self.font_scale));
         out.push_str(&format!("start_dir\t{}\n", escape(&self.start_dir.to_string_lossy())));
         out.push_str(&format!("dbx_path\t{}\n", escape(&self.dbx_path)));
+        out.push_str(&format!("dbx_embed\t{}\n", u8::from(self.dbx_embed)));
+        out.push_str(&format!("dbx_close_with_glint\t{}\n", u8::from(self.dbx_close_with_glint)));
         out.push_str(&format!("env_root\t{}\n", escape(&self.env_root)));
         out.push_str(&format!("apache_http\t{}\n", self.apache_http));
         out.push_str(&format!("apache_https\t{}\n", self.apache_https));
@@ -390,6 +400,8 @@ mod tests {
         settings.env_autostart = true;
         settings.sidebar_collapsed = true;
         settings.env_mysql = false;
+        settings.dbx_embed = false;
+        settings.dbx_close_with_glint = true;
         settings.env_active.insert(String::from("php"), String::from("8.3.37"));
         settings.update.apply("update_mode", "auto");
         settings.update.skipped = String::from("0.3.0");
@@ -405,6 +417,7 @@ mod tests {
         assert!(parsed.sidebar_collapsed);
         assert_eq!(parsed.update, settings.update);
         assert!(parsed.env_apache && !parsed.env_mysql);
+        assert!(!parsed.dbx_embed && parsed.dbx_close_with_glint);
         assert_eq!(parsed.env_active.get("php").map(String::as_str), Some("8.3.37"));
     }
 
