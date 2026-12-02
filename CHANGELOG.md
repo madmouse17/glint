@@ -2,6 +2,45 @@
 
 All notable changes to glint. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.7.0 - 2026-12-02
+
+### Added
+- **Command line**: `glint env status|start|stop|restart|use|list|install|
+  sites|site add|site rm|doctor`, with `--json` for status, list, sites and
+  doctor. Services started there keep running after the command exits, and
+  an open glint window picks up the changes within 2 seconds. Any other
+  arguments still work like `ls`; `glint ./env` lists a file named `env`.
+- **Default version per engine**: a "Default" picker on each engine and a
+  Defaults card at the top of the Environment page. It shows what a change
+  affects and whether glint's shims are on PATH. New sites can default to
+  Apache, Nginx or FrankenPHP, and new projects to MySQL, MariaDB or
+  PostgreSQL.
+- **PostgreSQL database tools**: create a database with an optional login
+  role, drop, import `.sql`/`.sql.gz`/`.zip` and custom-format dumps,
+  export, snapshots and restore. New project can set up a Laravel app on
+  PostgreSQL.
+- **Cancel** for running database imports, exports and snapshots.
+- **Zig, uv and pnpm** in the catalog. Their caches, uv's Pythons and
+  pnpm's store live in glint's data folder.
+- **Import from Laravel Herd** (Windows and macOS): sites, per-site PHP,
+  HTTPS, php.ini settings, and databases from a running server. Herd's files
+  are only read.
+
+### Fixed
+- Installing MySQL failed: dev.mysql.com now refuses glint's downloads, so
+  they come from cdn.mysql.com.
+- Logs page:
+  - The list of sites scrolls, and sites without logs fold into one line.
+  - An opened stack trace stays open while Follow reloads.
+  - The log view uses the window's height.
+
+### Not yet verified
+- Herd import was tested against a folder built from Herd's documentation,
+  not a real Herd install.
+- `glint env site add`/`site rm` with the real hosts file; the CLI and an
+  open glint window together.
+- Linux and macOS: compile-checked only.
+
 ## 0.6.0 - 2026-12-02
 
 ### Added
