@@ -2,6 +2,37 @@
 
 All notable changes to glint. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.8.0 - 2026-12-02
+
+### Added
+- **MCP server**: `glint env mcp` lets AI agents (Claude Code, Claude
+  Desktop, Cursor) check status, start and stop services, install engines,
+  add and remove sites, read logs with secrets redacted and create
+  databases. The AI & MCP page adds glint to Claude Desktop's config
+  (other servers kept, `.bak` written) and shows the `claude mcp add` line.
+- **Per-project versions**: `php`, `composer`, `node`, `npm`, `python`,
+  `go`, `bun`, `deno`, `zig` and `pnpm` use the version a project asks for
+  in `glint.json`, `.php-version`, `.node-version`, `.nvmrc`,
+  `.python-version`, `.tool-versions` or `herd.yml`, from the current folder
+  upwards. A missing version falls back to the default with one line naming
+  the install command.
+- **`glint.json` and `glint env up|down|init`**: describe a project's
+  versions, web server, host, SSL, database and site processes; `up` sets
+  it all up and can be run again safely, `down` stops the site processes,
+  `init` and "Export glint.json" write the file.
+- **Crash log**: a crash is written to `logs/crash.log`, and the next
+  launch says where.
+- **Builds for Linux (x64, arm64) and macOS (Apple Silicon, Intel)** are
+  attached to each release from now on, and the in-app update finds them.
+- README.
+
+### Fixed
+- An open window no longer starts a second copy of a site process started
+  by `glint env up`, and does not restart one `glint env down` stopped.
+- In-app update on Linux: the zip is extracted with `unzip` when `tar`
+  cannot read it.
+- `glint env install` accepts a version prefix such as `8.3`.
+
 ## 0.7.0 - 2026-12-02
 
 ### Added
