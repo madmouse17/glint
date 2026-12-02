@@ -169,20 +169,25 @@ impl App {
         update::cleanup_old();
         let mut updater = update::Updater::new(env!("CARGO_PKG_VERSION"), settings.update.clone());
         updater.on_launch();
+        let ctx = cc.egui_ctx.clone();
+        embed::set_waker(move || ctx.request_repaint());
+        // A DBX left running by a glint that was killed: show it again instead of starting another.
+        let mut dbx = embed::Dbx::new(env.paths.root.join("run").join("dbx.state"));
+        let recovered = dbx.recover();
         Self {
             page: Page::Dashboard,
             applied: settings.clone(),
             settings,
             palette,
-            toast: first_warning.map(|w| (w, 4.0)),
+            toast: first_warning.or(recovered.map(String::from)).map(|w| (w, 4.0)),
             services,
             projects,
             ai,
             env,
             hurl: hurlpage::HurlPage::new(),
-            dbx_launched: false,
+            dbx_launched: recovered.is_some(),
             dbx_error: None,
-            dbx: embed::Dbx::default(),
+            dbx,
             dbx_slot: None,
             backdrop: backdrop::Backdrop::default(),
             updater,
@@ -243,9 +248,9 @@ impl App {
                 .ok_or_else(|| String::from("The DBX executable set in Settings does not exist"))
         };
         match cmd.and_then(|cmd| self.dbx.launch(cmd)) {
-            Ok(()) => {
+            Ok(message) => {
                 self.dbx_error = None;
-                self.notify(ctx, "DBX launched");
+                self.notify(ctx, message);
             }
             Err(e) => {
                 self.dbx_error = Some(e.clone());
@@ -508,8 +513,10 @@ impl App {
         // While a config file is open in the Environment editor, Ctrl+S saves that file instead.
         let editor = self.page == Page::Environment && self.env.editor_focus();
         let save = !editor && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S));
-        let quit = ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Q));
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::B)) {
+        // The same shortcuts typed while the embedded DBX has the keyboard (Windows hotkeys).
+        let (dbx_sidebar, dbx_quit) = embed::take_hotkeys();
+        let quit = dbx_quit || ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Q));
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::B)) || dbx_sidebar {
             self.toggle_sidebar(ctx);
         }
         if save {
@@ -528,9 +535,16 @@ impl App {
             return;
         }
         let p = self.palette;
+        // Where the embedded DBX window cannot have the toast cut out of it, the toast moves
+        // up to the top bar; the DBX window would cover it at the bottom.
+        let over_dbx = self.page == Page::Database
+            && !embed::cuts_holes()
+            && self.dbx.state(self.settings.dbx_embed) == embed::State::Embedded;
+        let (align, offset) =
+            if over_dbx { (Align2::RIGHT_TOP, Vec2::new(-20.0, 12.0)) } else { (Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -18.0)) };
         egui::Area::new(egui::Id::new("glint-app-toast"))
             .order(egui::Order::Foreground)
-            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -18.0))
+            .anchor(align, offset)
             .show(ui.ctx(), |ui| {
                 p.card_frame()
                     .inner_margin(Margin::symmetric(14, 10))
@@ -599,19 +613,42 @@ impl App {
     /// Places, hides or detaches the DBX window after the page laid out its slot this frame.
     fn tick_dbx(&mut self, ctx: &egui::Context) {
         let ppp = ctx.pixels_per_point();
-        let slot = self.dbx_slot.take().filter(|_| self.page == Page::Database).map(|r| {
+        let px_rect = |r: egui::Rect| {
             let px = |v: f32| (v * ppp).round() as i32;
             [px(r.min.x), px(r.min.y), px(r.max.x) - px(r.min.x), px(r.max.y) - px(r.min.y)]
-        });
-        self.dbx.tick(slot, self.settings.dbx_embed);
+        };
+        let slot = self.dbx_slot.take().filter(|_| self.page == Page::Database);
+        // Toasts, tooltips, menus and modals over the DBX area: cut out of DBX's window so they
+        // stay visible (a child window always paints over its parent). Margin for shadows.
+        let mut holes: Vec<[i32; 4]> = slot
+            .map(|slot| {
+                ctx.memory(|m| {
+                    m.areas()
+                        .visible_layer_ids()
+                        .into_iter()
+                        .filter(|layer| layer.order != egui::Order::Background)
+                        .filter_map(|layer| m.area_rect(layer.id))
+                        .map(|r| r.expand(6.0))
+                        .filter(|r| r.intersects(slot))
+                        .map(px_rect)
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+        holes.sort_unstable();
+        self.dbx.tick(slot.map(px_rect), &holes, self.settings.dbx_embed);
         if let Some(note) = self.dbx.note.take() {
             self.notify(ctx, note.clone());
             self.dbx_error = Some(note);
         }
-        if self.dbx.running() {
+        if self.dbx.state(self.settings.dbx_embed) == embed::State::Orphaned {
+            // Notices when that windowless DBX goes away (quit from its tray icon).
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        } else if self.dbx.running() {
             // Polls for DBX's window, its exit, and DBX moving itself inside the page.
             let starting = self.dbx.state(self.settings.dbx_embed) == embed::State::Starting;
-            ctx.request_repaint_after(std::time::Duration::from_millis(if starting { 200 } else { 500 }));
+            // While starting, DBX's window exists hidden for about a second: grab it before it shows.
+            ctx.request_repaint_after(std::time::Duration::from_millis(if starting { 100 } else { 500 }));
         }
     }
 }
@@ -993,10 +1030,24 @@ impl App {
                 embed::State::Starting => ("Starting", p.warning_fill),
                 embed::State::Embedded => ("Embedded", p.success_fill),
                 embed::State::OwnWindow => ("Own window", p.accent),
+                embed::State::Orphaned => ("No window", p.danger_fill),
             };
             ui.label(RichText::new("DBX").color(p.text).font(theme::bold(15.0)));
             badge(ui, text, fill, &p);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if state == embed::State::Orphaned {
+                    if self.dbx.orphan().is_some_and(|(_, ours)| ours)
+                        && primary_button(ui, "Restart DBX", Icon::Refresh, &p)
+                            .on_hover_text("Stop the DBX left without a window and start it again")
+                            .clicked()
+                    {
+                        match self.dbx.stop_orphan() {
+                            Ok(()) => self.open_dbx(ui.ctx()),
+                            Err(e) => self.notify(ui.ctx(), e),
+                        }
+                    }
+                    return;
+                }
                 if state == embed::State::Idle {
                     if primary_button(ui, "Launch DBX", Icon::Database, &p).clicked() {
                         self.open_dbx(ui.ctx());
@@ -1032,6 +1083,7 @@ impl App {
             embed::State::Idle => self.dbx_error.clone().unwrap_or_else(|| String::from("DBX is not running")),
             embed::State::Starting => String::from("Starting DBX..."),
             embed::State::Embedded => String::new(),
+            embed::State::Orphaned => self.dbx.orphan().map(|(text, _)| text).unwrap_or_default(),
             embed::State::OwnWindow if self.dbx.detached() => String::from("DBX is in its own window. Reattach shows it here again."),
             embed::State::OwnWindow => match unsupported {
                 Some(reason) => format!("{reason}, so DBX opens in its own window beside glint."),
