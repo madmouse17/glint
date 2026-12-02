@@ -1,87 +1,145 @@
-# glint
+<p align="center">
+  <img src="assets/logo-256.png" alt="glint" width="140">
+</p>
 
-glint is a local development stack manager in the spirit of Laragon and FlyEnv: one native
-window (Rust, egui) that downloads web servers, PHP, databases and runtimes into its own
-folder, runs them as services, and serves your projects as `*.test` sites. The same binary
-also works as a small `ls` and as a command line (`glint env`) for the stack.
+<h1 align="center">glint</h1>
 
-Windows x64 is the tested platform. Linux and macOS builds exist and have a platform layer,
-but have had far less testing; expect rough edges there.
+<p align="center">
+  <strong>A fast, native local development stack for PHP, JavaScript and more.</strong><br>
+  Web servers, PHP, databases and runtimes in one small window, with <code>*.test</code> sites,<br>
+  per-project versions, a command line and an MCP server for AI agents.
+</p>
+
+<p align="center">
+  <a href="https://github.com/madmouse17/glint/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/madmouse17/glint?style=flat-square&color=f25c3b&label=release"></a>
+  <a href="https://github.com/madmouse17/glint/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/madmouse17/glint/ci.yml?branch=main&style=flat-square&label=CI"></a>
+  <a href="https://github.com/madmouse17/glint/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/madmouse17/glint/total?style=flat-square&color=2ea44f"></a>
+  <a href="LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue?style=flat-square"></a>
+</p>
+
+<p align="center">
+  <img alt="Windows" src="https://img.shields.io/badge/Windows-x64-0078D6?style=flat-square&logo=windows&logoColor=white">
+  <img alt="Linux" src="https://img.shields.io/badge/Linux-x64%20%7C%20arm64-FCC624?style=flat-square&logo=linux&logoColor=black">
+  <img alt="macOS" src="https://img.shields.io/badge/macOS-Apple%20Silicon%20%7C%20Intel-000000?style=flat-square&logo=apple&logoColor=white">
+  <img alt="Rust" src="https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square&logo=rust&logoColor=black">
+  <img alt="MCP" src="https://img.shields.io/badge/MCP-server-6f42c1?style=flat-square">
+  <a href="https://github.com/madmouse17/glint/commits/main"><img alt="Last commit" src="https://img.shields.io/github/last-commit/madmouse17/glint?style=flat-square"></a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#command-line">Command line</a> ·
+  <a href="#mcp-server">MCP server</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
+
+---
+
+glint is a local development stack manager in the spirit of Laragon and FlyEnv. It is a
+single native binary (Rust and egui, no Electron, no background installer) that downloads
+web servers, PHP, databases and runtimes into its own folder, runs them as supervised
+services, and serves your projects as `*.test` sites. The same binary is also a command
+line for the stack (`glint env`), an MCP server for AI agents, and a small `ls`.
+
+## Highlights
+
+| | |
+|---|---|
+| **Everything in one window** | Apache, Nginx, FrankenPHP, PHP FastCGI pools, MySQL, MariaDB, PostgreSQL, Redis, Memcached, Mailpit and 20+ tools and runtimes, installed on demand. |
+| **Sites that just work** | `name.test` per folder, its own PHP version and web server, HTTPS through mkcert, framework detection for Laravel, CodeIgniter and WordPress. |
+| **Per-project versions** | `php`, `node`, `python` and friends follow `.php-version`, `.nvmrc`, `.tool-versions` or `glint.json` in the folder you are in. |
+| **One command per project** | `glint env up` sets up the site, services, database and workers that `glint.json` describes. |
+| **Built for AI agents** | `glint env mcp` lets Claude Code, Claude Desktop or Cursor check status, start services, read logs and create databases. |
+| **Easy to move in** | Imports sites, PHP settings and databases from Laragon, FlyEnv and Laravel Herd without touching their folders. |
+| **Stays out of the way** | Nothing preinstalled; engines, data and logs live in glint's own folder. System changes (hosts file, PATH, certificate trust) happen only when you approve them. Self-updates with SHA256 verification. |
 
 ## Install
 
-1. Download the zip for your system from
-   [Releases](https://github.com/madmouse17/glint/releases):
-   `glint-<version>-windows-x64.zip`, `linux-x64`, `linux-arm64`, `macos-arm64` or
-   `macos-x64`. Each zip has a `.sha256` next to it.
-2. Unzip it anywhere you can write to (glint updates itself in place). The zip holds
-   `glint` (`glint.exe`), `CHANGELOG.md` and `OFL-Nunito.txt`.
+Download the zip for your system from the
+[latest release](https://github.com/madmouse17/glint/releases/latest) and unzip it anywhere
+you can write to (glint updates itself in place).
 
-- **Windows**: the binary is not code-signed, so SmartScreen may warn on first start
-  ("More info", then "Run anyway").
-- **Linux**: `chmod +x glint` if the executable bit was lost while unzipping.
-- **macOS**: the binary is not signed or notarized. Remove the quarantine flag before the
-  first start: `xattr -d com.apple.quarantine ./glint`.
+| System | Asset |
+|---|---|
+| Windows x64 | `glint-<version>-windows-x64.zip` |
+| Linux x64 / arm64 | `glint-<version>-linux-x64.zip` / `glint-<version>-linux-arm64.zip` |
+| macOS Apple Silicon / Intel | `glint-<version>-macos-arm64.zip` / `glint-<version>-macos-x64.zip` |
 
-## First run
+Each zip has a `.sha256` next to it and holds `glint` (`glint.exe`), `CHANGELOG.md`,
+`LICENSE.txt` and `OFL-Nunito.txt`.
+
+> [!NOTE]
+> The binaries are not code-signed yet.
+> - **Windows:** SmartScreen may warn on first start; choose *More info*, then *Run anyway*.
+> - **macOS:** remove the quarantine flag first: `xattr -d com.apple.quarantine ./glint`.
+> - **Linux:** `chmod +x glint` if the executable bit was lost while unzipping.
+
+### Platform status
+
+| Platform | Status |
+|---|---|
+| Windows x64 | Primary platform, tested end to end. |
+| Linux x64 / arm64 | Built and unit-tested in CI; less real-world testing. The GUI uses X11 (also under XWayland). |
+| macOS Apple Silicon / Intel | Built and unit-tested in CI; less real-world testing. |
+
+## Quick start
 
 ```sh
 glint --ui
 ```
 
-Without `--ui` glint behaves like `ls` (see below), so a shortcut or desktop entry should
-pass `--ui`. Nothing is preinstalled: open **Environment**, pick an engine and a version,
-and glint downloads it. Version lists are read from each project's own index when a
-version picker opens, and cached; an engine can also be installed from a local archive
-(drag and drop or file dialog).
+1. Open **Environment**, pick an engine and a version: glint downloads and verifies it.
+   Version lists come from each project's own index; an engine can also be installed from
+   a local archive.
+2. Open **Sites**, add a folder (or create a new Laravel, CodeIgniter, WordPress or Vite
+   project) and press **Start**.
+3. Visit `http://<folder>.test`.
 
-glint can check GitHub Releases for a newer version (Settings), verify the download's
-SHA256 and replace its own binary.
+Without `--ui` glint behaves like `ls`, so a shortcut or desktop entry should pass `--ui`.
 
-## Engines
+## Features
 
-Services: Apache, Nginx, FrankenPHP, PHP (a FastCGI pool per version), MySQL, MariaDB,
-PostgreSQL, Redis, Memcached, Mailpit.
+### Engines
 
-Tools and runtimes: Composer, mkcert, Node.js, Bun, Deno, Go, Python, Rust (through a rustup
-kept inside glint's folder), Zig, uv, pnpm, Caddy, cloudflared, Adminer, MongoDB,
-RoadRunner, Hurl, DBX, Dart, Flutter, Java JDK (Temurin), Android command-line tools and
-platform-tools.
+| Kind | Engines |
+|---|---|
+| Web servers | Apache, Nginx, FrankenPHP, Caddy |
+| PHP | A FastCGI pool per version, Composer, Xdebug toggle (Windows builds), RoadRunner |
+| Databases | MySQL, MariaDB, PostgreSQL, MongoDB, Redis, Memcached |
+| JavaScript | Node.js, Bun, Deno, pnpm |
+| Other runtimes | Python, uv, Go, Rust (rustup kept inside glint's folder), Zig, Java JDK (Temurin), Dart, Flutter, Android command-line tools and platform-tools |
+| Tools | mkcert, Mailpit, cloudflared, Adminer, Hurl, DBX |
 
-Per engine: active and default version, editable ports, whether it starts with the stack, a
-config editor with backup and validation, and a log tail. Shims for the active versions live
-in one `bin` folder, which a button can add to your user PATH. Not every engine has a build
-for every OS; the Environment page says so.
+Per engine: active and default version, editable ports, start with the stack, a config
+editor with backup and validation, and a log tail. Shims for the active versions live in one
+`bin` folder, which a button can add to your user PATH. Not every engine has a build for
+every OS; the Environment page says so.
 
-Xdebug can be switched on per PHP version (Windows PHP builds).
-
-## Sites
+### Sites
 
 Each site is a folder served as `<name>.test`, with its own PHP version and web server
 (Apache, Nginx or FrankenPHP), optional HTTPS with a mkcert certificate, and an entry in a
-managed block of the hosts file (changing it asks for admin rights). glint detects Laravel,
-CodeIgniter 3/4 and WordPress to pick the document root.
-
-Also on the Sites page:
+managed block of the hosts file (changing it asks for admin rights).
 
 - Reverse-proxy sites that forward `name.test` to a dev server (Vite, Next, Nuxt, Astro,
-  SvelteKit, Bun, Node, Flutter web), including WebSockets/HMR.
+  SvelteKit, Bun, Node, Flutter web), including WebSockets and HMR.
 - New project: Laravel, CodeIgniter 4, WordPress, Vite, empty PHP or a git clone.
 - Site processes (queue workers, schedulers, dev servers) that start and stop with the stack.
-- Mail per site through Mailpit, Laravel Octane helper, and sharing a site through a
+- Mail per site through Mailpit, a Laravel Octane helper, and sharing a site through a
   cloudflared quick tunnel.
+- The **Logs** page reads the Laravel and CodeIgniter logs of every site plus glint's own.
 
-The **Logs** page reads Laravel and CodeIgniter logs of every site plus glint's own.
+### Databases
 
-## Databases
+MySQL and MariaDB start with `root` and no password, listening on 127.0.0.1 only. For MySQL,
+MariaDB and PostgreSQL glint creates and drops databases (with a user or login role),
+imports `.sql`, `.sql.gz` and `.zip` dumps, exports, and takes and restores named
+snapshots. The **Database** page shows the DBX desktop client, embedded in the window on
+Windows and Linux X11 and in its own window elsewhere.
 
-MySQL and MariaDB are set up with `root` and no password by default, listening on
-127.0.0.1 only. For MySQL, MariaDB and PostgreSQL glint can create and drop databases (with
-a user or login role), import `.sql`, `.sql.gz` and `.zip` dumps, export, and take and
-restore named snapshots. The **Database** page shows the DBX desktop client, embedded in the
-window on Windows and Linux X11, in its own window elsewhere.
-
-## Import from Laragon, FlyEnv or Herd
+### Import from Laragon, FlyEnv or Herd
 
 The import wizard reads sites, per-site PHP versions, php.ini settings and databases from
 Laragon, FlyEnv and Laravel Herd (Herd on Windows and macOS), or databases from any running
@@ -100,12 +158,13 @@ glint env site add <folder> [--host h] [--php v] [--web apache|nginx|frankenphp]
 glint env site rm <host>
 glint env doctor [--json]
 glint env up|down|init [<folder>]
+glint env mcp
 glint env --help
 ```
 
 `<engine>` is a slug such as `php`, `mysql`, `redis` or `mailpit`. Services started from
 the command line keep running after it exits, and an open glint window picks up the
-change. Exit codes: 0 ok, 1 error, 2 usage.
+change. Exit codes: `0` ok, `1` error, `2` usage.
 
 ### Per-project versions and `glint.json`
 
@@ -134,21 +193,26 @@ naming the `glint env install` command.
 starts the site processes; running it again changes nothing. It never downloads by itself:
 missing versions are listed with their install commands. `glint env down` stops the
 project's site processes, and `glint env init` writes `glint.json` for an existing site
-(also "Export glint.json" on the Sites page).
+(also *Export glint.json* on the Sites page).
 
-### MCP server
+## MCP server
 
-`glint env mcp` is a Model Context Protocol server on stdin/stdout for AI agents such as
-Claude Code, Claude Desktop or Cursor. Its tools cover status, engines, sites, Doctor,
-start/stop/restart, switching and installing versions, adding and removing sites, reading
-logs and creating databases. To register it with Claude Code:
+`glint env mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server on
+stdin/stdout for AI agents such as Claude Code, Claude Desktop or Cursor.
+
+| Tools | |
+|---|---|
+| Read-only | `status`, `list_engines`, `list_sites`, `doctor`, `tail_log` (secrets redacted) |
+| Changes | `start`, `stop`, `restart`, `use_version`, `install`, `add_site`, `remove_site`, `create_database` |
+
+Register it with Claude Code:
 
 ```sh
 claude mcp add --scope user glint -- /path/to/glint env mcp
 ```
 
 The **AI & MCP** page shows the exact command for your install and can add glint to Claude
-Desktop's config.
+Desktop's config, keeping the other servers and a `.bak` of the file.
 
 ## `ls` mode
 
@@ -164,25 +228,28 @@ Any arguments other than `env` and `--ui` make glint a minimal `ls`:
 
 The data folder can be moved with the `env_root` key in `config.conf`. Inside it: `apps`
 (installed engines), `data` (database files), `conf`, `certs`, `bin` (shims), `logs`,
-`downloads` and `cache` (version lists). If glint panics, the details are appended to `logs/crash.log` there, and
-the next launch shows where to find them.
+`downloads` and `cache` (version lists). If glint crashes, the details are appended to
+`logs/crash.log` there, and the next launch shows where to find them.
 
 ## Building from source
 
-Rust stable:
+Requires Rust stable.
 
 ```sh
-cargo build --release          # target/release/glint
+cargo build --release               # target/release/glint
 cargo test
 cargo build --no-default-features   # the ls part only, no dependencies
 ```
 
 On Linux the GUI's libraries are loaded at run time, so no `-dev` packages should be needed
-to build; the CI installs the usual X11/Wayland/GL ones anyway (see
-`.github/workflows/ci.yml`). The GUI uses X11 (it also runs under XWayland).
+to build; the CI installs the usual X11, Wayland and GL ones anyway (see
+[`ci.yml`](.github/workflows/ci.yml)). Every push is built and tested on Windows, Linux x64
+and arm64, and macOS Apple Silicon and Intel; tagged versions are released by
+[`release.yml`](.github/workflows/release.yml), and every engine download link is checked
+weekly by [`links.yml`](.github/workflows/links.yml).
 
 ## License
 
-glint is free software under the GNU General Public License, version 3 or any later
-version (`GPL-3.0-or-later`, see `LICENSE`). The bundled Nunito font is under the SIL Open Font License
-(`assets/fonts/OFL.txt`, shipped as `OFL-Nunito.txt`).
+glint is free software under the GNU General Public License, version 3 or any later version
+(`GPL-3.0-or-later`); see [`LICENSE`](LICENSE). The bundled Nunito font is under the SIL Open
+Font License ([`assets/fonts/OFL.txt`](assets/fonts/OFL.txt), shipped as `OFL-Nunito.txt`).
