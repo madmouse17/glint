@@ -142,6 +142,8 @@ pub struct SiteProcs {
     held: HashSet<String>,
     /// Started by hand outside the stack: the stack stopping does not stop it.
     manual: HashSet<String>,
+    /// Running from `glint env up` (or a glint that crashed): PID from the pid file, not restarted here.
+    external: HashMap<String, u32>,
     /// Backoff step; one second (tests use less).
     unit: Duration,
     add_host: String,
@@ -161,6 +163,7 @@ impl SiteProcs {
             failed: HashMap::new(),
             held: HashSet::new(),
             manual: HashSet::new(),
+            external: HashMap::new(),
             unit: Duration::from_secs(1),
             add_host: String::new(),
             add_command: String::new(),
@@ -178,6 +181,12 @@ impl SiteProcs {
     }
 
     fn stop(&mut self, key: &str, logs: &Path) {
+        if let Some(pid) = self.external.remove(key) {
+            let _ = fs::remove_file(logs.join(format!("{key}.pid")));
+            osprobe::kill_tree(pid);
+            log_line(&logs.join(format!("{key}.log")), "stopped");
+            return;
+        }
         let Some(mut live) = self.running.remove(key) else { return };
         osprobe::kill_tree(live.pid);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -194,6 +203,9 @@ impl SiteProcs {
         if let Some(live) = self.running.get(key) {
             return (format!("Running · PID {}", live.pid), true);
         }
+        if let Some(pid) = self.external.get(key) {
+            return (format!("Running from the command line · PID {pid}"), true);
+        }
         if let Some(why) = self.failed.get(key) {
             return (format!("Failed · {why}"), false);
         }
@@ -203,6 +215,11 @@ impl SiteProcs {
         }
         (String::from("Stopped"), false)
     }
+}
+
+/// The live PID in `<key>.pid`, if any.
+pub(super) fn live_pid(dir: &Path, key: &str) -> Option<u32> {
+    fs::read_to_string(dir.join(format!("{key}.pid"))).ok()?.trim().parse().ok().filter(|pid| osprobe::pid_alive(*pid))
 }
 
 impl Drop for SiteProcs {
@@ -217,7 +234,7 @@ impl Drop for SiteProcs {
 }
 
 impl EnvState {
-    fn site_proc_spawn(&mut self, def: &ProcDef) -> Result<(), String> {
+    pub(super) fn site_proc_spawn(&mut self, def: &ProcDef) -> Result<(), String> {
         let site = self.sites.iter().find(|s| s.host == def.host).ok_or_else(|| format!("{} is not a site any more", def.host))?;
         let cwd = framework::project_dir(&site.root);
         let dir = pid_dir(&self.paths);
@@ -265,6 +282,12 @@ impl EnvState {
         for (key, status, ran) in crashed {
             let sp = &mut self.site_procs;
             sp.running.remove(&key);
+            // `glint env down` removes the pid file before it stops the process: no restart then.
+            if !logs.join(format!("{key}.pid")).exists() {
+                log_line(&logs.join(format!("{key}.log")), "stopped from the command line");
+                sp.held.insert(key);
+                continue;
+            }
             let _ = fs::remove_file(logs.join(format!("{key}.pid")));
             let recent = sp.restarts.entry(key.clone()).or_default();
             recent.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
@@ -279,7 +302,7 @@ impl EnvState {
             }
         }
         if !web {
-            let auto: Vec<String> = self.site_procs.running.keys().filter(|k| !self.site_procs.manual.contains(*k)).cloned().collect();
+            let auto: Vec<String> = self.site_procs.running.keys().chain(self.site_procs.external.keys()).filter(|k| !self.site_procs.manual.contains(*k)).cloned().collect();
             for key in auto {
                 self.site_procs.stop(&key, &logs);
             }
@@ -292,12 +315,16 @@ impl EnvState {
         for def in &defs {
             let key = def.key();
             let sp = &self.site_procs;
-            if sp.running.contains_key(&key) || sp.failed.contains_key(&key) {
+            if sp.running.contains_key(&key) || sp.failed.contains_key(&key) || sp.external.contains_key(&key) {
                 continue;
             }
             let due = sp.pending.get(&key).is_some_and(|at| *at <= now);
             let auto = web && def.with_site && !sp.held.contains(&key) && !sp.pending.contains_key(&key);
             if due || auto {
+                if let Some(pid) = live_pid(&logs, &key) {
+                    self.site_procs.external.insert(key, pid);
+                    continue;
+                }
                 self.site_procs.pending.remove(&key);
                 if let Err(e) = self.site_proc_spawn(def) {
                     self.site_procs.failed.insert(key, e);
@@ -306,6 +333,19 @@ impl EnvState {
         }
         if !self.site_procs.running.is_empty() || !self.site_procs.pending.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    /// Every few seconds: forgets external processes that ended; one stopped by `glint env down` stays down.
+    pub(super) fn site_procs_sync(&mut self) {
+        let logs = pid_dir(&self.paths);
+        let sp = &mut self.site_procs;
+        let gone: Vec<String> = sp.external.iter().filter(|(_, pid)| !osprobe::pid_alive(**pid)).map(|(k, _)| k.clone()).collect();
+        for key in gone {
+            sp.external.remove(&key);
+            if !logs.join(format!("{key}.pid")).exists() {
+                sp.held.insert(key);
+            }
         }
     }
 
@@ -500,6 +540,47 @@ mod tests {
     /// A `php -r` loop on a scratch stack: starts with the site in the project folder with
     /// the site's PHP, comes back within 5 s after its PHP is killed, stops with the stack and
     /// leaves no process behind. A command that keeps exiting is marked failed after 5 restarts.
+    /// A process `glint env up` started is adopted, not doubled; `glint env down` stops it for good.
+    #[test]
+    #[ignore]
+    fn real_cli_started_process() {
+        use super::super::scratch;
+        use super::super::sites::{Site, Web};
+        let (mut env, _) = scratch::env("procs-ext", &[], &[]);
+        let app = scratch::root("procs-ext").join("app");
+        fs::create_dir_all(&app).unwrap();
+        env.sites = vec![Site { host: String::from("ext.test"), root: app, php: String::new(), ssl: false, web: Web::Apache, proxy: None, worker: false }];
+        let wait = if cfg!(windows) { "ping -n 60 127.0.0.1 >NUL" } else { "sleep 60" };
+        let def = ProcDef { host: String::from("ext.test"), command: String::from(wait), with_site: true };
+        let (key, dir, ctx) = (def.key(), pid_dir(&env.paths), egui::Context::default());
+        fs::create_dir_all(&dir).unwrap();
+        env.site_procs.defs = vec![def.clone()];
+        let mut cli = shell(wait).spawn().unwrap();
+        fs::write(dir.join(format!("{key}.pid")), cli.id().to_string()).unwrap();
+        env.site_procs.manual.insert(key.clone());
+        env.site_procs.pending.insert(key.clone(), Instant::now());
+        env.site_procs_tick(&ctx);
+        assert_eq!(env.site_procs.external.get(&key), Some(&cli.id()), "adopted");
+        assert!(env.site_procs.running.is_empty(), "not started twice");
+        assert!(env.site_procs.status(&key).0.starts_with("Running from the command line"));
+        fs::remove_file(dir.join(format!("{key}.pid"))).unwrap();
+        osprobe::kill_tree(cli.id());
+        let _ = cli.wait();
+        env.site_procs_sync();
+        assert!(env.site_procs.external.is_empty() && env.site_procs.held.contains(&key), "down keeps it down");
+        env.site_proc_start(&def);
+        let pid = env.site_procs.pid(&key).expect("started by the window");
+        fs::remove_file(dir.join(format!("{key}.pid"))).unwrap();
+        osprobe::kill_tree(pid);
+        scratch::wait(&mut env, "reaped", 10, |e| !e.site_procs.running.contains_key(&key));
+        for _ in 0..5 {
+            env.site_procs_tick(&ctx);
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        assert!(!env.site_procs.running.contains_key(&key) && !env.site_procs.pending.contains_key(&key), "no restart after down");
+        println!("adopted PID {}, stopped from the command line twice without a restart", cli.id());
+    }
+
     #[test]
     #[ignore]
     fn real_site_process() {

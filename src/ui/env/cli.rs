@@ -66,6 +66,9 @@ pub fn run(args: &[String]) -> u8 {
         eprint!("{}", help(None));
         return 2;
     }
+    if let Some(code) = super::project::run(args) {
+        return code;
+    }
     let cmd = match parse(args) {
         Ok(Cmd::Help(topic)) => {
             print!("{}", help(topic));
@@ -121,7 +124,7 @@ fn help(topic: Option<&str>) -> String {
     if topic.is_none() {
         out.push_str("Usage: glint env <command> [options]\nManage the glint stack without the window.\n\n");
     }
-    for (name, usage, about) in COMMANDS {
+    for &(name, usage, about) in COMMANDS.iter().chain(&super::project::COMMANDS) {
         if topic.is_none_or(|t| name == t || name.starts_with(&format!("{t} "))) {
             out.push_str(&format!("  glint env {usage}\n      {about}\n"));
         }
@@ -254,30 +257,9 @@ pub(super) fn exec(env: &mut EnvState, settings: &mut Settings, cmd: Cmd, progre
         Cmd::Sites { json } => show(json, Value::Array(site_list(env)), print_sites),
         Cmd::SiteAdd { folder, host, php, web, ssl } => {
             let web = web.map(|w| Web::ALL.into_iter().find(|x| x.slug() == w).ok_or(format!("unknown web server '{w}' (apache, nginx, frankenphp)"))).transpose()?;
-            if let Some(php) = php.as_ref().filter(|v| !env.versions(Kind::Php).contains(v)) {
-                return Err(format!("PHP {php} is not installed (installed: {})", list_or_none(&env.versions(Kind::Php))));
-            }
-            if ssl && !env.mkcert_ready() {
-                eprintln!("glint env: mkcert is not installed; the site is added without HTTPS");
-            }
-            let folder = std::path::absolute(&folder).map_err(|e| format!("{folder}: {e}"))?.display().to_string();
-            env.begin_add_site();
-            if let Some(form) = env.form.as_mut() {
-                form.root = folder;
-                form.fw.sync(&form.root);
-                form.proxy.sync(&form.root, form.fw.detected, true);
-                form.host = host.unwrap_or_else(|| super::default_host(&form.root));
-                form.php = php.unwrap_or(std::mem::take(&mut form.php));
-                form.web = web.unwrap_or(form.web);
-                form.ssl = ssl;
-            }
-            env.save_form();
-            if let Some(form) = env.form.take() {
-                return Err(form.error.unwrap_or_else(|| String::from("the site was not saved")));
-            }
-            env.last_error.take().map_or(Ok(()), Err)?;
-            let site = env.sites.last().map(|s| (s.host.clone(), s.root.display().to_string())).unwrap_or_default();
-            Out::Text(format!("{} -> {}", site.0, site.1))
+            site_form(env, &folder, host, php, web, ssl)?;
+            let (host, root) = save_site(env)?;
+            Out::Text(format!("{host} -> {root}"))
         }
         Cmd::SiteRm(host) => {
             if let Some(error) = &env.sites_error {
@@ -297,6 +279,40 @@ pub(super) fn exec(env: &mut EnvState, settings: &mut Settings, cmd: Cmd, progre
             show(json, Value::Array(checks), print_doctor)
         }
     })
+}
+
+/// The site form filled as `site add` does; `save_site` saves it (`glint env up` sets more first).
+pub(super) fn site_form(env: &mut EnvState, folder: &str, host: Option<String>, php: Option<String>, web: Option<Web>, ssl: bool) -> Result<(), String> {
+    if let Some(php) = php.as_ref().filter(|v| !env.versions(Kind::Php).contains(v)) {
+        return Err(format!("PHP {php} is not installed (installed: {})", list_or_none(&env.versions(Kind::Php))));
+    }
+    if ssl && !env.mkcert_ready() {
+        eprintln!("glint env: mkcert is not installed; the site is added without HTTPS");
+    }
+    let folder = std::path::absolute(folder).map_err(|e| format!("{folder}: {e}"))?.display().to_string();
+    env.begin_add_site();
+    if let Some(form) = env.form.as_mut() {
+        form.root = folder;
+        form.fw.sync(&form.root);
+        form.proxy.sync(&form.root, form.fw.detected, true);
+        form.host = host.unwrap_or_else(|| super::default_host(&form.root));
+        form.php = php.unwrap_or(std::mem::take(&mut form.php));
+        form.web = web.unwrap_or(form.web);
+        form.ssl = ssl;
+    }
+    Ok(())
+}
+
+/// Saves the open site form; (host, document root) of the saved site.
+pub(super) fn save_site(env: &mut EnvState) -> Result<(String, String), String> {
+    let host = env.form.as_ref().map(|f| f.host.trim().to_ascii_lowercase()).unwrap_or_default();
+    env.save_form();
+    if let Some(form) = env.form.take() {
+        return Err(form.error.unwrap_or_else(|| String::from("the site was not saved")));
+    }
+    env.last_error.take().map_or(Ok(()), Err)?;
+    let site = env.sites.iter().find(|s| s.host == host).ok_or("the site was not saved")?;
+    Ok((site.host.clone(), site.root.display().to_string()))
 }
 
 fn list_or_none(list: &[String]) -> String {
@@ -328,7 +344,7 @@ fn start(env: &mut EnvState, engine: Option<&str>) -> Result<String, String> {
 }
 
 /// A first start that initializes a data dir (PostgreSQL `initdb`) runs on a worker.
-fn wait_init(env: &mut EnvState) -> Result<(), String> {
+pub(super) fn wait_init(env: &mut EnvState) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(300);
     while env.init_job.is_some() {
         if Instant::now() > deadline {
@@ -354,9 +370,13 @@ fn stop(env: &mut EnvState, engine: Option<&str>) -> Result<String, String> {
     }
 }
 
-fn install(env: &mut EnvState, kind: Kind, ver: &str, progress: &mut dyn FnMut(String)) -> Result<String, String> {
+pub(super) fn install(env: &mut EnvState, kind: Kind, ver: &str, progress: &mut dyn FnMut(String)) -> Result<String, String> {
     let label = kind.label();
-    let pick = |env: &EnvState| env.releases.iter().find(|r| r.kind == kind && (ver == "latest" || r.version == ver)).cloned();
+    // Newest first: `8.3` is the newest 8.3.x, as in glint.json and the version files.
+    let pick = |env: &EnvState| {
+        let exact = env.releases.iter().find(|r| r.kind == kind && r.version == ver);
+        exact.or_else(|| env.releases.iter().find(|r| r.kind == kind && (ver == "latest" || r.version.starts_with(&format!("{ver}."))))).cloned()
+    };
     let rel = match pick(env) {
         Some(rel) => rel,
         None => {
@@ -548,7 +568,7 @@ fn print_doctor(v: &Value) {
 /// Windows children inherit every inheritable handle: without this a service started here
 /// would hold the caller's stdout pipe open, and `$(glint env start)` would never return.
 #[cfg(windows)]
-fn private_std_handles() {
+pub(super) fn private_std_handles() {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetStdHandle(which: u32) -> isize;
@@ -568,7 +588,7 @@ fn private_std_handles() {
 
 /// Unix: the child's stdio is the log file, and std closes every other fd on exec.
 #[cfg(not(windows))]
-fn private_std_handles() {}
+pub(super) fn private_std_handles() {}
 
 // ---- the window's side --------------------------------------------------------------------
 
@@ -594,6 +614,7 @@ impl EnvState {
         if self.instance.other.is_none() {
             self.sup.adopt(&self.paths.logs());
         }
+        self.site_procs_sync();
         let (conf, sites_file) = stamps();
         if conf != self.ext_stamp.0 {
             self.ext_stamp.0 = conf;

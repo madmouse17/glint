@@ -60,26 +60,33 @@ pub fn targets(active: impl Fn(Kind) -> Option<PathBuf>, windows: bool) -> Vec<T
     out
 }
 
-/// Shim file names and contents: `.cmd` files on Windows, `sh` scripts elsewhere.
-pub fn shim_files(targets: &[Target], windows: bool) -> Vec<(String, String)> {
+/// Shim file names and contents: `.cmd` files on Windows, `sh` scripts elsewhere. With
+/// `glint`, version-aware engines run `glint env exec <name> --`, which picks the version the
+/// folder asks for and sets the variables itself.
+pub fn shim_files(targets: &[Target], windows: bool, glint: Option<&Path>) -> Vec<(String, String)> {
     targets
         .iter()
         .map(|t| {
             let quote = |p: &Path| if windows { format!("\"{}\"", p.display()) } else { profile::dq(&p.to_string_lossy()) };
-            let mut words: Vec<String> = t.argv.iter().map(|p| quote(p)).collect();
-            words.extend(t.args.iter().map(|a| a.to_string()));
-            let line = words.join(" ");
+            let (line, env) = match glint.filter(|_| super::project::dir_aware(t.owner)) {
+                Some(glint) => (format!("{} env exec {} --", quote(glint), t.name), &[][..]),
+                None => {
+                    let mut words: Vec<String> = t.argv.iter().map(|p| quote(p)).collect();
+                    words.extend(t.args.iter().map(|a| a.to_string()));
+                    (words.join(" "), &t.env[..])
+                }
+            };
             if windows {
-                let text = if t.env.is_empty() {
+                let text = if env.is_empty() {
                     format!("@{line} %*\r\n")
                 } else {
                     // `setlocal` keeps the variables out of the calling console.
-                    let sets: String = t.env.iter().map(|(k, v)| format!("set \"{k}={}\"\r\n", v.display())).collect();
+                    let sets: String = env.iter().map(|(k, v)| format!("set \"{k}={}\"\r\n", v.display())).collect();
                     format!("@echo off\r\nsetlocal\r\n{sets}{line} %*\r\n")
                 };
                 (format!("{}.cmd", t.name), text)
             } else {
-                let sets: String = t.env.iter().map(|(k, v)| format!("export {k}={}\n", quote(v))).collect();
+                let sets: String = env.iter().map(|(k, v)| format!("export {k}={}\n", quote(v))).collect();
                 (t.name.to_string(), format!("#!/bin/sh\n{sets}exec {line} \"$@\"\n"))
             }
         })
@@ -87,9 +94,9 @@ pub fn shim_files(targets: &[Target], windows: bool) -> Vec<(String, String)> {
 }
 
 /// Rewrites `dir`, removing shims whose kind is no longer installed.
-pub fn write(dir: &Path, targets: &[Target]) -> Result<(), String> {
+pub fn write(dir: &Path, targets: &[Target], glint: Option<&Path>) -> Result<(), String> {
     let windows = cfg!(windows);
-    let files = shim_files(targets, windows);
+    let files = shim_files(targets, windows, glint);
     fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
     for name in ENGINES.iter().flat_map(|e| e.shims.iter().map(|s| s.name)) {
         let file = if windows { format!("{name}.cmd") } else { name.to_string() };
@@ -423,7 +430,7 @@ mod tests {
             Kind::Redis => Some(PathBuf::from(r"C:\g\apps\redis-8.12.0")),
             _ => None,
         };
-        let files = shim_files(&targets(active, true), true);
+        let files = shim_files(&targets(active, true), true, None);
         let get = |n: &str| files.iter().find(|(f, _)| f == n).map(|(_, c)| c.as_str());
         assert_eq!(get("php.cmd"), Some("@\"C:\\Users\\A B\\glint\\apps\\php-8.4.1\\php.exe\" %*\r\n"));
         assert_eq!(
@@ -456,7 +463,7 @@ mod tests {
         let dart: Vec<&Target> = list.iter().filter(|t| t.name == "dart").collect();
         assert_eq!(dart.len(), 1);
         assert_eq!(dart[0].owner, Kind::Dart, "the standalone SDK owns `dart`");
-        let files = shim_files(&list, true);
+        let files = shim_files(&list, true, None);
         let get = |n: &str| files.iter().find(|(f, _)| f == n).map(|(_, c)| c.as_str()).unwrap();
         assert_eq!(
             get("java.cmd"),
@@ -475,14 +482,36 @@ mod tests {
     #[test]
     fn shims_unix() {
         let active = |kind: Kind| (kind == Kind::Php).then(|| PathBuf::from("/opt/g/php"));
-        let files = shim_files(&targets(active, false), false);
+        let files = shim_files(&targets(active, false), false, None);
         assert_eq!(files[0].0, "php");
         assert!(files[0].1.starts_with("#!/bin/sh\n"));
         // The joined separator is the host's, so only the shared prefix is compared.
         assert!(files[0].1.contains("exec \"/opt/g/php") && files[0].1.ends_with("php\" \"$@\"\n"), "{}", files[0].1);
         let odd = |kind: Kind| (kind == Kind::Php).then(|| PathBuf::from("/home/a \"b\"/$x/php"));
-        let files = shim_files(&targets(odd, false), false);
+        let files = shim_files(&targets(odd, false), false, None);
         assert!(files[0].1.contains(r#"exec "/home/a \"b\"/\$x/php"#), "{}", files[0].1);
+    }
+
+    /// Version-aware engines go through `glint env exec`; the others stay direct.
+    #[test]
+    fn shims_through_glint() {
+        let active = |kind: Kind| match kind {
+            Kind::Php => Some(PathBuf::from(r"C:\g\apps\php-8.4.1")),
+            Kind::Composer => Some(PathBuf::from(r"C:\g\apps\composer")),
+            Kind::Go => Some(PathBuf::from(r"C:\g\apps\go-1.25.0")),
+            Kind::Mysql => Some(PathBuf::from(r"C:\g\apps\mysql-8.4.3")),
+            _ => None,
+        };
+        let glint = Path::new(r"C:\Program Files\glint\glint.exe");
+        let files = shim_files(&targets(active, true), true, Some(glint));
+        let get = |n: &str| files.iter().find(|(f, _)| f == n).map(|(_, c)| c.as_str()).unwrap();
+        assert_eq!(get("php.cmd"), "@\"C:\\Program Files\\glint\\glint.exe\" env exec php -- %*\r\n");
+        assert_eq!(get("composer.cmd"), "@\"C:\\Program Files\\glint\\glint.exe\" env exec composer -- %*\r\n");
+        assert_eq!(get("go.cmd"), "@\"C:\\Program Files\\glint\\glint.exe\" env exec go -- %*\r\n", "GOROOT is set by glint, not the shim");
+        assert!(get("mysql.cmd").contains(r"mysql-8.4.3\bin\mysql.exe"));
+        let unix = |kind: Kind| (kind == Kind::Node).then(|| PathBuf::from("/opt/g/node"));
+        let files = shim_files(&targets(unix, false), false, Some(Path::new("/opt/glint $x/glint")));
+        assert_eq!(files[0], (String::from("node"), String::from("#!/bin/sh\nexec \"/opt/glint \\$x/glint\" env exec node -- \"$@\"\n")));
     }
 
     #[test]

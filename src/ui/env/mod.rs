@@ -23,6 +23,7 @@ mod paths;
 mod phpini;
 pub(crate) mod platform;
 mod procs;
+mod project;
 mod rust;
 #[cfg(test)]
 mod scratch;
@@ -194,6 +195,7 @@ enum SiteAction {
     Delete(usize),
     Open(usize),
     Terminal(usize),
+    Export(usize),
 }
 
 enum FormAction {
@@ -1023,7 +1025,9 @@ impl EnvState {
         let mut targets = shims::targets(active, cfg!(windows));
         // Not every version ships every tool (Node 25+ has no corepack).
         targets.retain(|t| t.argv.iter().all(|path| path.is_file()));
-        shims::write(&self.shim_dir(), &targets)
+        // A unit test binary is not glint: its shims run the engines directly.
+        let glint = if cfg!(test) { None } else { platform::self_exe().ok() };
+        shims::write(&self.shim_dir(), &targets, glint.as_deref())
     }
 
     /// Reads (or, on an explicit click, changes) whether the shim dir is on the user PATH.
@@ -1052,6 +1056,22 @@ impl EnvState {
                         });
                     });
                 });
+            ui.add_space(10.0);
+        }
+    }
+
+    fn show_notice(&mut self, ui: &mut Ui, p: &Palette) {
+        if let Some(notice) = self.notice.clone() {
+            p.banner(p.success_fill).show_glass(ui, p, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(notice).color(p.text).size(11.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ghost_button(ui, "Dismiss", Icon::Close, p).clicked() {
+                            self.notice = None;
+                        }
+                    });
+                });
+            });
             ui.add_space(10.0);
         }
     }
@@ -1214,6 +1234,8 @@ impl EnvState {
             ui.add_space(8.0);
         }
 
+        self.show_error(ui, &p);
+        self.show_notice(ui, &p);
         let mut action = None;
         let mut tool = None;
         let running = self.stack_running();
@@ -1269,6 +1291,12 @@ impl EnvState {
                         }
                         if ghost_button(ui, "Terminal", Icon::Terminal, &p).clicked() {
                             action = Some(SiteAction::Terminal(idx));
+                        }
+                        if ghost_button(ui, "Export glint.json", Icon::Download, &p)
+                            .on_hover_text("Write this site's versions, server and processes to glint.json in the project folder (glint env up reads it)")
+                            .clicked()
+                        {
+                            action = Some(SiteAction::Export(idx));
                         }
                         if ghost_button(ui, "Share", Icon::Globe, &p).clicked() {
                             tool = Some(sitetools::ToolAction::Toggle(site.host.clone(), sitetools::Tool::Share));
@@ -1573,6 +1601,10 @@ impl EnvState {
                     let _ = open_path(&PathBuf::from(format!("http://{}/", self.site_http(site))));
                 }
             }
+            Some(SiteAction::Export(idx)) => match project::export(self, idx) {
+                Ok(path) => self.notice = Some(format!("Wrote {}", path.display())),
+                Err(e) => self.last_error = Some(e),
+            },
             None => {}
         }
 
@@ -2742,7 +2774,7 @@ mod tests {
         let active = |k: Kind| dests.iter().find(|(kind, _)| *kind == k).map(|(_, d)| d.clone());
         let mut targets = shims::targets(active, cfg!(windows));
         targets.retain(|t| t.argv.iter().all(|path| path.is_file()));
-        shims::write(&root.join("bin"), &targets).unwrap();
+        shims::write(&root.join("bin"), &targets, None).unwrap();
         for (kind, args) in checks {
             let Some(shim) = engines::get(kind).shims.first().filter(|_| !args.is_empty() && active(kind).is_some()) else { continue };
             let file = root.join("bin").join(format!("{}.cmd", shim.name));

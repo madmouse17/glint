@@ -13,6 +13,12 @@ fn main() {
     if !windows_msvc {
         return;
     }
+    // The window's DLLs load on first use: `glint env exec` (every php/node shim call) and
+    // `ls` never touch them, and loading them up front costs ~60 ms per start.
+    for dll in ["opengl32", "uiautomationcore", "oleaut32", "ole32", "combase", "shell32", "imm32", "uxtheme", "dwmapi", "gdi32", "user32"] {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll");
+    }
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
     let Some(rc) = find_rc() else { return };
     let Some(out) = env::var_os("OUT_DIR").map(|d| PathBuf::from(d).join("glint.res")) else { return };
     let built = Command::new(rc)

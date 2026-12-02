@@ -236,19 +236,7 @@ impl EnvState {
         }
         self.file_form_card(ui, &p);
         self.show_error(ui, &p);
-        if let Some(notice) = self.notice.clone() {
-            p.banner(p.success_fill).show_glass(ui, &p, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(notice).color(p.text).size(11.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ghost_button(ui, "Dismiss", Icon::Close, &p).clicked() {
-                            self.notice = None;
-                        }
-                    });
-                });
-            });
-            ui.add_space(10.0);
-        }
+        self.show_notice(ui, &p);
 
         if let Some((rel, _)) = &self.size_rx {
             muted(ui, &p, format!("reading the download size of {} {}…", rel.kind.label(), rel.version));
