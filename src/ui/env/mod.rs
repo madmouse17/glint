@@ -27,6 +27,7 @@ mod sites;
 pub mod ssl;
 mod svc;
 mod wizard;
+mod xdebug;
 
 use std::collections::BTreeMap;
 use std::fs;

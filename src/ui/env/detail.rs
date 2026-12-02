@@ -14,7 +14,7 @@ use super::super::{action_button, badge, card, ghost_button, open_path};
 use super::engines::{self, Run};
 use super::paths::{EnvPaths, Kind};
 use super::platform::run_hidden;
-use super::{apache, frankenphp, mysql, nginx, phpini, EnvState};
+use super::{apache, frankenphp, mysql, nginx, phpini, xdebug, EnvState};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Role {
@@ -27,6 +27,8 @@ pub enum Role {
     Extensions,
     /// The extensions an embedded PHP (FrankenPHP) loads, read-only; the path is the install dir.
     Loaded,
+    /// The Xdebug switch and IDE hints of a PHP version; the path is its php.ini.
+    Xdebug,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,7 +65,8 @@ pub fn files_for(kind: Kind, ver: &str, paths: &EnvPaths, hosts: &[String]) -> V
             let php = Some(Restart::Php(ver.to_string()));
             let mut out = vec![
                 spec("php.ini", ini.clone(), Role::Config, php.clone()),
-                spec("Extensions", ini, Role::Extensions, php),
+                spec("Extensions", ini.clone(), Role::Extensions, php),
+                spec("Xdebug", ini, Role::Xdebug, None),
             ];
             if cfg!(windows) {
                 out.extend((0..4).map(|i| spec(format!("php-cgi pool {i} log"), logs.join(format!("php-{ver}-{i}.log")), Role::Log, None)));
@@ -248,6 +251,7 @@ pub(super) struct Detail {
     log_text: String,
     log_at: f64,
     leave: Option<Leave>,
+    xdebug: xdebug::Panel,
 }
 
 impl Detail {
@@ -272,6 +276,7 @@ impl Detail {
             log_text: String::new(),
             log_at: 0.0,
             leave: None,
+            xdebug: xdebug::Panel::default(),
         };
         if !d.files.is_empty() {
             d.select(0);
@@ -527,7 +532,7 @@ impl EnvState {
                         let tag = match f.role {
                             Role::Generated => " (generated)",
                             Role::Log => " (log)",
-                            Role::Config | Role::Extensions | Role::Loaded => "",
+                            Role::Config | Role::Extensions | Role::Loaded | Role::Xdebug => "",
                         };
                         let text = RichText::new(format!("{}{tag}", f.label)).size(11.0).color(match f.role {
                             Role::Log => p.muted,
@@ -566,7 +571,7 @@ impl EnvState {
         ui.label(RichText::new(file.path.display().to_string()).color(p.muted).size(10.5));
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if !matches!(file.role, Role::Extensions | Role::Loaded) {
+            if !matches!(file.role, Role::Extensions | Role::Loaded | Role::Xdebug) {
                 if ghost_button(ui, "Open in external editor", Icon::External, p).clicked() {
                     if let Err(e) = open_path(&file.path) {
                         self.last_error = Some(e);
@@ -618,6 +623,10 @@ impl EnvState {
                 self.extensions_list(ui, p, &file.path, &ver);
             }
             Role::Config => self.config_editor(ui, p, d, &file, save),
+            Role::Xdebug => {
+                let ver = d.ver.clone();
+                self.xdebug_panel(ui, p, &ver, &mut d.xdebug);
+            }
             Role::Loaded => {
                 let php = frankenphp::embedded_php(&file.path, &self.paths).unwrap_or_else(|| String::from("?"));
                 ui.label(
