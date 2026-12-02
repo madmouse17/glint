@@ -235,25 +235,43 @@ impl App {
         }
     }
 
-    fn sidebar(&mut self, ui: &mut Ui) {
+    /// Collapse or expand the sidebar (Ctrl+B / Cmd+B) and remember the choice.
+    fn toggle_sidebar(&mut self, ctx: &egui::Context) {
+        let collapsed = !self.settings.sidebar_collapsed;
+        self.settings.sidebar_collapsed = collapsed;
+        self.applied.sidebar_collapsed = collapsed;
+        let (mut disk, _) = Settings::load();
+        disk.sidebar_collapsed = collapsed;
+        if let Err(e) = disk.save() {
+            self.notify(ctx, e);
+        }
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui, width: f32, compact: bool) {
         let p = self.palette;
+        let pad: i8 = if compact { 10 } else { 14 };
         Frame::new()
             .fill(p.sidebar)
-            .inner_margin(Margin { left: 14, right: 14, top: 14, bottom: 12 })
+            .inner_margin(Margin { left: pad, right: pad, top: 14, bottom: 12 })
             .show(ui, |ui| {
-                ui.set_width(280.0 - 28.0);
+                ui.set_width(width - 2.0 * pad as f32);
                 ui.set_height(ui.available_height());
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
 
-                ui.horizontal(|ui| {
-                    let (logo, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                    theme::mascot(ui.painter(), logo.center(), 44.0, p.ink);
-                    ui.add_space(4.0);
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("glint").color(p.text).font(theme::bold(21.0)));
-                        ui.label(RichText::new("local dev stack").color(p.muted).size(11.0));
+                if compact {
+                    let (logo, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
+                    theme::mascot(ui.painter(), logo.center(), 36.0, p.ink);
+                } else {
+                    ui.horizontal(|ui| {
+                        let (logo, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                        theme::mascot(ui.painter(), logo.center(), 44.0, p.ink);
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("glint").color(p.text).font(theme::bold(21.0)));
+                            ui.label(RichText::new("local dev stack").color(p.muted).size(11.0));
+                        });
                     });
-                });
+                }
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(4.0);
@@ -262,12 +280,19 @@ impl App {
                 for page in Page::ALL {
                     if page.group() != last_group {
                         last_group = page.group();
-                        ui.add_space(if page == Page::Dashboard { 2.0 } else { 8.0 });
-                        ui.horizontal(|ui| {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(page.group()).color(p.muted).font(theme::bold(10.0)));
-                        });
-                        ui.add_space(1.0);
+                        if compact {
+                            ui.add_space(if page == Page::Dashboard { 2.0 } else { 6.0 });
+                            if page != Page::Dashboard {
+                                ui.separator();
+                            }
+                        } else {
+                            ui.add_space(if page == Page::Dashboard { 2.0 } else { 8.0 });
+                            ui.horizontal(|ui| {
+                                ui.add_space(8.0);
+                                ui.label(RichText::new(page.group()).color(p.muted).font(theme::bold(10.0)));
+                            });
+                            ui.add_space(1.0);
+                        }
                     }
                     let active = self.page == page;
                     let (slot, response) = ui.allocate_exact_size(
@@ -283,18 +308,19 @@ impl App {
                         rect = theme::block(ui.painter(), rect, 12, p.card, &p, true, pressed);
                     }
                     let fg = if active { p.on_accent } else { p.text };
-                    let icon_rect = egui::Rect::from_center_size(
-                        egui::pos2(rect.left() + 20.0, rect.center().y),
-                        Vec2::splat(16.0),
-                    );
+                    let icon_x = if compact { rect.center().x } else { rect.left() + 20.0 };
+                    let icon_rect = egui::Rect::from_center_size(egui::pos2(icon_x, rect.center().y), Vec2::splat(16.0));
                     icons::paint(ui.painter(), icon_rect, page.icon(), fg, 1.8);
-                    ui.painter().text(
-                        egui::pos2(rect.left() + 38.0, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        page.label(),
-                        if active { theme::bold(14.0) } else { FontId::proportional(14.0) },
-                        fg,
-                    );
+                    if !compact {
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 38.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            page.label(),
+                            if active { theme::bold(14.0) } else { FontId::proportional(14.0) },
+                            fg,
+                        );
+                    }
+                    let response = if compact { response.on_hover_text(page.label()) } else { response };
                     if response
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
@@ -306,14 +332,15 @@ impl App {
                 ui.add_space(10.0);
                 if let Some(version) = self.updater.available().map(|v| format!("Update {v}")) {
                     ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        let pill = badge(ui, &version, p.accent, &p).interact(Sense::click());
+                        ui.add_space(if compact { 0.0 } else { 8.0 });
+                        let text = if compact { "New" } else { version.as_str() };
+                        let pill = badge(ui, text, p.accent, &p).interact(Sense::click());
                         if pill.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open Settings to update glint").clicked() {
                             self.page = Page::Settings;
                         }
                     });
                 }
-                let footer_h = 110.0;
+                let footer_h = if compact { 60.0 } else { 110.0 };
                 let pad = (ui.available_height() - footer_h).max(0.0);
                 ui.add_space(pad);
                 ui.separator();
@@ -337,16 +364,23 @@ impl App {
                     egui::pos2(rect.left() + 18.0, rect.center().y),
                     Vec2::splat(15.0),
                 );
+                let icon_rect = if compact { egui::Rect::from_center_size(rect.center(), Vec2::splat(15.0)) } else { icon_rect };
                 icons::paint(ui.painter(), icon_rect, icon, p.text, 1.7);
-                ui.painter().text(
-                    egui::pos2(rect.left() + 34.0, rect.center().y),
-                    Align2::LEFT_CENTER,
-                    label,
-                    theme::bold(13.0),
-                    p.text,
-                );
+                if !compact {
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 34.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        label,
+                        theme::bold(13.0),
+                        p.text,
+                    );
+                }
+                let response = if compact { response.on_hover_text(label) } else { response };
                 if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.settings.dark = !self.settings.dark;
+                }
+                if compact {
+                    return;
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -368,6 +402,12 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
+                    let tip = if self.settings.sidebar_collapsed { "Show sidebar" } else { "Hide sidebar" };
+                    let key = if cfg!(target_os = "macos") { "Cmd+B" } else { "Ctrl+B" };
+                    if topbar_button(ui, Icon::Sidebar, &p, &format!("{tip} ({key})")).clicked() {
+                        self.toggle_sidebar(ui.ctx());
+                    }
+                    ui.add_space(10.0);
                     ui.vertical(|ui| {
                         ui.label(RichText::new(self.page.label()).color(p.text).font(theme::bold(21.0)));
                         ui.label(RichText::new(self.page.subtitle()).color(p.muted).size(11.5));
@@ -428,6 +468,9 @@ impl App {
         let editor = self.page == Page::Environment && self.env.editor_focus();
         let save = !editor && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S));
         let quit = ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Q));
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::B)) {
+            self.toggle_sidebar(ctx);
+        }
         if save {
             self.save(ctx);
         }
@@ -482,11 +525,13 @@ impl eframe::App for App {
 
         let p = self.palette;
         self.backdrop.paint(ui.painter(), ui.max_rect(), &self.settings);
+        let t = ctx.animate_bool_with_time(egui::Id::new("glint-sidebar-anim"), self.settings.sidebar_collapsed, 0.15);
+        let width = egui::lerp(280.0..=72.0, t);
         let side = egui::Panel::left("glint-sidebar")
-            .exact_size(280.0)
+            .exact_size(width)
             .resizable(false)
             .frame(Frame::new().fill(p.sidebar))
-            .show(ui, |ui| self.sidebar(ui))
+            .show(ui, |ui| self.sidebar(ui, width, t > 0.5))
             .response
             .rect;
         egui::CentralPanel::default()

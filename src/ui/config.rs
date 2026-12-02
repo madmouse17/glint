@@ -17,6 +17,7 @@ pub struct Settings {
     pub mysql_port: u16,
     pub php_port_base: u16,
     pub env_autostart: bool,
+    pub sidebar_collapsed: bool,
     /// Background: "" = auto scene, "none", "builtin:<id>", or an image path.
     pub bg_image: String,
     pub bg_opacity: f32,
@@ -47,6 +48,7 @@ impl Default for Settings {
             mysql_port: 3306,
             php_port_base: 9100,
             env_autostart: false,
+            sidebar_collapsed: false,
             bg_image: String::new(),
             bg_opacity: 0.86,
             bg_dim: 0.35,
@@ -175,6 +177,7 @@ impl Settings {
                     }
                 }
                 "env_autostart" => settings.env_autostart = value != "0",
+                "sidebar_collapsed" => settings.sidebar_collapsed = value != "0",
                 "bg_image" => settings.bg_image = value,
                 "bg_opacity" => {
                     if let Ok(n) = value.parse::<f32>() {
@@ -235,6 +238,8 @@ impl Settings {
         out.push_str(&format!("mysql_port\t{}\n", self.mysql_port));
         out.push_str(&format!("php_port_base\t{}\n", self.php_port_base));
         out.push_str(&format!("env_autostart\t{}\n", u8::from(self.env_autostart)));
+        out.push_str(&format!("sidebar_collapsed	{}
+", u8::from(self.sidebar_collapsed)));
         out.push_str(&format!("bg_image\t{}\n", escape(&self.bg_image)));
         out.push_str(&format!("bg_opacity\t{}\n", self.bg_opacity));
         out.push_str(&format!("bg_dim\t{}\n", self.bg_dim));
@@ -383,6 +388,7 @@ mod tests {
         settings.apache_http = 8080;
         settings.apache_https = 8443;
         settings.env_autostart = true;
+        settings.sidebar_collapsed = true;
         settings.env_mysql = false;
         settings.env_active.insert(String::from("php"), String::from("8.3.37"));
         settings.update.apply("update_mode", "auto");
@@ -396,6 +402,7 @@ mod tests {
         assert_eq!(parsed.apache_http, 8080);
         assert_eq!(parsed.apache_https, 8443);
         assert!(parsed.env_autostart);
+        assert!(parsed.sidebar_collapsed);
         assert_eq!(parsed.update, settings.update);
         assert!(parsed.env_apache && !parsed.env_mysql);
         assert_eq!(parsed.env_active.get("php").map(String::as_str), Some("8.3.37"));

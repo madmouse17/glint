@@ -55,6 +55,7 @@ pub enum Icon {
     Plus,
     Trash,
     Send,
+    Sidebar,
 }
 
 pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, width: f32) {
@@ -282,6 +283,10 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, width: f
             pen.line(3.0, 18.0, 15.0, 18.0);
             pen.line(18.5, 5.0, 18.5, 19.0);
             pen.polyline(&[(15.0, 15.5), (18.5, 19.2), (22.0, 15.5)]);
+        }
+        Icon::Sidebar => {
+            pen.rrect(3.5, 5.0, 17.0, 14.0, 2.5);
+            pen.line(9.5, 5.0, 9.5, 19.0);
         }
         Icon::Lock => {
             pen.rrect(4.0, 10.0, 16.0, 11.0, 2.5);
