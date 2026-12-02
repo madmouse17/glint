@@ -93,8 +93,10 @@ fn main() -> ExitCode {
             }
             Some(flag) if flag == std::ffi::OsStr::new("--ui") => {
                 ui::crash::install();
-                let start = args.next().map(PathBuf::from);
-                return match ui::run(start) {
+                // `--tray`: launched at login, start hidden in the tray (or minimized).
+                let (flags, rest): (Vec<OsString>, Vec<OsString>) = args.partition(|a| a == "--tray");
+                let start = rest.into_iter().next().map(PathBuf::from);
+                return match ui::run(start, !flags.is_empty()) {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(e) => {
                         eprintln!("{}: ui: {}", *PROG, e);
@@ -196,7 +198,7 @@ fn print_help() {
     println!("  -d  list directories as entries");
     println!("  -1  one entry per line");
     #[cfg(feature = "gui")]
-    println!("  --ui [DIR]  open the native desktop UI");
+    println!("  --ui [DIR]  open the native desktop UI (--tray: start hidden in the tray)");
     #[cfg(feature = "gui")]
     println!("  env ...     manage the dev stack (glint env --help); ./env lists a file named env");
 }

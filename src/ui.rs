@@ -6,9 +6,11 @@ pub(crate) mod crash;
 mod embed;
 mod hurlpage;
 mod icons;
+mod login;
 mod projects;
 mod services;
 mod theme;
+mod tray;
 mod update;
 mod usage;
 
@@ -135,11 +137,29 @@ struct App {
     backdrop: backdrop::Backdrop,
     updater: update::Updater,
     meter: usage::Meter,
+    icon: egui::IconData,
+    tray: tray::Tray,
+    /// `settings.tray` as last applied to the icon, and why the icon could not be shown.
+    tray_on: bool,
+    tray_note: Option<String>,
+    /// The OS login entry exists (read back from the OS, not config).
+    login_on: bool,
+    /// Quit from the tray or Ctrl+Q: the close is not turned into hiding.
+    quitting: bool,
+    /// The first close to the tray waits for its toast before hiding (window time).
+    hide_at: Option<f64>,
+    /// Launched at login: hide (tray) or minimize after the first frame.
+    start_cmd: Option<egui::ViewportCommand>,
 }
 
 /// `_start` (`--ui <dir>`) is still accepted; nothing in the GUI uses it since the Files page went away.
-pub(crate) fn run(_start: Option<PathBuf>) -> Result<(), String> {
+/// `login`: started by the OS login entry (`--tray`).
+pub(crate) fn run(_start: Option<PathBuf>, login: bool) -> Result<(), String> {
     let (settings, warning) = Settings::load();
+    // Another glint manages this data root: bring its window back (it may be hidden in the tray).
+    if env::ask_to_show(&env::EnvPaths::new(&settings.env_root).root) {
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(Vec2::new(1200.0, 800.0))
@@ -153,13 +173,13 @@ pub(crate) fn run(_start: Option<PathBuf>) -> Result<(), String> {
     eframe::run_native(
         "glint",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, settings, warning)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, settings, warning, login)))),
     )
     .map_err(|e| e.to_string())
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, mut settings: Settings, warning: Option<String>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, mut settings: Settings, warning: Option<String>, login: bool) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, &settings);
         let palette = Palette::from_settings(&settings);
@@ -188,7 +208,19 @@ impl App {
         // A DBX left running by a glint that was killed: show it again instead of starting another.
         let mut dbx = embed::Dbx::new(env.paths.root.join("run").join("dbx.state"));
         let recovered = dbx.recover();
+        let icon = window_icon();
+        let mut tray = tray::Tray::new(&cc.egui_ctx);
+        let tray_note = if settings.tray { tray.set(true, &icon).err() } else { None };
+        let login_on = std::env::current_exe().is_ok_and(|exe| login::Login::system().refresh(&exe));
+        let start_cmd = login.then(|| {
+            if tray.shown() {
+                egui::ViewportCommand::Visible(false)
+            } else {
+                egui::ViewportCommand::Minimized(true)
+            }
+        });
         Self {
+            tray_on: settings.tray,
             page: Page::Dashboard,
             applied: settings.clone(),
             settings,
@@ -210,7 +242,97 @@ impl App {
             backdrop: backdrop::Backdrop::default(),
             updater,
             meter: usage::Meter::default(),
+            icon,
+            tray,
+            tray_note,
+            login_on,
+            quitting: false,
+            hide_at: None,
+            start_cmd,
         }
+    }
+
+    /// Tray actions, the close-to-tray rule and show requests from a second `glint --ui`.
+    fn tray_tick(&mut self, ctx: &egui::Context) {
+        if let Some(cmd) = self.start_cmd.take() {
+            ctx.send_viewport_cmd(cmd);
+        }
+        if self.settings.tray != self.tray_on {
+            self.tray_on = self.settings.tray;
+            self.tray_note = self.tray.set(self.tray_on, &self.icon).err();
+        }
+        if self.tray.shown() {
+            self.tray.set_status(&match self.env.running_count() {
+                0 => String::from("No services running"),
+                1 => String::from("1 service running"),
+                n => format!("{n} services running"),
+            });
+        }
+        while let Some(action) = self.tray.poll() {
+            match action {
+                tray::Action::Open => self.show_window(ctx),
+                tray::Action::Start => {
+                    if let Err(e) = self.env.start_stack() {
+                        self.notify(ctx, e);
+                    }
+                }
+                tray::Action::Stop => self.env.stop_stack(),
+                tray::Action::Quit => self.quit(ctx),
+            }
+        }
+        if !self.quitting && self.env.take_show_request() {
+            self.show_window(ctx);
+        }
+        let now = ctx.input(|i| i.time);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.tray.shown() && self.settings.tray_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.settings.tray_hint_seen {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                self.notify(ctx, "glint is still running in the tray. Turn this off in Settings.");
+                self.hide_at = Some(now + 3.0);
+                self.settings.tray_hint_seen = true;
+                self.applied.tray_hint_seen = true;
+                // Not over a config.conf that could not be read: saving would replace it with defaults.
+                if let (mut disk, None) = Settings::load() {
+                    disk.tray_hint_seen = true;
+                    let _ = disk.save();
+                }
+            }
+        }
+        if let Some(at) = self.hide_at {
+            if now >= at {
+                self.hide_at = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(at - now));
+            }
+        }
+    }
+
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.hide_at = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        if ctx.input(|i| i.viewport().minimized) == Some(true) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Really exits (tray Quit, Ctrl+Q): services stop as when closing without a tray.
+    fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        ctx.request_repaint();
+    }
+
+    fn set_login(&mut self, ctx: &egui::Context, on: bool) {
+        let entry = login::Login::system();
+        let result = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| entry.set(on, &exe));
+        if let Err(e) = result {
+            self.notify(ctx, e);
+        }
+        self.login_on = entry.enabled();
     }
 
     fn apply_if_changed(&mut self, ctx: &egui::Context) {
@@ -542,7 +664,7 @@ impl App {
             self.save(ctx);
         }
         if quit {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.quit(ctx);
         }
     }
 
@@ -575,6 +697,15 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Also runs while the window is hidden in the tray or minimized, where `ui` is not called:
+    /// service restarts, site processes and `glint env` sync must keep going then.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.services.tick(ctx, self.page == Page::Services);
+        self.env.sync_external(&mut self.settings, ctx);
+        self.env.tick(ctx);
+        self.tray_tick(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if let Some(message) = self.backdrop.sync(&ctx, &mut self.settings) {
@@ -585,9 +716,6 @@ impl eframe::App for App {
             self.dbx_launched = true;
             self.open_dbx(&ctx);
         }
-        self.services.tick(&ctx, self.page == Page::Services);
-        self.env.sync_external(&mut self.settings, &ctx);
-        self.env.tick(&ctx);
         self.hurl.tick(&ctx);
         self.updater.tick(&ctx);
         if let Some(text) = self.updater.take_toast() {
@@ -1344,6 +1472,41 @@ impl App {
 
         card(ui, &p, |ui| {
             ui.set_width(ui.available_width());
+            card_title(ui, "Tray and login", "Keep glint and its services running in the background", &p);
+            ui.add_space(10.0);
+            egui::Grid::new("tray-grid")
+                .num_columns(2)
+                .min_col_width(200.0)
+                .spacing([22.0, 14.0])
+                .show(ui, |ui| {
+                    setting_label(ui, "Tray", "Open, Start all, Stop all and Quit", &p);
+                    ui.vertical(|ui| {
+                        ui.checkbox(&mut self.settings.tray, "Show glint in the tray");
+                        if let Some(note) = &self.tray_note {
+                            ui.label(RichText::new(note).color(p.faint).size(10.0));
+                        }
+                    });
+                    ui.end_row();
+
+                    setting_label(ui, "On close", "Services keep running while the window is hidden", &p);
+                    ui.add_enabled(
+                        self.tray.shown(),
+                        egui::Checkbox::new(&mut self.settings.tray_close, "Keep running in the tray when the window is closed"),
+                    );
+                    ui.end_row();
+
+                    setting_label(ui, "Login", "Starts hidden in the tray, or minimized without it", &p);
+                    let mut on = self.login_on;
+                    if ui.checkbox(&mut on, "Start glint when I log in").changed() {
+                        self.set_login(ui.ctx(), on);
+                    }
+                    ui.end_row();
+                });
+        });
+        ui.add_space(12.0);
+
+        card(ui, &p, |ui| {
+            ui.set_width(ui.available_width());
             card_title(ui, "DBX executable", "Desktop application launched by the Database page", &p);
             ui.add_space(10.0);
             egui::Grid::new("dbx-grid")
@@ -1420,7 +1583,7 @@ impl App {
                 self.updater.apply();
             }
             Some(update::UpdateAction::Restart) => match update::relaunch() {
-                Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                Ok(()) => self.quit(ui.ctx()),
                 Err(e) => self.notify(ui.ctx(), e),
             },
             None => {}

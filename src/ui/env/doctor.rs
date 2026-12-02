@@ -53,7 +53,53 @@ impl Instance {
         }
         let _ = fs::create_dir_all(root);
         let owned = fs::write(&path, me.to_string()).is_ok();
+        let _ = fs::remove_file(root.join("glint.show"));
         Self { other: None, path, owned, me }
+    }
+}
+
+/// A second `glint --ui` asks the glint holding `root` to show its window (it may be hidden in
+/// the tray) and waits for it to take the request. False: nobody holds the root, or no answer.
+pub fn ask_to_show(root: &Path) -> bool {
+    let (lock, me) = (root.join("glint.lock"), std::process::id());
+    let Some(pid) = holder(&lock, me) else {
+        return false;
+    };
+    // Windows only lets the foreground process hand focus on; without this the window would
+    // come back behind others.
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn AllowSetForegroundWindow(pid: u32) -> i32;
+        }
+        unsafe { AllowSetForegroundWindow(pid) };
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+    let request = root.join("glint.show");
+    if fs::write(&request, "").is_err() {
+        return false;
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < until {
+        if !request.exists() {
+            return true;
+        }
+        // The holder quit (an update relaunching glint): open a window here.
+        if holder(&lock, me).is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // An older glint never answers, or the holder exited: take the request back and open a window.
+    let _ = fs::remove_file(&request);
+    false
+}
+
+impl Instance {
+    /// The holder's side: true once per request.
+    pub fn take_show_request(&self, root: &Path) -> bool {
+        self.other.is_none() && fs::remove_file(root.join("glint.show")).is_ok()
     }
 }
 

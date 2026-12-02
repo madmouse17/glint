@@ -47,6 +47,7 @@ use std::time::Duration;
 
 use eframe::egui::{self, RichText, Ui};
 
+pub use doctor::ask_to_show;
 pub use paths::{EnvPaths, Kind};
 
 use super::config::Settings;
@@ -873,6 +874,10 @@ impl EnvState {
         } else {
             Err(errors.join("\n"))
         }
+    }
+
+    pub fn take_show_request(&self) -> bool {
+        self.instance.take_show_request(&self.paths.root)
     }
 
     pub fn tick(&mut self, ctx: &egui::Context) {

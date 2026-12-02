@@ -733,6 +733,13 @@ impl EnvState {
         Web::ALL.into_iter().any(|w| self.sup.is_running(w.kind().slug()))
     }
 
+    /// Web servers, PHP versions with a pool, databases and services that are up (tray status).
+    pub fn running_count(&self) -> usize {
+        Web::ALL.into_iter().filter(|w| self.sup.is_running(w.kind().slug())).count()
+            + self.running_services().len()
+            + self.pool_versions().iter().filter(|v| self.version_running(Kind::Php, v)).count()
+    }
+
     pub fn stack_running(&self) -> bool {
         self.web_running()
             || !self.running_services().is_empty()

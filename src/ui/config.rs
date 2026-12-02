@@ -40,6 +40,12 @@ pub struct Settings {
     pub env_default_db: String,
     /// `crash_seen`: stamp of the crash log the last launch already reported.
     pub crash_seen: String,
+    /// `tray`: show the tray icon.
+    pub tray: bool,
+    /// `tray_close`: closing the window keeps glint running in the tray.
+    pub tray_close: bool,
+    /// `tray_hint_seen`: the "still running in the tray" toast was shown once.
+    pub tray_hint_seen: bool,
     /// Self-update preferences (`update_*` keys); the Updater owns the live copy.
     pub update: super::update::UpdateSettings,
 }
@@ -72,6 +78,9 @@ impl Default for Settings {
             env_default_web: String::new(),
             env_default_db: String::new(),
             crash_seen: String::new(),
+            tray: true,
+            tray_close: true,
+            tray_hint_seen: false,
             update: Default::default(),
         }
     }
@@ -211,6 +220,9 @@ impl Settings {
                 "default_web" => settings.env_default_web = value,
                 "default_db" => settings.env_default_db = value,
                 "crash_seen" => settings.crash_seen = value,
+                "tray" => settings.tray = value != "0",
+                "tray_close" => settings.tray_close = value != "0",
+                "tray_hint_seen" => settings.tray_hint_seen = value != "0",
                 _ if key.starts_with("active_") && !value.is_empty() => {
                     settings.env_active.insert(key["active_".len()..].to_string(), value);
                 }
@@ -272,6 +284,9 @@ impl Settings {
         out.push_str(&format!("default_db	{}
 ", escape(&self.env_default_db)));
         out.push_str(&format!("crash_seen\t{}\n", escape(&self.crash_seen)));
+        out.push_str(&format!("tray\t{}\n", u8::from(self.tray)));
+        out.push_str(&format!("tray_close\t{}\n", u8::from(self.tray_close)));
+        out.push_str(&format!("tray_hint_seen\t{}\n", u8::from(self.tray_hint_seen)));
         for (kind, ver) in &self.env_active {
             out.push_str(&format!("active_{kind}\t{}\n", escape(ver)));
         }
@@ -441,6 +456,23 @@ mod tests {
         assert_eq!((parsed.env_default_web.as_str(), parsed.env_default_db.as_str()), ("nginx", "mariadb"));
         // Missing keys mean Auto.
         assert_eq!((Settings::default().env_default_web, Settings::default().env_default_db), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn tray_settings_roundtrip() {
+        let defaults = Settings::default();
+        assert!(defaults.tray && defaults.tray_close && !defaults.tray_hint_seen);
+        let mut settings = Settings::default();
+        settings.tray = false;
+        settings.tray_close = false;
+        settings.tray_hint_seen = true;
+        let mut parsed = Settings::default();
+        parsed.apply(&settings.to_text());
+        assert!(!parsed.tray && !parsed.tray_close && parsed.tray_hint_seen);
+        // A config written before the tray existed keeps the defaults.
+        let mut old = Settings::default();
+        old.apply("# glint config v1\ndark\t1\n");
+        assert!(old.tray && old.tray_close && !old.tray_hint_seen);
     }
 
     #[test]

@@ -370,7 +370,8 @@ pub fn relaunch() -> Result<(), String> {
         .or_else(|| std::env::current_exe().ok())
         .ok_or_else(|| String::from("Could not find the glint executable."))?;
     Command::new(&exe)
-        .args(std::env::args_os().skip(1))
+        // Not `--tray`: a login launch that updates comes back with its window shown.
+        .args(std::env::args_os().skip(1).filter(|a| a != "--tray"))
         .spawn()
         .map(drop)
         .map_err(|e| format!("Could not start {}: {e}", exe.display()))
