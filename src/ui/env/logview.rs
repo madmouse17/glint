@@ -5,7 +5,7 @@
 //! follow. Only the last 2 MB of a file is read. Nothing is deleted except by "Truncate log"
 //! after a confirmation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -252,7 +252,30 @@ pub struct LogView {
     polled: f64,
     confirm_truncate: bool,
     message: Option<(bool, String)>,
-    open: HashMap<usize, bool>,
+    /// Traces the user opened, by entry identity so a reload (Follow) keeps them open.
+    open: HashSet<String>,
+    /// `entry_keys(&entries)`, kept with them.
+    keys: Vec<String>,
+}
+
+/// Stable across reloads: the same entry gets the same key when the file grows.
+/// The same entry repeated (same second, same message) gets its occurrence number.
+fn entry_keys(entries: &[Entry]) -> Vec<String> {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    entries
+        .iter()
+        .map(|e| {
+            let base = format!("{}|{}|{}", e.file, e.time, e.message);
+            let n = seen.entry(base.clone()).or_insert(0);
+            *n += 1;
+            format!("{base}|{n}")
+        })
+        .collect()
+}
+
+/// Height left in the visible page below the cursor (the page itself scrolls).
+fn rest_height(ui: &Ui) -> f32 {
+    (ui.clip_rect().bottom() - ui.cursor().top() - 40.0).max(240.0)
 }
 
 impl LogView {
@@ -282,16 +305,18 @@ impl LogView {
         if files.len() > 1 {
             entries.sort_by(|a, b| a.time.cmp(&b.time));
         }
+        self.keys = entry_keys(&entries);
         self.entries = entries;
         self.seen = seen;
-        self.open.clear();
     }
 
     #[cfg(test)]
     pub(super) fn select_file(&mut self, src: Source) {
         self.load(std::slice::from_ref(&src));
         self.sel = Some(Sel::File(src));
-        self.open.insert(0, true);
+        if let Some(key) = self.keys.first() {
+            self.open.insert(key.clone());
+        }
     }
 
     fn changed(&self) -> bool {
@@ -324,15 +349,15 @@ impl EnvState {
         let (glint, sites) = self.log_sources();
         let mut pick: Option<Sel> = None;
         let lv = &mut self.logs_view;
+        let height = rest_height(ui);
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(egui::vec2(260.0, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(260.0, height), egui::Layout::top_down(egui::Align::Min), |ui| {
                 card(ui, p, |ui| {
                     ui.set_width(ui.available_width());
-                    for (host, files) in &sites {
+                    egui::ScrollArea::vertical().id_salt("log-sources").max_height(rest_height(ui)).auto_shrink([false, true]).show(ui, |ui| {
+                    for (host, files) in sites.iter().filter(|(_, f)| !f.is_empty()) {
                         ui.label(RichText::new(host).color(p.text).font(super::super::theme::bold(12.0)));
-                        if files.is_empty() {
-                            ui.label(RichText::new("no framework logs").color(p.faint).size(10.5));
-                        } else {
+                        {
                             let sel = Sel::Site(host.clone());
                             if ui.selectable_label(lv.sel.as_ref() == Some(&sel), RichText::new(format!("All {} file(s), by time", files.len())).size(11.0)).clicked() {
                                 pick = Some(sel);
@@ -346,6 +371,11 @@ impl EnvState {
                         }
                         ui.add_space(6.0);
                     }
+                    let quiet = sites.iter().filter(|(_, f)| f.is_empty()).count();
+                    if quiet > 0 {
+                        ui.label(RichText::new(format!("{quiet} site(s) without framework logs")).color(p.faint).size(10.5));
+                        ui.add_space(6.0);
+                    }
                     ui.label(RichText::new("glint services").color(p.text).font(super::super::theme::bold(12.0)));
                     if glint.is_empty() {
                         ui.label(RichText::new("no logs yet").color(p.faint).size(10.5));
@@ -356,6 +386,7 @@ impl EnvState {
                             pick = Some(sel);
                         }
                     }
+                    });
                 });
             });
             ui.vertical(|ui| {
@@ -451,7 +482,7 @@ impl EnvState {
                     ui.add_space(4.0);
                     let multi = files.len() > 1;
                     let mut toggles = Vec::new();
-                    egui::ScrollArea::vertical().id_salt("log-entries").max_height(560.0).stick_to_bottom(lv.follow).auto_shrink([false, true]).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("log-entries").max_height(rest_height(ui)).stick_to_bottom(lv.follow).auto_shrink([false, true]).show(ui, |ui| {
                         for (i, e) in visible.iter().skip(total.saturating_sub(SHOWN)) {
                             let fill = match e.level {
                                 Level::Critical | Level::Error => p.danger_fill,
@@ -474,10 +505,10 @@ impl EnvState {
                                     }
                                     ui.add(egui::Label::new(RichText::new(&e.message).color(p.text).font(egui::FontId::monospace(11.0))).wrap());
                                     if !e.trace.is_empty() {
-                                        let open = lv.open.get(i).copied().unwrap_or(false);
+                                        let open = lv.open.contains(&lv.keys[*i]);
                                         let text = if open { format!("Hide trace ({} lines)", e.trace.len()) } else { format!("Show trace ({} lines)", e.trace.len()) };
                                         if ui.link(RichText::new(text).size(10.5)).clicked() {
-                                            toggles.push(*i);
+                                            toggles.push(lv.keys[*i].clone());
                                         }
                                         if open {
                                             ui.add(egui::Label::new(RichText::new(e.trace.join("\n")).color(p.muted).font(egui::FontId::monospace(10.5))).wrap());
@@ -488,9 +519,10 @@ impl EnvState {
                             ui.add_space(4.0);
                         }
                     });
-                    for i in toggles {
-                        let open = lv.open.entry(i).or_insert(false);
-                        *open = !*open;
+                    for key in toggles {
+                        if !lv.open.remove(&key) {
+                            lv.open.insert(key);
+                        }
                     }
                 });
             });
@@ -500,6 +532,7 @@ impl EnvState {
             lv.sel = Some(sel);
             lv.confirm_truncate = false;
             lv.message = None;
+            lv.open.clear();
             let current: Vec<Source> = match &lv.sel {
                 Some(Sel::Site(host)) => sites.iter().find(|(h, _)| h == host).map(|(_, f)| f.clone()).unwrap_or_default(),
                 _ => Vec::new(),
@@ -610,6 +643,92 @@ DEBUG - 2026-12-01 10:00:01 --> Total execution time: 0.0123\n";
     }
 
     /// A 100 MB Laravel log: reading and parsing the window takes well under a second, and
+    /// An opened trace stays open when Follow reloads the file after a new entry.
+    #[test]
+    fn open_trace_survives_reload() {
+        let dir = std::env::temp_dir().join(format!("glint-logkeep-{}", std::process::id()));
+        fs::create_dir_all(dir.join("storage/logs")).unwrap();
+        let file = dir.join("storage/logs/laravel.log");
+        fs::write(&file, LARAVEL).unwrap();
+        let sources = site_sources(&dir);
+        let mut view = LogView::new();
+        view.load(&sources);
+        let key = view.keys[1].clone();
+        view.open.insert(key.clone());
+        let mut f = fs::OpenOptions::new().append(true).open(&file).unwrap();
+        std::io::Write::write_all(&mut f, b"[2026-12-02 12:00:00] local.ERROR: new one\n").unwrap();
+        drop(f);
+        assert!(view.changed());
+        view.load(&sources);
+        assert_eq!(view.entries.last().unwrap().message, "new one");
+        assert!(view.open.contains(&view.keys[1]) && view.open.contains(&key));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The Logs page with many sites: sites without logs fold into one line, both columns
+    /// scroll inside the window and use its height, and a trace opened stays open after Follow.
+    #[test]
+    #[ignore]
+    fn real_logs_page_layout() {
+        let (mut env, settings) = super::super::scratch::env("logs-ui", &[], &[]);
+        let base = super::super::scratch::root("logs-ui").join("www");
+        let app = base.join("app");
+        fs::create_dir_all(app.join("storage/logs")).unwrap();
+        fs::create_dir_all(app.join("public")).unwrap();
+        fs::write(app.join("artisan"), "<?php").unwrap();
+        fs::write(app.join("storage/logs/laravel.log"), LARAVEL.repeat(40)).unwrap();
+        let site = |host: &str, root: PathBuf| super::super::sites::Site { host: host.into(), root, php: String::new(), ssl: false, web: Default::default(), proxy: None, worker: false };
+        env.sites = (0..40).map(|i| site(&format!("quiet{i}.test"), base.join(format!("q{i}")))).collect();
+        env.sites.push(site("app.test", app.join("public")));
+        let ctx = egui::Context::default();
+        super::super::super::theme::install_fonts(&ctx);
+        super::super::super::theme::apply(&ctx, &settings);
+        let p = super::super::super::theme::Palette::from_settings(&settings);
+        let input = || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 1000.0))), ..Default::default() };
+        let frame = |env: &mut EnvState| {
+            let mut out = ctx.run_ui(input(), |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| env.show_logs(ui, &p));
+            });
+            out.textures_delta.clear();
+            let mut text = String::new();
+            for s in &out.shapes {
+                if let egui::epaint::Shape::Text(t) = &s.shape {
+                    text.push_str(&t.galley.job.text);
+                    text.push('\n');
+                }
+            }
+            text
+        };
+        frame(&mut env);
+        let src = site_sources(&app).remove(0);
+        env.logs_view.select_file(src);
+        let last = env.logs_view.entries.iter().rposition(|e| !e.trace.is_empty()).unwrap();
+        let key = env.logs_view.keys[last].clone();
+        env.logs_view.open.insert(key);
+        frame(&mut env);
+        let before = frame(&mut env);
+        assert!(before.contains("40 site(s) without framework logs"), "{before}");
+        assert!(!before.contains("quiet7.test") && before.contains("#2 {main}") && before.matches("Hide trace").count() == 1, "{before}");
+        let mut f = fs::OpenOptions::new().append(true).open(app.join("storage/logs/laravel.log")).unwrap();
+        std::io::Write::write_all(&mut f, b"[2026-12-02 12:00:00] local.ERROR: after follow\n").unwrap();
+        drop(f);
+        env.logs_view.load(&site_sources(&app));
+        frame(&mut env);
+        let after = frame(&mut env);
+        let shown = after.matches("Hide trace").count() == 1;
+        let mut heights = (0.0, 0.0);
+        let _ = ctx.run_ui(input(), |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                heights.0 = rest_height(ui);
+                ui.add_space(150.0);
+                heights.1 = rest_height(ui);
+            });
+        });
+        println!("sites listed: {}, trace still open after reload: {shown}, room at top / below a 150 px header: {heights:?}", after.matches(".test").count());
+        assert!(shown, "{after}");
+        assert!(heights.0 > 900.0 && (heights.0 - heights.1 - 150.0).abs() < 1.0, "{heights:?}");
+    }
+
     /// an entry appended later shows up on the next poll.
     #[test]
     #[ignore]
