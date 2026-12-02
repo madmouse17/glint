@@ -2,7 +2,7 @@
 
 All notable changes to glint. Versions follow [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.5.0 - 2026-12-02
 
 ### Added
 - **FrankenPHP** as a third per-site web server (Apache | Nginx | FrankenPHP).
@@ -23,6 +23,16 @@ All notable changes to glint. Versions follow [Semantic Versioning](https://semv
   RoadRunner/Swoole app into a proxy site with an `octane:start` site process.
   Swoole is reported as unavailable on Windows.
 - **RoadRunner** (`rr`) as an installable tool for Octane.
+
+### Changed
+- New PHP installs enable `pdo_sqlite` and `sqlite3` by default (a fresh
+  Laravel app uses SQLite for sessions).
+
+### Not yet verified
+- FrankenPHP and RoadRunner on Linux and macOS: compile-checked only.
+- Whether glint's static PHP builds for Linux/macOS include Swoole.
+- The "Use octane:start" flow for RoadRunner/Swoole was not run end to end.
+- Intel Macs get FrankenPHP 1.13.1, the last release with an Intel Mac build.
 
 ## 0.4.0 - 2026-12-02
 
