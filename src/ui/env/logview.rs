@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use eframe::egui::{self, RichText, Ui};
 
-use super::super::icons::Icon;
-use super::super::theme::Palette;
+use super::super::icons::{self, Icon};
+use super::super::theme::{self, Palette};
 use super::super::{action_button, badge, card, card_title, ghost_button, open_path};
 use super::{framework, siteprocs, EnvState};
 
@@ -256,6 +256,8 @@ pub struct LogView {
     open: HashSet<String>,
     /// `entry_keys(&entries)`, kept with them.
     keys: Vec<String>,
+    /// The list of logs on the left is folded away; the entries get the whole width.
+    sources_hidden: bool,
 }
 
 /// Stable across reloads: the same entry gets the same key when the file grows.
@@ -274,6 +276,16 @@ fn entry_keys(entries: &[Entry]) -> Vec<String> {
 }
 
 /// Height left in the visible page below the cursor (the page itself scrolls).
+/// A square button with only an icon; `tip` says what it does.
+fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, p: &Palette) -> egui::Response {
+    let size = egui::vec2(30.0, 30.0);
+    let (slot, response) = ui.allocate_exact_size(size + egui::Vec2::splat(theme::DEPTH), egui::Sense::click());
+    let hovered = response.hovered();
+    let rect = theme::block(ui.painter(), egui::Rect::from_min_size(slot.min, size), 10, if hovered { p.hover } else { p.card }, p, hovered, response.is_pointer_button_down_on());
+    icons::paint(ui.painter(), rect.shrink(8.0), icon, p.text, 1.7);
+    response.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn rest_height(ui: &Ui) -> f32 {
     (ui.clip_rect().bottom() - ui.cursor().top() - 40.0).max(240.0)
 }
@@ -351,9 +363,22 @@ impl EnvState {
         let lv = &mut self.logs_view;
         let height = rest_height(ui);
         ui.horizontal_top(|ui| {
+            if lv.sources_hidden && icon_button(ui, Icon::ArrowRight, "Show the list of logs", p).clicked() {
+                lv.sources_hidden = false;
+            }
+            if !lv.sources_hidden {
             ui.allocate_ui_with_layout(egui::vec2(260.0, height), egui::Layout::top_down(egui::Align::Min), |ui| {
                 card(ui, p, |ui| {
                     ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Sources").color(p.text).font(theme::bold(12.5)));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(ui, Icon::ArrowLeft, "Hide the list of logs", p).clicked() {
+                                lv.sources_hidden = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
                     egui::ScrollArea::vertical().id_salt("log-sources").max_height(rest_height(ui)).auto_shrink([false, true]).show(ui, |ui| {
                     for (host, files) in sites.iter().filter(|(_, f)| !f.is_empty()) {
                         ui.label(RichText::new(host).color(p.text).font(super::super::theme::bold(12.0)));
@@ -389,9 +414,11 @@ impl EnvState {
                     });
                 });
             });
+            }
             ui.vertical(|ui| {
                 card(ui, p, |ui| {
-                    ui.set_width(ui.available_width());
+                    // The card's raised edge sits outside its rect: keep it inside the page.
+                    ui.set_width(ui.available_width() - theme::DEPTH);
                     let current: Vec<Source> = match &lv.sel {
                         Some(Sel::Site(host)) => sites.iter().find(|(h, _)| h == host).map(|(_, f)| f.clone()).unwrap_or_default(),
                         _ => Vec::new(),
@@ -409,7 +436,7 @@ impl EnvState {
                     card_title(ui, &title, &files.iter().map(|f| f.path.display().to_string()).collect::<Vec<_>>().join(", "), p);
                     ui.add_space(6.0);
                     let mut reload = false;
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let label = Level::FILTERS.iter().find(|(l, _)| *l == lv.level).map(|(_, t)| *t).unwrap_or("All levels");
                         egui::ComboBox::from_id_salt("log-level").selected_text(label).show_ui(ui, |ui| {
                             for (level, text) in Level::FILTERS {
@@ -727,6 +754,43 @@ DEBUG - 2026-12-01 10:00:01 --> Total execution time: 0.0123\n";
         println!("sites listed: {}, trace still open after reload: {shown}, room at top / below a 150 px header: {heights:?}", after.matches(".test").count());
         assert!(shown, "{after}");
         assert!(heights.0 > 900.0 && (heights.0 - heights.1 - 150.0).abs() < 1.0, "{heights:?}");
+    }
+
+    /// The entries card stays inside the page at narrow widths, with the list of logs shown
+    /// or folded away behind its arrow.
+    #[test]
+    #[ignore]
+    fn real_logs_page_fits_width() {
+        let (mut env, settings) = super::super::scratch::env("logs-ui", &[], &[]);
+        let app = super::super::scratch::root("logs-ui").join("www").join("app");
+        fs::create_dir_all(app.join("storage/logs")).unwrap();
+        fs::write(app.join("storage/logs/laravel.log"), LARAVEL.repeat(4)).unwrap();
+        fs::write(app.join("artisan"), "<?php").unwrap();
+        env.sites = vec![super::super::sites::Site { host: "a-rather-long-host-name-for-testing.test".into(), root: app.join("public"), php: String::new(), ssl: false, web: Default::default(), proxy: None, worker: false }];
+        let ctx = egui::Context::default();
+        super::super::super::theme::install_fonts(&ctx);
+        super::super::super::theme::apply(&ctx, &settings);
+        let p = super::super::super::theme::Palette::from_settings(&settings);
+        env.logs_view.sel = Some(Sel::Site("a-rather-long-host-name-for-testing.test".into()));
+        for (w, hidden) in [(800.0f32, false), (1000.0, false), (1280.0, false), (800.0, true)] {
+            env.logs_view.sources_hidden = hidden;
+            let input = || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, 900.0))), ..Default::default() };
+            let (mut right, mut text) = (0.0f32, String::new());
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(input(), |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| env.show_logs(ui, &p));
+                });
+                out.textures_delta.clear();
+                right = out.shapes.iter().map(|s| s.shape.visual_bounding_rect().right()).filter(|x| x.is_finite()).fold(0.0, f32::max);
+                text = out.shapes.iter().filter_map(|s| match &s.shape { egui::epaint::Shape::Text(t) => Some(t.galley.job.text.clone()), _ => None }).collect::<Vec<_>>().join("
+");
+                if env.logs_view.entries.is_empty() { env.logs_view.load(&site_sources(&app)); }
+            }
+            println!("width {w}, list hidden {hidden}: rightmost shape at {right}");
+            assert!(right <= w + 0.5, "width {w}, list hidden {hidden}: content reaches {right}");
+            assert_eq!(text.contains("Sources"), !hidden, "{text}");
+            assert!(text.contains("matching entries"), "{text}");
+        }
     }
 
     /// an entry appended later shows up on the next poll.
