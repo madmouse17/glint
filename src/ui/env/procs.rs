@@ -159,6 +159,8 @@ impl Supervisor {
         let Some(mut entry) = self.running.remove(key) else {
             return;
         };
+        // First: a GUI watching this pid must not take the exit for a crash and respawn it.
+        let _ = fs::remove_file(self.logs.join(format!("{key}.pid")));
         let graceful = match graceful {
             Some(graceful) => {
                 let _ = graceful();
@@ -184,13 +186,25 @@ impl Supervisor {
         if !exited {
             kill(entry.pid);
         }
-        if let Some(child) = entry.child.as_mut() {
-            // Reaps it (no zombie on Unix); bounded in case the kill was refused.
-            let _ = wait_child(child, Duration::from_secs(2));
+        // Reaps it (no zombie on Unix); bounded in case the kill was refused. An adopted pid
+        // is waited for too, so its ports are free when `glint env stop` returns.
+        match entry.child.as_mut() {
+            Some(child) => {
+                let _ = wait_child(child, Duration::from_secs(2));
+            }
+            None => {
+                let _ = wait_pid(entry.pid, Duration::from_secs(2));
+            }
         }
         // Workers that outlived their master (Unix process group); no-op on Windows.
         platform::kill_group(entry.pid);
-        let _ = fs::remove_file(self.logs.join(format!("{key}.pid")));
+    }
+
+    /// (key, pid) of every tracked service, sorted.
+    pub fn pids(&self) -> Vec<(String, u32)> {
+        let mut out: Vec<(String, u32)> = self.running.iter().map(|(k, e)| (k.clone(), e.pid)).collect();
+        out.sort();
+        out
     }
 
     pub fn is_running(&self, key: &str) -> bool {
@@ -217,8 +231,11 @@ impl Supervisor {
             let Some(entry) = self.running.remove(&key) else {
                 continue;
             };
-            let _ = fs::remove_file(self.logs.join(format!("{key}.pid")));
-            if entry.adopted || !matches!(entry.svc, Svc::PhpCgi { .. }) {
+            let pid_file = self.logs.join(format!("{key}.pid"));
+            // No pid file: another process (`glint env stop`) stopped it on purpose.
+            let stopped_elsewhere = !pid_file.exists();
+            let _ = fs::remove_file(&pid_file);
+            if stopped_elsewhere || entry.adopted || !matches!(entry.svc, Svc::PhpCgi { .. }) {
                 continue;
             }
             let now = Instant::now();
@@ -293,8 +310,7 @@ impl Supervisor {
 impl super::EnvState {
     /// (key, root pid) of every supervised service and site process (Dashboard usage meter).
     pub fn service_pids(&self) -> Vec<(String, u32)> {
-        let mut out: Vec<(String, u32)> = self.sup.running.iter().map(|(k, e)| (k.clone(), e.pid)).collect();
-        out.sort();
+        let mut out = self.sup.pids();
         let sites = &self.site_procs;
         out.extend(sites.defs.iter().filter_map(|d| Some((d.host.clone(), sites.pid(&d.key())?))));
         out
@@ -315,7 +331,7 @@ impl Drop for Supervisor {
     }
 }
 
-fn svc_from_key(key: &str) -> Svc {
+pub(super) fn svc_from_key(key: &str) -> Svc {
     if key == "apache" {
         return Svc::Apache;
     }
@@ -423,6 +439,27 @@ mod tests {
         ];
         assert!(sup.start_group(items).is_err());
         assert!(!sup.is_running("php-8.3-0"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// `glint env stop` removes the pid file first: the GUI must not respawn that PHP-CGI.
+    #[test]
+    fn no_respawn_after_external_stop() {
+        let dir = temp_dir("external");
+        let mut sup = Supervisor::new(dir.clone());
+        let php = Svc::PhpCgi { ver: String::from("8.3"), i: 0 };
+        sup.start(php, dummy(), &[]).unwrap();
+        let mut other = Supervisor::new(dir.clone());
+        other.adopt(&dir);
+        other.stop("php-8.3-0", None, Duration::from_millis(100));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sup.is_running("php-8.3-0") && Instant::now() < deadline {
+            sup.tick();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        sup.tick();
+        assert!(!sup.is_running("php-8.3-0"), "respawned");
+        assert!(!dir.join("php-8.3-0.pid").exists());
         let _ = fs::remove_dir_all(dir);
     }
 

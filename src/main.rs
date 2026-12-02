@@ -51,7 +51,25 @@ struct Entry {
     is_dir: bool,
 }
 
+/// `glint env ...` is the stack CLI; only that exact first word. `glint ./env` and
+/// `glint -- env` still list a file named `env`.
+fn is_env_command(first: Option<&std::ffi::OsStr>) -> bool {
+    first == Some(std::ffi::OsStr::new("env"))
+}
+
 fn main() -> ExitCode {
+    if is_env_command(env::args_os().nth(1).as_deref()) {
+        #[cfg(feature = "gui")]
+        {
+            let rest: Vec<String> = env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
+            return ExitCode::from(ui::env::cli::run(&rest));
+        }
+        #[cfg(not(feature = "gui"))]
+        {
+            eprintln!("{}: built without env support", *PROG);
+            return ExitCode::from(1);
+        }
+    }
     #[cfg(feature = "gui")]
     {
         let mut args = env::args_os().skip(1);
@@ -172,6 +190,8 @@ fn print_help() {
     println!("  -1  one entry per line");
     #[cfg(feature = "gui")]
     println!("  --ui [DIR]  open the native desktop UI");
+    #[cfg(feature = "gui")]
+    println!("  env ...     manage the dev stack (glint env --help); ./env lists a file named env");
 }
 
 fn list(path: &Path, opts: &Opts) -> io::Result<()> {
@@ -600,6 +620,16 @@ mod tests {
         assert_eq!(human_size(1536), "1.5K");
         assert_eq!(human_size(10 * 1024), "10K");
         assert_eq!(human_size(1024 * 1024), "1.0M");
+    }
+
+    #[test]
+    fn env_word_only_first_and_exact() {
+        use std::ffi::OsStr;
+        assert!(is_env_command(Some(OsStr::new("env"))));
+        for other in ["./env", "-la", "--", "envs", "ENV", "env/"] {
+            assert!(!is_env_command(Some(OsStr::new(other))), "{other}");
+        }
+        assert!(!is_env_command(None));
     }
 
     #[test]

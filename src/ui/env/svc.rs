@@ -695,25 +695,22 @@ impl EnvState {
 
     pub fn stop_stack(&mut self) {
         for engine in ENGINES {
-            match engine.run {
-                Run::None => {}
-                Run::PhpPool => {
-                    for version in self.pool_versions() {
-                        self.stop_engine(engine.kind, &version);
-                    }
-                }
-                Run::Sql(_) => {
-                    for ver in self.versions(engine.kind) {
-                        self.stop_engine(engine.kind, &ver);
-                    }
-                }
-                Run::Apache | Run::Nginx | Run::Frankenphp | Run::Simple(_) => {
-                    let ver = self.active(engine.kind).unwrap_or_default();
-                    self.stop_engine(engine.kind, &ver);
-                }
-            }
+            self.stop_kind(engine.kind);
         }
         self.last_error = None;
+    }
+
+    /// Every pool of PHP, every version of a database, the active version of anything else.
+    pub(super) fn stop_kind(&mut self, kind: Kind) {
+        let versions = match engines::get(kind).run {
+            Run::None => return,
+            Run::PhpPool => self.pool_versions(),
+            Run::Sql(_) => self.versions(kind),
+            Run::Apache | Run::Nginx | Run::Frankenphp | Run::Simple(_) => vec![self.active(kind).unwrap_or_default()],
+        };
+        for ver in versions {
+            self.stop_engine(kind, &ver);
+        }
     }
 
     /// (kind, version) of every database or templated service that is running.

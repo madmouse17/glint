@@ -40,18 +40,27 @@ impl Instance {
         Self::acquire_as(root, std::process::id())
     }
 
+    /// `glint env`: sees the window that holds the lock, never takes or removes it.
+    pub fn observe(root: &Path) -> Self {
+        let (path, me) = (root.join("glint.lock"), std::process::id());
+        Self { other: holder(&path, me), path, owned: false, me }
+    }
+
     fn acquire_as(root: &Path, me: u32) -> Self {
         let path = root.join("glint.lock");
-        if let Some(pid) = fs::read_to_string(&path).ok().and_then(|t| t.trim().parse::<u32>().ok()) {
-            let glint = |pid: u32| osprobe::process_name(pid).is_some_and(|n| n.to_lowercase().contains("glint"));
-            if pid != me && glint(pid) {
-                return Self { other: Some(pid), path, owned: false, me };
-            }
+        if let Some(pid) = holder(&path, me) {
+            return Self { other: Some(pid), path, owned: false, me };
         }
         let _ = fs::create_dir_all(root);
         let owned = fs::write(&path, me.to_string()).is_ok();
         Self { other: None, path, owned, me }
     }
+}
+
+/// The live glint other than `me` whose PID the lock file holds.
+fn holder(path: &Path, me: u32) -> Option<u32> {
+    let pid = fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()?;
+    (pid != me && osprobe::process_name(pid).is_some_and(|n| n.to_lowercase().contains("glint"))).then_some(pid)
 }
 
 impl Drop for Instance {
@@ -74,7 +83,7 @@ pub enum Level {
 }
 
 impl Level {
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Pass => "PASS",
             Self::Warn => "WARN",
@@ -518,7 +527,7 @@ pub struct Doctor {
 }
 
 impl EnvState {
-    fn doctor_input(&self) -> Input {
+    pub(super) fn doctor_input(&self) -> Input {
         let mut ports: Vec<(String, u16, bool)> = Vec::new();
         for (engine, port) in engines::ports() {
             if port.key == PHP_BASE {
@@ -794,6 +803,20 @@ mod tests {
         drop(third);
         assert!(!root.join("glint.lock").exists());
         drop(first);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// `glint env` neither creates nor removes the lock, whoever holds it.
+    #[test]
+    fn observe_leaves_the_lock_alone() {
+        let root = std::env::temp_dir().join(format!("glint-observe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        drop(Instance::observe(&root));
+        assert!(!root.join("glint.lock").exists());
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("glint.lock"), std::process::id().to_string()).unwrap();
+        drop(Instance::observe(&root));
+        assert!(root.join("glint.lock").is_file());
         let _ = fs::remove_dir_all(root);
     }
 

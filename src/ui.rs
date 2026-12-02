@@ -570,6 +570,7 @@ impl eframe::App for App {
             self.open_dbx(&ctx);
         }
         self.services.tick(&ctx, self.page == Page::Services);
+        self.env.sync_external(&mut self.settings, &ctx);
         self.env.tick(&ctx);
         self.hurl.tick(&ctx);
         self.updater.tick(&ctx);

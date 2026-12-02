@@ -1,5 +1,6 @@
 mod apache;
 mod catalog;
+pub mod cli;
 mod dbtools;
 mod detail;
 mod doctor;
@@ -245,12 +246,21 @@ pub struct EnvState {
     tunnels: Vec<sitetools::Tunnel>,
     /// The New project card on the Sites page.
     new_project: Option<newproj::NewProject>,
+    /// Last `cli::sync_external` run, and the config.conf / sites.tsv mtimes it saw.
+    ext_at: std::time::Instant,
+    ext_stamp: cli::Stamps,
 }
 
 impl EnvState {
     /// Reads what is on disk. No downloads and no network: version lists come from the cache
     /// and are refreshed only when a picker opens.
     pub fn load(settings: &Settings) -> Self {
+        Self::load_as(settings, true)
+    }
+
+    /// `gui: false` is `glint env`: it never takes the lock and adopts every pid file (even
+    /// beside a window), and starts, writes and checks nothing in the background.
+    fn load_as(settings: &Settings, gui: bool) -> Self {
         let paths = EnvPaths::new(&settings.env_root);
         let mut installed = BTreeMap::new();
         for kind in Kind::ALL {
@@ -272,8 +282,10 @@ impl EnvState {
         let applied_hosts = hosts::managed_hosts(&system_hosts);
         let mut sup = procs::Supervisor::new(paths.logs());
         // A second glint on the same root leaves the first one's services and import copies alone.
-        let instance = doctor::Instance::acquire(&paths.root);
-        if instance.other.is_none() {
+        let instance = if gui { doctor::Instance::acquire(&paths.root) } else { doctor::Instance::observe(&paths.root) };
+        if !gui {
+            sup.adopt(&paths.logs());
+        } else if instance.other.is_none() {
             sup.adopt(&paths.logs());
             // Datadir copies an interrupted import left behind.
             import::db::clean_scratch(&paths.root.join("tmp"));
@@ -332,7 +344,12 @@ impl EnvState {
             site_tool: None,
             tunnels: Vec::new(),
             new_project: None,
+            ext_at: std::time::Instant::now(),
+            ext_stamp: cli::stamps(),
         };
+        if !gui {
+            return state;
+        }
         state.check_ca();
         state.path_job(None);
         if let Err(e) = state.write_shims() {
