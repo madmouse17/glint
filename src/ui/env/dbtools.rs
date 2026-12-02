@@ -1,11 +1,13 @@
-//! Environment > MySQL/MariaDB > <version>: the databases of a running server. List with
-//! size, create (optionally with a user whose password is shown once), drop with the name
-//! typed, import `.sql`/`.sql.gz`/`.zip` streamed into the client, export, and named
-//! snapshots under `<root>/snapshots/<db>/` with restore.
+//! Environment > MySQL/MariaDB/PostgreSQL > <version>: the databases of a running server.
+//! List with size, create (optionally with a user whose password is shown once), drop with
+//! the name typed, import `.sql`/`.sql.gz`/`.zip` streamed into the client (and PostgreSQL
+//! custom-format dumps through `pg_restore`), export, and named snapshots under
+//! `<root>/snapshots/<db>/` with restore.
 //!
-//! The root password is asked once per session and kept in memory only. It reaches the
+//! The MySQL root password is asked once per session and kept in memory only. It reaches the
 //! client tools through `MYSQL_PWD`, never through arguments (Task Manager shows those) and
-//! never through a file.
+//! never through a file. PostgreSQL runs with trust auth on 127.0.0.1 as `postgres`, so it
+//! needs none; a new role's password only travels inside SQL on the client's stdin.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -13,6 +15,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, RichText, Ui};
@@ -26,37 +29,85 @@ use super::platform::run_hidden;
 use super::svc::svc_key;
 use super::EnvState;
 
-const SYSTEM_DBS: [&str; 4] = ["mysql", "sys", "information_schema", "performance_schema"];
+const SYSTEM_DBS: [&str; 7] = ["mysql", "sys", "information_schema", "performance_schema", "postgres", "template0", "template1"];
 
-/// How the client reaches the server. `pw` is the session's root password.
+/// How the client reaches the server. `pw` is the session's root password (MySQL only).
 #[derive(Clone)]
 pub struct Conn {
     pub client: PathBuf,
     pub dump: PathBuf,
     pub port: u16,
     pub pw: String,
+    /// PostgreSQL: `psql`/`pg_dump`/`pg_restore` as `postgres` over trust auth.
+    pub pg: bool,
 }
 
 impl Conn {
-    /// `--no-defaults` first (it must be): no stray `my.ini` changes user, host or port.
+    /// MySQL: `--no-defaults` first (it must be): no stray `my.ini` changes user, host or port.
+    /// PostgreSQL: `-w` fails instead of prompting should the server ever want a password.
     pub fn command(&self, exe: &Path) -> Command {
         let mut cmd = Command::new(exe);
-        run_hidden(&mut cmd)
-            .arg("--no-defaults")
-            .args(["-uroot", "-h127.0.0.1", "--protocol=TCP"])
-            .arg(format!("-P{}", self.port))
-            .env("MYSQL_PWD", &self.pw);
+        run_hidden(&mut cmd);
+        if self.pg {
+            cmd.args(["-h", "127.0.0.1", "-p", &self.port.to_string(), "-U", "postgres", "-w"]).env("PGCONNECT_TIMEOUT", "10");
+        } else {
+            cmd.arg("--no-defaults")
+                .args(["-uroot", "-h127.0.0.1", "--protocol=TCP"])
+                .arg(format!("-P{}", self.port))
+                .env("MYSQL_PWD", &self.pw);
+        }
         cmd
     }
 
-    /// Runs statements sent on stdin; returns the batch output (`-N -B`: no headers, tabs).
-    pub fn sql(&self, db: Option<&str>, statements: &str) -> Result<String, String> {
+    /// The client reading SQL on stdin into `db`; `batch` prints bare tab-separated rows.
+    /// `psql` gets `-X` (no `.psqlrc`) and stops at the first error like the mysql client.
+    pub fn client(&self, db: Option<&str>, batch: bool) -> Command {
         let mut cmd = self.command(&self.client);
-        cmd.args(["-N", "-B"]);
-        if let Some(db) = db {
-            cmd.arg(db);
+        if self.pg {
+            cmd.args(["-X", "-q", "-v", "ON_ERROR_STOP=1"]);
+            if batch {
+                cmd.args(["-A", "-t", "-F", "\t"]);
+            }
+            cmd.args(["-d", db.unwrap_or("postgres")]);
+        } else {
+            cmd.args(if batch { &["-N", "-B"][..] } else { &["--default-character-set=utf8mb4"][..] });
+            cmd.args(db);
         }
-        let mut child = cmd
+        cmd
+    }
+
+    /// `mysqldump`/`pg_dump` of `db` into `dest`; a `.dump` file is PostgreSQL's custom format.
+    pub fn dump_cmd(&self, db: &str, dest: &Path) -> Command {
+        let mut cmd = self.command(&self.dump);
+        if self.pg {
+            cmd.args(["--no-owner", "--no-privileges", "-f"]).arg(dest);
+            if dest.extension().is_some_and(|e| e == "dump") {
+                cmd.arg("-Fc");
+            }
+            cmd.args(["-d", db]);
+        } else {
+            cmd.args(["--single-transaction", "--routines", "--triggers", "--events", "--hex-blob", "--default-character-set=utf8mb4"])
+                .arg(format!("--result-file={}", dest.display()))
+                .arg(db);
+        }
+        cmd
+    }
+
+    /// `pg_restore` of a custom-format dump into `db`, as `owner` so the app's role owns it.
+    pub fn restore_cmd(&self, db: &str, file: &Path, owner: Option<&str>) -> Command {
+        let mut cmd = self.command(&engines::resolve(self.dump.parent().unwrap_or(Path::new("")), "pg_restore"));
+        cmd.args(["--no-owner", "--no-privileges", "-d", db]);
+        if let Some(owner) = owner {
+            cmd.arg(format!("--role={owner}"));
+        }
+        cmd.arg(file);
+        cmd
+    }
+
+    /// Runs statements sent on stdin; returns the batch output (no headers, tabs).
+    pub fn sql(&self, db: Option<&str>, statements: &str) -> Result<String, String> {
+        let mut child = self
+            .client(db, true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -65,18 +116,85 @@ impl Conn {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(statements.as_bytes());
         }
-        let out = child.wait_with_output().map_err(|e| format!("mysql client failed: {e}"))?;
+        let out = child.wait_with_output().map_err(|e| format!("the client failed: {e}"))?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         } else {
             Err(last_lines(&String::from_utf8_lossy(&out.stderr), 3))
         }
     }
+
+    /// `db` with a login user owning it (PostgreSQL) or granted all on it (MySQL).
+    pub fn create_sql(&self, db: &str, user: Option<(&str, &str)>) -> String {
+        if !self.pg {
+            return create_sql(db, user);
+        }
+        match user {
+            Some((user, pw)) => format!(
+                "CREATE ROLE {u} LOGIN PASSWORD {p};\nCREATE DATABASE {d} OWNER {u};\n",
+                u = pg_ident(user),
+                p = pg_literal(pw),
+                d = pg_ident(db)
+            ),
+            None => format!("CREATE DATABASE {};\n", pg_ident(db)),
+        }
+    }
+
+    /// PostgreSQL ends the database's sessions first (13+), or the drop fails.
+    pub fn drop_sql(&self, db: &str) -> String {
+        if self.pg {
+            format!("DROP DATABASE IF EXISTS {} WITH (FORCE);\n", pg_ident(db))
+        } else {
+            format!("DROP DATABASE IF EXISTS `{db}`;\n")
+        }
+    }
+
+    /// The role owning `db` when it is not `postgres`: imports run as it, so the app's own
+    /// role owns the tables (it could not alter tables owned by `postgres`).
+    fn pg_owner(&self, db: &str) -> Result<Option<String>, String> {
+        if !self.pg {
+            return Ok(None);
+        }
+        let out = self.sql(None, &format!("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = {};", pg_literal(db)))?;
+        let owner = out.trim();
+        Ok((!owner.is_empty() && owner != "postgres").then(|| owner.to_string()))
+    }
+}
+
+/// Collects a child's stderr on a thread so a full pipe never blocks it.
+fn drain(mut err: impl Read + Send + 'static) -> JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = err.read_to_string(&mut text);
+        text
+    })
+}
+
+/// Waits for `child`, sending `step()` every 300 ms. A closed progress channel (the job was
+/// cancelled) kills it.
+fn watch(mut child: Child, progress: &Sender<String>, step: impl Fn() -> String) -> Result<(), String> {
+    let err = child.stderr.take().map(drain);
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        if progress.send(step()).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(String::from("cancelled"));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    if status.success() {
+        Ok(())
+    } else {
+        Err(last_lines(&err.and_then(|h| h.join().ok()).unwrap_or_default(), 3))
+    }
 }
 
 fn last_lines(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains("Using a password") && !l.contains("--ssl-verify-server-cert")).collect();
-    let errors: Vec<&str> = lines.iter().copied().filter(|l| l.starts_with("ERROR")).collect();
+    let errors: Vec<&str> = lines.iter().copied().filter(|l| l.contains("ERROR")).collect();
     let lines = if errors.is_empty() { lines } else { errors };
     let text = lines[lines.len().saturating_sub(n)..].join(" | ");
     if text.is_empty() {
@@ -86,10 +204,11 @@ fn last_lines(text: &str, n: usize) -> String {
     }
 }
 
-/// Letters, digits, `_` and `-`, at most 64: safe inside backticks and as a folder name.
+/// Letters, digits, `_` and `-`, at most 63 (PostgreSQL's limit): safe inside backticks or
+/// double quotes and as a folder name.
 pub fn valid_db(name: &str) -> Result<(), String> {
-    if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-        return Err(format!("\"{name}\": use 1–64 letters, digits, _ or -"));
+    if name.is_empty() || name.len() > 63 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Err(format!("\"{name}\": use 1–63 letters, digits, _ or -"));
     }
     if SYSTEM_DBS.contains(&name.to_ascii_lowercase().as_str()) {
         return Err(format!("{name} is a system database"));
@@ -101,8 +220,12 @@ pub fn valid_user(name: &str) -> Result<(), String> {
     if name.is_empty() || name.len() > 32 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return Err(format!("\"{name}\": use 1–32 letters, digits or _"));
     }
-    if name.eq_ignore_ascii_case("root") {
-        return Err(String::from("root already exists"));
+    let lower = name.to_ascii_lowercase();
+    if lower == "root" || lower == "postgres" {
+        return Err(format!("{name} already exists"));
+    }
+    if lower.starts_with("pg_") {
+        return Err(String::from("PostgreSQL reserves names that start with pg_"));
     }
     Ok(())
 }
@@ -131,12 +254,26 @@ fn quote(s: &str) -> String {
     super::mysql::sql_quote(s)
 }
 
+/// A PostgreSQL identifier: `"name"` with `"` doubled.
+pub fn pg_ident(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+/// A PostgreSQL string literal (standard-conforming): `'text'` with `'` doubled.
+pub fn pg_literal(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
 /// (name, bytes) of every user database.
 pub fn list(conn: &Conn) -> Result<Vec<(String, u64)>, String> {
     let out = conn.sql(
         None,
-        "SELECT s.schema_name, COALESCE(SUM(t.data_length + t.index_length), 0) FROM information_schema.schemata s \
-         LEFT JOIN information_schema.tables t ON t.table_schema = s.schema_name GROUP BY s.schema_name ORDER BY s.schema_name;",
+        if conn.pg {
+            "SELECT datname, pg_database_size(oid) FROM pg_database WHERE NOT datistemplate ORDER BY datname;"
+        } else {
+            "SELECT s.schema_name, COALESCE(SUM(t.data_length + t.index_length), 0) FROM information_schema.schemata s \
+             LEFT JOIN information_schema.tables t ON t.table_schema = s.schema_name GROUP BY s.schema_name ORDER BY s.schema_name;"
+        },
     )?;
     Ok(out
         .lines()
@@ -165,18 +302,24 @@ pub enum Source {
     Sql,
     Gz,
     Zip,
+    /// `pg_dump -Fc`: restored by `pg_restore`, which reads the file itself.
+    Custom,
 }
 
 pub fn source_of(path: &Path) -> Result<Source, String> {
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    if name.ends_with(".sql") {
+    let mut magic = [0u8; 5];
+    let custom = fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"PGDMP";
+    if custom || name.ends_with(".dump") || name.ends_with(".backup") {
+        Ok(Source::Custom)
+    } else if name.ends_with(".sql") {
         Ok(Source::Sql)
     } else if name.ends_with(".gz") {
         Ok(Source::Gz)
     } else if name.ends_with(".zip") {
         Ok(Source::Zip)
     } else {
-        Err(format!("{name}: choose a .sql, .sql.gz or .zip file"))
+        Err(format!("{name}: choose a .sql, .sql.gz, .zip or PostgreSQL .dump file"))
     }
 }
 
@@ -206,7 +349,7 @@ fn zip_entry(zip: &Path) -> Result<String, String> {
 /// A child process whose stdout is the decompressed SQL.
 fn decompressor(path: &Path, source: &Source) -> Result<Option<Child>, String> {
     let mut cmd = match source {
-        Source::Sql => return Ok(None),
+        Source::Sql | Source::Custom => return Ok(None),
         Source::Gz if cfg!(windows) => {
             let mut c = Command::new("powershell");
             c.args([
@@ -257,38 +400,48 @@ fn mb(bytes: u64) -> String {
 pub fn import(conn: &Conn, db: &str, file: &Path, progress: &Sender<String>) -> Result<String, String> {
     let source = source_of(file)?;
     let total = fs::metadata(file).map_err(|e| format!("Could not read {}: {e}", file.display()))?.len();
+    let owner = conn.pg_owner(db)?;
+    let partial = format!("{db} may now hold part of the dump: restore a snapshot or drop it.");
+    if source == Source::Custom {
+        if !conn.pg {
+            return Err(format!("{} is a PostgreSQL custom-format dump", file.display()));
+        }
+        let child = conn
+            .restore_cmd(db, file, owner.as_deref())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Could not run pg_restore: {e}"))?;
+        let started = Instant::now();
+        watch(child, progress, || format!("Restoring {} into {db} ({} s)", mb(total), started.elapsed().as_secs()))
+            .map_err(|e| format!("Import into {db} failed: {e}. {partial}"))?;
+        return Ok(format!("Imported {} into {db}", mb(total)));
+    }
     let mut unpack = decompressor(file, &source)?;
     let mut reader: Box<dyn Read> = match unpack.as_mut() {
         Some(child) => Box::new(child.stdout.take().ok_or("no decompressor output")?),
         None => Box::new(fs::File::open(file).map_err(|e| format!("Could not open {}: {e}", file.display()))?),
     };
-    let unpack_err = unpack.as_mut().and_then(|c| c.stderr.take()).map(|mut err| {
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = err.read_to_string(&mut text);
-            text
-        })
-    });
+    let unpack_err = unpack.as_mut().and_then(|c| c.stderr.take()).map(drain);
     let mut client = conn
-        .command(&conn.client)
-        .args(["--default-character-set=utf8mb4", db])
+        .client(Some(db), false)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Could not run {}: {e}", conn.client.display()))?;
-    let client_err = client.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = err.read_to_string(&mut text);
-            text
-        })
-    });
+    let client_err = client.stderr.take().map(drain);
     let mut stdin = client.stdin.take().ok_or("no client input")?;
     let mut buf = vec![0u8; 256 * 1024];
     let (mut done, mut told) = (0u64, Instant::now());
     let mut broken = None;
-    loop {
+    if let Some(owner) = &owner {
+        if let Err(e) = stdin.write_all(format!("SET ROLE {};\n", pg_ident(owner)).as_bytes()) {
+            broken = Some(format!("the client stopped reading: {e}"));
+        }
+    }
+    while broken.is_none() {
         let n = match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
@@ -304,22 +457,35 @@ pub fn import(conn: &Conn, db: &str, file: &Path, progress: &Sender<String>) -> 
         done += n as u64;
         if told.elapsed() >= Duration::from_millis(300) {
             told = Instant::now();
-            let _ = progress.send(match source {
+            let step = match source {
                 Source::Sql => format!("Importing {} of {} ({}%)", mb(done), mb(total), done * 100 / total.max(1)),
                 _ => format!("Importing: {} unpacked", mb(done)),
-            });
+            };
+            if progress.send(step).is_err() {
+                broken = Some(String::from("cancelled"));
+            }
+        }
+    }
+    let cancelled = broken.as_deref() == Some("cancelled");
+    if cancelled {
+        // Not even the statement in flight runs.
+        let _ = client.kill();
+        if let Some(child) = unpack.as_mut() {
+            let _ = child.kill();
         }
     }
     drop(stdin);
     drop(reader);
-    let status = client.wait().map_err(|e| format!("mysql client failed: {e}"))?;
+    let status = client.wait().map_err(|e| format!("the client failed: {e}"))?;
     let client_text = client_err.and_then(|h| h.join().ok()).unwrap_or_default();
     let unpack_ok = match unpack.as_mut() {
         Some(child) => child.wait().map(|s| s.success()).unwrap_or(false),
         None => true,
     };
     let unpack_text = unpack_err.and_then(|h| h.join().ok()).unwrap_or_default();
-    let partial = format!("{db} may now hold part of the dump: restore a snapshot or drop it.");
+    if cancelled {
+        return Err(format!("Import into {db} cancelled. {partial}"));
+    }
     if !status.success() {
         return Err(format!("Import into {db} failed: {}. {partial}", last_lines(&client_text, 3)));
     }
@@ -340,33 +506,16 @@ pub fn import(conn: &Conn, db: &str, file: &Path, progress: &Sender<String>) -> 
 pub fn export(conn: &Conn, db: &str, dest: &Path, compress: bool, progress: &Sender<String>) -> Result<PathBuf, String> {
     let dir = dest.parent().ok_or("no folder")?;
     fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-    let mut child = conn
-        .command(&conn.dump)
-        .args(["--single-transaction", "--routines", "--triggers", "--events", "--hex-blob", "--default-character-set=utf8mb4"])
-        .arg(format!("--result-file={}", dest.display()))
-        .arg(db)
+    let child = conn
+        .dump_cmd(db, dest)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Could not run {}: {e}", conn.dump.display()))?;
-    let err = child.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = err.read_to_string(&mut text);
-            text
-        })
-    });
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(|e| format!("dump failed: {e}"))? {
-            break status;
-        }
-        let _ = progress.send(format!("Exporting {db}: {} written", mb(fs::metadata(dest).map(|m| m.len()).unwrap_or(0))));
-        std::thread::sleep(Duration::from_millis(300));
-    };
-    if !status.success() {
+    if let Err(e) = watch(child, progress, || format!("Exporting {db}: {} written", mb(fs::metadata(dest).map(|m| m.len()).unwrap_or(0)))) {
         let _ = fs::remove_file(dest);
-        return Err(format!("Export of {db} failed: {}", last_lines(&err.and_then(|h| h.join().ok()).unwrap_or_default(), 3)));
+        return Err(format!("Export of {db} failed: {e}"));
     }
     if !compress {
         return Ok(dest.to_path_buf());
@@ -395,7 +544,11 @@ pub fn export(conn: &Conn, db: &str, dest: &Path, compress: bool, progress: &Sen
 pub fn restore(conn: &Conn, db: &str, file: &Path, progress: &Sender<String>) -> Result<String, String> {
     valid_db(db)?;
     let _ = progress.send(format!("Recreating {db}"));
-    conn.sql(None, &format!("DROP DATABASE IF EXISTS `{db}`;\n{}", create_sql(db, None)))?;
+    let create = match conn.pg_owner(db)? {
+        Some(owner) => format!("CREATE DATABASE {} OWNER {};\n", pg_ident(db), pg_ident(&owner)),
+        None => conn.create_sql(db, None),
+    };
+    conn.sql(None, &format!("{}{create}", conn.drop_sql(db)))?;
     import(conn, db, file, progress).map(|_| format!("{db} restored from {}", file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))
 }
 
@@ -447,8 +600,8 @@ pub fn snap_dir(root: &Path, db: &str) -> PathBuf {
     root.join("snapshots").join(db)
 }
 
-/// `<stamp>-<name>.sql[.zip|.gz]`, newest first.
-pub fn snapshots(root: &Path, db: &str) -> Vec<Snap> {
+/// `<stamp>-<name>.sql[.zip|.gz]` (MySQL) or `<stamp>-<name>.dump` (PostgreSQL), newest first.
+pub fn snapshots(root: &Path, db: &str, pg: bool) -> Vec<Snap> {
     let mut out: Vec<Snap> = fs::read_dir(snap_dir(root, db))
         .into_iter()
         .flatten()
@@ -456,7 +609,11 @@ pub fn snapshots(root: &Path, db: &str) -> Vec<Snap> {
         .filter_map(|e| {
             let path = e.path();
             let file = path.file_name()?.to_string_lossy().into_owned();
-            let base = file.strip_suffix(".sql").or_else(|| file.strip_suffix(".sql.zip")).or_else(|| file.strip_suffix(".sql.gz"))?;
+            let base = if pg {
+                file.strip_suffix(".dump")
+            } else {
+                file.strip_suffix(".sql").or_else(|| file.strip_suffix(".sql.zip")).or_else(|| file.strip_suffix(".sql.gz"))
+            }?;
             let (date, rest) = base.split_at_checked(8)?;
             let (time, name) = rest.strip_prefix('-')?.split_at_checked(6)?;
             let name = name.strip_prefix('-').unwrap_or(name).to_string();
@@ -473,8 +630,10 @@ pub fn snapshots(root: &Path, db: &str) -> Vec<Snap> {
 
 pub fn take_snapshot(conn: &Conn, root: &Path, db: &str, name: &str, compress: bool, progress: &Sender<String>) -> Result<PathBuf, String> {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let dest = snap_dir(root, db).join(format!("{}-{}.sql", stamp(secs), snap_slug(name)));
-    export(conn, db, &dest, compress, progress)
+    // PostgreSQL: the custom format, compressed already.
+    let ext = if conn.pg { "dump" } else { "sql" };
+    let dest = snap_dir(root, db).join(format!("{}-{}.{ext}", stamp(secs), snap_slug(name)));
+    export(conn, db, &dest, compress && !conn.pg, progress)
 }
 
 // ---- UI -------------------------------------------------------------------------------------
@@ -525,7 +684,7 @@ fn pick_dump() -> Result<Option<PathBuf>, String> {
         let script = "Add-Type -AssemblyName System.Windows.Forms; [Console]::OutputEncoding = [Text.Encoding]::UTF8; \
             $o = New-Object System.Windows.Forms.Form -Property @{TopMost = $true}; \
             $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Import database dump'; \
-            $d.Filter = 'SQL dumps (*.sql;*.sql.gz;*.gz;*.zip)|*.sql;*.sql.gz;*.gz;*.zip|All files (*.*)|*.*'; \
+            $d.Filter = 'SQL dumps (*.sql;*.sql.gz;*.gz;*.zip;*.dump)|*.sql;*.sql.gz;*.gz;*.zip;*.dump|All files (*.*)|*.*'; \
             if ($d.ShowDialog($o) -eq 'OK') { $d.FileName }";
         let out = run_hidden(Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script]))
             .stdin(Stdio::null())
@@ -540,14 +699,23 @@ fn pick_dump() -> Result<Option<PathBuf>, String> {
     }
 }
 
+/// Engines with a Databases card.
+pub fn has_tools(kind: Kind) -> bool {
+    kind == Kind::Postgres || engines::sql(kind).is_some()
+}
+
 impl EnvState {
     pub(super) fn db_conn(&self, kind: Kind, ver: &str) -> Option<Conn> {
-        let Run::Sql(sql) = engines::get(kind).run else { return None };
         let dir = self.paths.app_dir(kind, ver);
+        if kind == Kind::Postgres {
+            let (client, dump) = (engines::resolve(&dir, "bin/psql"), engines::resolve(&dir, "bin/pg_dump"));
+            return Some(Conn { client, dump, port: self.port("postgres_port"), pw: String::new(), pg: true });
+        }
+        let Run::Sql(sql) = engines::get(kind).run else { return None };
         let mariadb_dump = engines::resolve(&dir, "bin/mariadb-dump");
         let dump = if kind == Kind::Mariadb && mariadb_dump.is_file() { mariadb_dump } else { engines::resolve(&dir, "bin/mysqldump") };
         let pw = self.dbtools.pws.get(&svc_key(kind, ver))?.clone();
-        Some(Conn { client: engines::resolve(&dir, sql.client), dump, port: self.port(sql.port), pw })
+        Some(Conn { client: engines::resolve(&dir, sql.client), dump, port: self.port(sql.port), pw, pg: false })
     }
 
     fn db_refresh(&mut self, conn: Conn) {
@@ -563,9 +731,13 @@ impl EnvState {
         std::thread::spawn(move || {
             let (ptx, prx) = mpsc::channel::<String>();
             let forward = tx.clone();
+            // Cancel drops the job's receiver: the relay ends, and the work's next progress
+            // send fails, which stops its child process.
             let relay = std::thread::spawn(move || {
                 for step in prx {
-                    let _ = forward.send(Msg::Progress(step));
+                    if forward.send(Msg::Progress(step)).is_err() {
+                        break;
+                    }
                 }
             });
             let result = work(&ptx);
@@ -648,26 +820,28 @@ impl EnvState {
     }
 
     fn db_snaps(&mut self) {
+        let pg = self.db_conn_current().is_some_and(|c| c.pg);
         self.dbtools.snaps = match &self.dbtools.selected {
-            Some(db) => snapshots(&self.paths.root, db),
+            Some(db) => snapshots(&self.paths.root, db, pg),
             None => Vec::new(),
         };
     }
 
-    /// The "Databases" card above a MySQL/MariaDB version's files.
+    /// The "Databases" card above a MySQL/MariaDB/PostgreSQL version's files.
     pub(super) fn db_tools(&mut self, ui: &mut Ui, p: &Palette, kind: Kind, ver: &str) {
-        let key = svc_key(kind, ver);
+        // One per version; the supervisor key for MySQL/MariaDB.
+        let key = format!("{}-{ver}", kind.slug());
         if self.dbtools.key != key {
             let pws = std::mem::take(&mut self.dbtools.pws);
             let tried_empty = std::mem::take(&mut self.dbtools.tried_empty);
             self.dbtools = DbTools { key: key.clone(), pws, tried_empty, ..DbTools::default() };
         }
-        if self.sup.is_running(&key) && !self.dbtools.pws.contains_key(&key) && self.dbtools.tried_empty.insert(key.clone()) {
+        let running = self.version_running(kind, ver);
+        if running && !self.dbtools.pws.contains_key(&key) && self.dbtools.tried_empty.insert(key.clone()) {
             self.dbtools.pws.insert(key.clone(), String::new());
         }
         let conn = self.db_conn(kind, ver);
         self.db_poll(conn.as_ref(), ui);
-        let running = self.sup.is_running(&key);
         let label = format!("{} {ver}", kind.label());
         card(ui, p, |ui| {
             ui.set_width(ui.available_width());
@@ -728,7 +902,7 @@ impl EnvState {
                     }
                 }));
             }
-            if ghost_button(ui, "Forget password", Icon::Lock, p).clicked() {
+            if !conn.pg && ghost_button(ui, "Forget password", Icon::Lock, p).clicked() {
                 let key = t.key.clone();
                 action = Some(Box::new(move |s: &mut EnvState| {
                     s.dbtools.pws.remove(&key);
@@ -742,7 +916,15 @@ impl EnvState {
             }
         });
         if let Some(job) = &t.job {
-            ui.label(RichText::new(format!("{}: {}", job.label, if job.progress.is_empty() { "working…" } else { &job.progress })).color(p.accent_text).size(11.0));
+            let mut cancel = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{}: {}", job.label, if job.progress.is_empty() { "working…" } else { &job.progress })).color(p.accent_text).size(11.0));
+                cancel = ghost_button(ui, "Cancel", Icon::Close, p).clicked();
+            });
+            if cancel {
+                t.message = Some((false, format!("{}: cancelled; the database may be partly changed", job.label)));
+                t.job = None;
+            }
         }
         if let Some((ok, text)) = &t.message {
             ui.add(egui::Label::new(RichText::new(text).color(if *ok { p.success } else { p.danger }).size(11.0)).wrap());
@@ -787,7 +969,8 @@ impl EnvState {
                         action = Some(Box::new(move |s: &mut EnvState| {
                             s.db_job(format!("Create {db}"), move |_| {
                                 let pair = user.as_deref().zip(pw.as_deref());
-                                c.sql(None, &create_sql(&db, pair)).map(|_| match user {
+                                c.sql(None, &c.create_sql(&db, pair)).map(|_| match user {
+                                    Some(u) if c.pg => format!("Created {db} and role {u} (owner of {db})"),
                                     Some(u) => format!("Created {db} and user {u} (all privileges on {db})"),
                                     None => format!("Created {db}"),
                                 })
@@ -827,7 +1010,7 @@ impl EnvState {
             ui.label(RichText::new(&db).color(p.text).font(super::super::theme::bold(13.0)));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut t.import_path).margin(egui::Margin::symmetric(8, 5)).desired_width(320.0).hint_text("dump.sql, dump.sql.gz or dump.zip"));
+                ui.add(egui::TextEdit::singleline(&mut t.import_path).margin(egui::Margin::symmetric(8, 5)).desired_width(320.0).hint_text(if conn.pg { "dump.sql, .sql.gz, .zip or pg_dump .dump" } else { "dump.sql, dump.sql.gz or dump.zip" }));
                 if t.pick_rx.is_none() && ghost_button(ui, "Browse", Icon::Folder, p).clicked() {
                     let (tx, rx) = mpsc::channel();
                     std::thread::spawn(move || {
@@ -918,7 +1101,7 @@ impl EnvState {
                         t.selected = None;
                         let (c, db) = (conn.clone(), db.clone());
                         action = Some(Box::new(move |s: &mut EnvState| {
-                            s.db_job(format!("Drop {db}"), move |_| valid_db(&db).and_then(|_| c.sql(None, &format!("DROP DATABASE `{db}`;"))).map(|_| format!("Dropped {db}")))
+                            s.db_job(format!("Drop {db}"), move |_| valid_db(&db).and_then(|_| c.sql(None, &c.drop_sql(&db))).map(|_| format!("Dropped {db}")))
                         }));
                     }
                 }
@@ -941,7 +1124,58 @@ mod tests {
     use super::*;
 
     fn conn() -> Conn {
-        Conn { client: PathBuf::from("mysql"), dump: PathBuf::from("mysqldump"), port: 3306, pw: String::from("s3cret pw") }
+        Conn { client: PathBuf::from("mysql"), dump: PathBuf::from("mysqldump"), port: 3306, pw: String::from("s3cret pw"), pg: false }
+    }
+
+    fn pg() -> Conn {
+        Conn { client: PathBuf::from("pg/bin/psql"), dump: PathBuf::from("pg/bin/pg_dump"), port: 15432, pw: String::new(), pg: true }
+    }
+
+    fn args(cmd: &Command) -> Vec<String> {
+        cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn pg_quoting_and_sql() {
+        assert_eq!(pg_ident("shop"), "\"shop\"");
+        assert_eq!(pg_ident("a\"b"), "\"a\"\"b\"");
+        assert_eq!(pg_literal("p'w\\"), "'p''w\\'");
+        assert!(valid_db("shop-2").is_ok());
+        for bad in ["postgres", "Template1", "a\"b", "a'b", "x=y", &"x".repeat(64)] {
+            assert!(valid_db(bad).is_err(), "{bad}");
+        }
+        assert!(valid_db(&"x".repeat(63)).is_ok());
+        for bad in ["postgres", "PG_monitor", "a-b"] {
+            assert!(valid_user(bad).is_err(), "{bad}");
+        }
+        let c = pg();
+        assert_eq!(c.create_sql("shop-2", Some(("shop", "p'w"))), "CREATE ROLE \"shop\" LOGIN PASSWORD 'p''w';\nCREATE DATABASE \"shop-2\" OWNER \"shop\";\n");
+        assert_eq!(c.create_sql("shop", None), "CREATE DATABASE \"shop\";\n");
+        assert_eq!(c.drop_sql("shop"), "DROP DATABASE IF EXISTS \"shop\" WITH (FORCE);\n");
+        assert_eq!(conn().drop_sql("shop"), "DROP DATABASE IF EXISTS `shop`;\n");
+        assert_eq!(conn().create_sql("uji_a", None), create_sql("uji_a", None));
+    }
+
+    #[test]
+    fn pg_command_lines() {
+        let c = pg();
+        let conn_args = ["-h", "127.0.0.1", "-p", "15432", "-U", "postgres", "-w"];
+        let batch = c.client(None, true);
+        assert_eq!(args(&batch), [&conn_args[..], &["-X", "-q", "-v", "ON_ERROR_STOP=1", "-A", "-t", "-F", "\t", "-d", "postgres"]].concat());
+        assert_eq!(batch.get_program(), "pg/bin/psql");
+        assert_eq!(args(&c.client(Some("shop"), false))[7..], ["-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", "shop"]);
+        let plain = c.dump_cmd("shop", Path::new("out/shop.sql"));
+        assert_eq!(args(&plain)[7..], ["--no-owner", "--no-privileges", "-f", "out/shop.sql", "-d", "shop"]);
+        let custom = c.dump_cmd("shop", Path::new("snaps/x.dump"));
+        assert_eq!(args(&custom)[7..], ["--no-owner", "--no-privileges", "-f", "snaps/x.dump", "-Fc", "-d", "shop"]);
+        let restore = c.restore_cmd("shop", Path::new("snaps/x.dump"), Some("shop"));
+        assert_eq!(restore.get_program(), engines::resolve(Path::new("pg/bin"), "pg_restore").as_os_str());
+        assert_eq!(args(&restore)[7..], ["--no-owner", "--no-privileges", "-d", "shop", "--role=shop", "snaps/x.dump"]);
+        assert!(restore.get_envs().all(|(k, _)| k != "MYSQL_PWD" && k != "PGPASSWORD"));
+        // MySQL keeps its lines.
+        assert_eq!(args(&conn().client(Some("shop"), true))[4..], ["-P3306", "-N", "-B", "shop"]);
+        assert_eq!(args(&conn().client(Some("shop"), false))[5..], ["--default-character-set=utf8mb4", "shop"]);
+        assert!(args(&conn().dump_cmd("shop", Path::new("a.sql"))).iter().any(|a| a == "--result-file=a.sql"));
     }
 
     #[test]
@@ -982,13 +1216,213 @@ mod tests {
         let root = std::env::temp_dir().join(format!("glint-snaps-{}", std::process::id()));
         let dir = snap_dir(&root, "shop");
         fs::create_dir_all(&dir).unwrap();
-        for f in ["20261201-101500-first.sql", "20261202-090000-second.sql.zip", "notes.txt", "2026-bad.sql"] {
+        for f in ["20261201-101500-first.sql", "20261202-090000-second.sql.zip", "notes.txt", "2026-bad.sql", "20261203-080000-pg-one.dump"] {
             fs::write(dir.join(f), "x").unwrap();
         }
-        let list = snapshots(&root, "shop");
+        let list = snapshots(&root, "shop", false);
         assert_eq!(list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["second", "first"]);
         assert_eq!(list[1].when, "2026-12-01 10:15 UTC");
+        let pg = snapshots(&root, "shop", true);
+        assert_eq!(pg.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["pg-one"]);
+        assert_eq!(source_of(&pg[0].path), Ok(Source::Custom));
+        let sniffed = dir.join("custom.sql");
+        fs::write(&sniffed, b"PGDMP\x01\x10").unwrap();
+        assert_eq!(source_of(&sniffed), Ok(Source::Custom));
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// `dump` as `uji.sql`, `uji.sql.gz` and `uji.zip` in `dir`.
+    fn fixtures(dir: &Path, dump: &str) -> (PathBuf, PathBuf, PathBuf) {
+        fs::create_dir_all(dir).unwrap();
+        let sql_file = dir.join("uji.sql");
+        fs::write(&sql_file, dump).unwrap();
+        let gz_file = dir.join("uji.sql.gz");
+        let zip_file = dir.join("uji.zip");
+        let _ = fs::remove_file(&gz_file);
+        let _ = fs::remove_file(&zip_file);
+        #[cfg(windows)]
+        {
+            let script = "$i=[IO.File]::OpenRead($env:A); $o=[IO.File]::Create($env:B); $g=New-Object IO.Compression.GZipStream($o,[IO.Compression.CompressionMode]::Compress); $i.CopyTo($g); $g.Close(); $i.Close()";
+            assert!(Command::new("powershell").args(["-NoProfile", "-Command", script]).env("A", &sql_file).env("B", &gz_file).status().unwrap().success());
+            assert!(Command::new("tar").args(["-a", "-c", "-f"]).arg(&zip_file).arg("-C").arg(dir).arg("uji.sql").status().unwrap().success());
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(Command::new("sh").arg("-c").arg("gzip -kc \"$1\" > \"$2\"").arg("x").arg(&sql_file).arg(&gz_file).status().unwrap().success());
+            assert!(Command::new("zip").arg("-j").arg(&zip_file).arg(&sql_file).status().unwrap().success());
+        }
+        (sql_file, gz_file, zip_file)
+    }
+
+    /// PostgreSQL end to end on a scratch root, installed through glint (downloaded into the
+    /// scratch root: `LOCALAPPDATA` points there too), initdb and start on port 15432. A
+    /// database with its owner role, imports (.sql, .sql.gz, .zip, a broken file), export,
+    /// a cancelled export, snapshot, change, restore, a custom-format import, the card laid
+    /// out headlessly with the restore confirm step, drop, stop; then the port is free and no
+    /// process runs from the scratch root.
+    #[test]
+    #[ignore]
+    fn real_pg_tools() {
+        use super::super::scratch;
+        use super::super::super::theme;
+        let local = scratch::root("pg").join("local");
+        fs::create_dir_all(&local).unwrap();
+        std::env::set_var("LOCALAPPDATA", &local);
+        let (mut env, settings) = scratch::env("pg", &[("postgres_port", 15432)], &[Kind::Postgres]);
+        let ver = env.active(Kind::Postgres).unwrap();
+        let label = format!("[PostgreSQL {ver}]");
+        env.start_engine(Kind::Postgres, &ver).unwrap();
+        scratch::wait(&mut env, "postgres start", 300, |e| e.version_running(Kind::Postgres, &ver) || e.last_error.is_some());
+        assert!(env.last_error.is_none(), "{:?}", env.last_error);
+        let conn = env.db_conn(Kind::Postgres, &ver).expect("conn");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while conn.sql(None, "SELECT 1;").is_err() {
+            assert!(Instant::now() < deadline, "postgres on 15432");
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        println!("{label} up on 15432, data {}", env.paths.data_ver(Kind::Postgres, &ver).display());
+        let (tx, _rx) = mpsc::channel();
+        let count = |c: &Conn, db: &str| -> String {
+            c.sql(Some(db), "SELECT (SELECT COUNT(*) FROM pg_tables WHERE schemaname = 'public'), (SELECT COUNT(*) FROM t1), (SELECT COUNT(*) FROM t2);")
+                .map(|o| o.split_whitespace().collect::<Vec<_>>().join("/"))
+                .unwrap_or_else(|e| format!("error: {e}"))
+        };
+        let owners = |c: &Conn, db: &str| c.sql(Some(db), "SELECT string_agg(DISTINCT tableowner, ',') FROM pg_tables WHERE schemaname = 'public';").unwrap().trim().to_string();
+        let names = |c: &Conn| list(c).unwrap().into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        conn.sql(None, &format!("{}{}DROP ROLE IF EXISTS uji_pg;", conn.drop_sql("uji_pg"), conn.drop_sql("uji_pg2"))).unwrap();
+
+        // Create with an owner role that can log in.
+        let pw = new_password();
+        conn.sql(None, &conn.create_sql("uji_pg", Some(("uji_pg", &pw)))).unwrap();
+        let role = conn
+            .sql(None, "SELECT r.rolcanlogin, r.rolpassword LIKE 'SCRAM-SHA-256$%', pg_get_userbyid(d.datdba) FROM pg_authid r, pg_database d WHERE r.rolname = 'uji_pg' AND d.datname = 'uji_pg';")
+            .unwrap();
+        println!("{label} role uji_pg: login/scram/db owner = {}", role.trim().replace('\t', "/"));
+        assert_eq!(role.trim(), "t\tt\tuji_pg");
+        let out = conn.client(Some("uji_pg"), true).args(["-U", "uji_pg", "-c", "SELECT current_user"]).stdin(Stdio::null()).output().unwrap();
+        println!("{label} as uji_pg: {}", String::from_utf8_lossy(&out.stdout).trim());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "uji_pg");
+        assert!(names(&conn).contains(&String::from("uji_pg")));
+        assert!(!names(&conn).iter().any(|n| n == "postgres" || n.starts_with("template")));
+
+        // Imports, each into a fresh database owned by uji_pg.
+        let mut dump = String::from("DROP TABLE IF EXISTS t1, t2;\nCREATE TABLE t1 (id SERIAL PRIMARY KEY, name VARCHAR(50));\nCREATE TABLE t2 (id INT PRIMARY KEY, note TEXT);\n");
+        for i in 0..250 {
+            dump.push_str(&format!("INSERT INTO t1 (name) VALUES ('row {i} ''quoted''');\n"));
+        }
+        for i in 0..40 {
+            dump.push_str(&format!("INSERT INTO t2 VALUES ({i}, 'note {i}');\n"));
+        }
+        let dir = scratch::root("pg").join("dumps");
+        let (sql_file, gz_file, zip_file) = fixtures(&dir, &dump);
+        let fresh = format!("{}CREATE DATABASE uji_pg OWNER uji_pg;", conn.drop_sql("uji_pg"));
+        for file in [&sql_file, &zip_file, &gz_file] {
+            conn.sql(None, &fresh).unwrap();
+            let result = import(&conn, "uji_pg", file, &tx);
+            println!("{label} import {}: {result:?} -> tables/t1/t2 = {}, owner {}", file.file_name().unwrap().to_string_lossy(), count(&conn, "uji_pg"), owners(&conn, "uji_pg"));
+            assert!(result.is_ok());
+            assert_eq!(count(&conn, "uji_pg"), "2/250/40");
+            assert_eq!(owners(&conn, "uji_pg"), "uji_pg");
+        }
+        let broken = dir.join("broken.sql");
+        fs::write(&broken, "CREATE TABLE half (id INT);\nINSERT INTO half VALUES (1);\nTHIS IS NOT SQL;\nINSERT INTO half VALUES (2);\n").unwrap();
+        let result = import(&conn, "uji_pg", &broken, &tx);
+        println!("{label} broken .sql: {result:?}");
+        assert!(result.as_ref().is_err_and(|e| e.contains("may now hold part") && e.contains("ERROR")), "{result:?}");
+        conn.sql(Some("uji_pg"), "DROP TABLE IF EXISTS half;").unwrap();
+
+        // Export (plain SQL), and an export cancelled through its progress channel.
+        let root = env.paths.root.clone();
+        let exported = export(&conn, "uji_pg", &root.join("exports").join("uji_pg-test.sql"), false, &tx).unwrap();
+        let text = fs::read_to_string(&exported).unwrap();
+        println!("{label} export: {} ({} bytes)", exported.display(), text.len());
+        assert!(text.contains("CREATE TABLE public.t1") && !text.contains("CREATE DATABASE") && !text.contains("OWNER TO"), "export");
+        let (gone, rx) = mpsc::channel();
+        drop(rx);
+        let cancelled = export(&conn, "uji_pg", &root.join("exports").join("uji_pg-cancel.sql"), false, &gone);
+        println!("{label} cancelled export: {cancelled:?}");
+        assert!(cancelled.is_err_and(|e| e.contains("cancelled")));
+        assert!(!root.join("exports").join("uji_pg-cancel.sql").exists());
+
+        // Snapshot, change, restore.
+        let snap = take_snapshot(&conn, &root, "uji_pg", "before change", true, &tx).unwrap();
+        let snaps = snapshots(&root, "uji_pg", true);
+        println!("{label} snapshot: {} ({} listed, newest {:?} {} {} bytes)", snap.display(), snaps.len(), snaps[0].name, snaps[0].when, snaps[0].size);
+        assert_eq!((snaps[0].path.as_path(), snaps[0].name.as_str()), (snap.as_path(), "before-change"));
+        assert_eq!(source_of(&snap), Ok(Source::Custom));
+        conn.sql(Some("uji_pg"), "DELETE FROM t1 WHERE id > 10; DROP TABLE t2;").unwrap();
+        println!("{label} after the change: {}", count(&conn, "uji_pg"));
+        let result = restore(&conn, "uji_pg", &snap, &tx);
+        println!("{label} restore: {result:?} -> {}, owner {}", count(&conn, "uji_pg"), owners(&conn, "uji_pg"));
+        assert!(result.is_ok());
+        assert_eq!(count(&conn, "uji_pg"), "2/250/40");
+        assert_eq!(owners(&conn, "uji_pg"), "uji_pg");
+        assert_eq!(conn.pg_owner("uji_pg").unwrap().as_deref(), Some("uji_pg"));
+
+        // A custom-format dump imported into another database.
+        conn.sql(None, "CREATE DATABASE uji_pg2;").unwrap();
+        let result = import(&conn, "uji_pg2", &snap, &tx);
+        println!("{label} pg_restore import into uji_pg2: {result:?} -> {}", count(&conn, "uji_pg2"));
+        assert_eq!(count(&conn, "uji_pg2"), "2/250/40");
+        let sizes = list(&conn).unwrap();
+        println!("{label} databases with size: {sizes:?}");
+
+        // The card, laid out headlessly: list, selection with snapshots, restore confirm.
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        theme::apply(&ctx, &settings);
+        let p = Palette::from_settings(&settings);
+        let frame = |env: &mut EnvState| -> String {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| env.db_tools(ui, &p, Kind::Postgres, &ver));
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let t = Instant::now();
+        while env.dbtools.dbs.is_empty() || env.dbtools.list_rx.is_some() {
+            frame(&mut env);
+            assert!(t.elapsed() < Duration::from_secs(20), "list: {:?}", env.dbtools.message);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        env.dbtools.selected = Some(String::from("uji_pg"));
+        env.db_snaps();
+        env.dbtools.restore_confirm = Some(snap.clone());
+        let text = frame(&mut env);
+        let shown = text.lines().filter(|l| l.contains("uji_pg") || l.contains("before-change") || l.contains("Replace")).collect::<Vec<_>>();
+        println!("{label} card: {} text shapes; {shown:?}", text.lines().count());
+        for needle in ["Databases", "uji_pg2", "before-change", "Replace uji_pg with this snapshot?", "Take snapshot", "Export", "Drop database"] {
+            assert!(text.contains(needle), "card lacks {needle}: {text}");
+        }
+        assert!(!text.contains("Forget password") && !text.contains("Root password") && !text.contains("ID clash") && !text.contains("Double use"), "{text}");
+
+        // Drop, stop, nothing left.
+        conn.sql(None, &format!("{}{}DROP ROLE uji_pg;", conn.drop_sql("uji_pg"), conn.drop_sql("uji_pg2"))).unwrap();
+        assert!(!names(&conn).iter().any(|n| n.starts_with("uji_pg")));
+        let logs: String = fs::read_dir(env.paths.logs()).into_iter().flatten().flatten().filter_map(|e| fs::read_to_string(e.path()).ok()).collect();
+        assert!(!logs.contains(&pw), "the role's password reached a log");
+        env.stop_engine(Kind::Postgres, &ver);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while super::super::super::services::port_open(15432) {
+            assert!(Instant::now() < deadline, "15432 still open");
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        #[cfg(windows)]
+        {
+            let out = Command::new("powershell")
+                .args(["-NoProfile", "-Command", "@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($env:R) }).Count"])
+                .env("R", scratch::root("pg"))
+                .output()
+                .unwrap();
+            let left = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            println!("{label} stopped: port 15432 closed, processes left under the scratch root: {left}");
+            assert_eq!(left, "0");
+        }
     }
 
     /// Create, import (.sql, .sql.gz, .zip, and a broken file), snapshot, change, restore,
@@ -1069,23 +1503,7 @@ mod tests {
             for i in 0..40 {
                 dump.push_str(&format!("INSERT INTO t2 VALUES ({i}, 'note {i}');\n"));
             }
-            let sql_file = dir.join("uji.sql");
-            fs::write(&sql_file, &dump).unwrap();
-            let gz_file = dir.join("uji.sql.gz");
-            let zip_file = dir.join("uji.zip");
-            let _ = fs::remove_file(&gz_file);
-            let _ = fs::remove_file(&zip_file);
-            #[cfg(windows)]
-            {
-                let script = "$i=[IO.File]::OpenRead($env:A); $o=[IO.File]::Create($env:B); $g=New-Object IO.Compression.GZipStream($o,[IO.Compression.CompressionMode]::Compress); $i.CopyTo($g); $g.Close(); $i.Close()";
-                assert!(Command::new("powershell").args(["-NoProfile", "-Command", script]).env("A", &sql_file).env("B", &gz_file).status().unwrap().success());
-                assert!(Command::new("tar").args(["-a", "-c", "-f"]).arg(&zip_file).arg("-C").arg(&dir).arg("uji.sql").status().unwrap().success());
-            }
-            #[cfg(not(windows))]
-            {
-                assert!(Command::new("sh").arg("-c").arg("gzip -kc \"$1\" > \"$2\"").arg("x").arg(&sql_file).arg(&gz_file).status().unwrap().success());
-                assert!(Command::new("zip").arg("-j").arg(&zip_file).arg(&sql_file).status().unwrap().success());
-            }
+            let (sql_file, gz_file, zip_file) = fixtures(&dir, &dump);
             for file in [&sql_file, &gz_file, &zip_file] {
                 conn.sql(None, "DROP DATABASE IF EXISTS uji_a; CREATE DATABASE uji_a;").unwrap();
                 let result = import(&conn, "uji_a", file, &tx);
@@ -1108,7 +1526,7 @@ mod tests {
             // Snapshot, change, restore.
             let root = env.paths.root.clone();
             let snap = take_snapshot(&conn, &root, "uji_a", "before change", true, &tx).unwrap();
-            let snaps = snapshots(&root, "uji_a");
+            let snaps = snapshots(&root, "uji_a", false);
             println!("{label} snapshot: {} ({} listed, newest {:?} {} {} bytes)", snap.display(), snaps.len(), snaps[0].name, snaps[0].when, snaps[0].size);
             assert_eq!(snaps[0].path, snap);
             assert_eq!(snaps[0].name, "before-change");

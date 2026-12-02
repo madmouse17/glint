@@ -104,10 +104,10 @@ pub fn site_for(dir: &Path, host: &str, php: &str, web: Web) -> (Site, Option<St
     }
 }
 
-/// `.env` keys that point a Laravel app at a new MySQL database and its own user.
-pub fn db_env(port: u16, db: &str, user: &str, pw: &str) -> Vec<(&'static str, String)> {
+/// `.env` keys that point a Laravel app at a new MySQL or PostgreSQL database and its own user.
+pub fn db_env(pg: bool, port: u16, db: &str, user: &str, pw: &str) -> Vec<(&'static str, String)> {
     vec![
-        ("DB_CONNECTION", String::from("mysql")),
+        ("DB_CONNECTION", String::from(if pg { "pgsql" } else { "mysql" })),
         ("DB_HOST", String::from("127.0.0.1")),
         ("DB_PORT", port.to_string()),
         ("DB_DATABASE", db.to_string()),
@@ -124,7 +124,7 @@ pub struct NewProject {
     pub flavor: &'static str,
     pub bun: bool,
     pub url: String,
-    /// Laravel: create a MySQL database and user named after the project, set in `.env`.
+    /// Laravel: create a database and user named after the project, set in `.env`.
     pub create_db: bool,
     pub error: Option<String>,
     pub task: Option<Task>,
@@ -211,11 +211,11 @@ fn flatten_wordpress(dir: &Path) -> Result<(), String> {
 }
 
 impl EnvState {
-    /// The MySQL or MariaDB server that is running, for the Laravel database option.
+    /// The MySQL, MariaDB or PostgreSQL server that is running, for the Laravel database option.
     fn project_db_server(&self) -> Option<(Kind, String)> {
-        [Kind::Mysql, Kind::Mariadb].into_iter().find_map(|kind| {
+        [Kind::Mysql, Kind::Mariadb, Kind::Postgres].into_iter().find_map(|kind| {
             let ver = self.active(kind)?;
-            self.sup.is_running(&svc_key(kind, &ver)).then_some((kind, ver))
+            self.version_running(kind, &ver).then_some((kind, ver))
         })
     }
 
@@ -311,9 +311,10 @@ impl EnvState {
         Ok((host, steps.join(". ")))
     }
 
-    /// A database and user named after the project on the running MySQL/MariaDB, written to `.env`.
+    /// A database and user named after the project on the running MySQL/MariaDB/PostgreSQL,
+    /// written to `.env`.
     fn project_db(&mut self, dir: &Path, name: &str) -> Result<String, String> {
-        let (kind, ver) = self.project_db_server().ok_or_else(|| String::from("MySQL is not running"))?;
+        let (kind, ver) = self.project_db_server().ok_or_else(|| String::from("no database server is running"))?;
         // glint's servers start with an empty root password until the user sets one.
         self.dbtools.pws.entry(svc_key(kind, &ver)).or_default();
         let conn = self.db_conn(kind, &ver).ok_or_else(|| String::from("unlock the server on its Databases card first"))?;
@@ -322,10 +323,10 @@ impl EnvState {
         dbtools::valid_db(&db)?;
         dbtools::valid_user(&user)?;
         let pw = dbtools::new_password();
-        conn.sql(None, &dbtools::create_sql(&db, Some((&user, &pw))))?;
+        conn.sql(None, &conn.create_sql(&db, Some((&user, &pw))))?;
         let file = dir.join(".env");
         let text = fs::read_to_string(&file).map_err(|e| format!("Could not read {}: {e}", file.display()))?;
-        let pairs = db_env(conn.port, &db, &user, &pw);
+        let pairs = db_env(conn.pg, conn.port, &db, &user, &pw);
         let pairs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
         fs::write(&file, dotenv::set(&text, &pairs)).map_err(|e| format!("Could not write {}: {e}", file.display()))?;
         Ok(db)
@@ -412,8 +413,8 @@ impl EnvState {
                         ui.label(RichText::new("Database").color(p.muted).size(11.0));
                         let mut on = np.create_db && db_running;
                         if ui
-                            .add_enabled(db_running, egui::Checkbox::new(&mut on, "Create a MySQL database and user named after it, set in .env"))
-                            .on_disabled_hover_text("Start MySQL or MariaDB on the Environment page first")
+                            .add_enabled(db_running, egui::Checkbox::new(&mut on, "Create a database and user named after it, set in .env"))
+                            .on_disabled_hover_text("Start MySQL, MariaDB or PostgreSQL on the Environment page first")
                             .changed()
                         {
                             np.create_db = on;
@@ -606,8 +607,9 @@ mod tests {
         assert_eq!((site.root, site.proxy), (wp.clone(), None));
         let hello = make("hello", &[("index.php", "<?php")]);
         assert_eq!(site_for(&hello, "hello.test", "8.3.0", Web::Apache).0.root, hello);
-        let pairs = db_env(13406, "blog", "blog", "pw");
+        let pairs = db_env(false, 13406, "blog", "blog", "pw");
         assert_eq!(dotenv::set("DB_CONNECTION=sqlite\n# DB_DATABASE=laravel\n", &pairs.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>()), "DB_CONNECTION=mysql\n# DB_DATABASE=laravel\nDB_HOST=127.0.0.1\nDB_PORT=13406\nDB_DATABASE=blog\nDB_USERNAME=blog\nDB_PASSWORD=pw\n");
+        assert_eq!(db_env(true, 15432, "blog", "blog", "pw")[..2], [("DB_CONNECTION", String::from("pgsql")), ("DB_HOST", String::from("127.0.0.1"))]);
         let _ = fs::remove_dir_all(base);
     }
 
