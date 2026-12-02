@@ -541,7 +541,7 @@ fn pick_dump() -> Result<Option<PathBuf>, String> {
 }
 
 impl EnvState {
-    fn db_conn(&self, kind: Kind, ver: &str) -> Option<Conn> {
+    pub(super) fn db_conn(&self, kind: Kind, ver: &str) -> Option<Conn> {
         let Run::Sql(sql) = engines::get(kind).run else { return None };
         let dir = self.paths.app_dir(kind, ver);
         let mariadb_dump = engines::resolve(&dir, "bin/mariadb-dump");

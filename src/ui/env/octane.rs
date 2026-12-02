@@ -5,7 +5,9 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -130,6 +132,9 @@ pub struct Task {
     pub lines: Vec<String>,
     rx: Receiver<Line>,
     pub done: Option<bool>,
+    /// The running command's pid (0 between commands) and the Cancel flag.
+    pid: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
 }
 
 enum Line {
@@ -141,8 +146,13 @@ impl Task {
     /// `prepare` builds each command (the site's PATH and env); a failing one ends the run.
     pub fn spawn(title: String, cwd: PathBuf, commands: Vec<String>, prepare: impl Fn(&str) -> std::process::Command + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
+        let (pid, stop) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(false)));
+        let (pid_w, stop_w) = (pid.clone(), stop.clone());
         std::thread::spawn(move || {
             for line in commands {
+                if stop_w.load(Ordering::Relaxed) {
+                    break;
+                }
                 let _ = tx.send(Line::Text(format!("> {line}")));
                 let mut cmd = prepare(&line);
                 cmd.current_dir(&cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -154,6 +164,11 @@ impl Task {
                         return;
                     }
                 };
+                pid_w.store(child.id(), Ordering::Relaxed);
+                // Cancel may have come while it started: it saw no pid to kill.
+                if stop_w.load(Ordering::Relaxed) {
+                    super::platform::kill_tree(child.id(), true);
+                }
                 let readers: Vec<_> = [child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>)]
                     .into_iter()
                     .flatten()
@@ -170,15 +185,33 @@ impl Task {
                     let _ = r.join();
                 }
                 let ok = child.wait().is_ok_and(|s| s.success());
+                pid_w.store(0, Ordering::Relaxed);
+                if stop_w.load(Ordering::Relaxed) {
+                    break;
+                }
                 if !ok {
                     let _ = tx.send(Line::Text(String::from("failed; the commands after it were not run")));
                     let _ = tx.send(Line::Done(false));
                     return;
                 }
             }
-            let _ = tx.send(Line::Done(true));
+            if stop_w.load(Ordering::Relaxed) {
+                let _ = tx.send(Line::Text(String::from("cancelled")));
+                let _ = tx.send(Line::Done(false));
+            } else {
+                let _ = tx.send(Line::Done(true));
+            }
         });
-        Self { title, lines: Vec::new(), rx, done: None }
+        Self { title, lines: Vec::new(), rx, done: None, pid, stop }
+    }
+
+    /// Kills the running command with everything it started; the commands after it do not run.
+    pub fn cancel(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let pid = self.pid.load(Ordering::Relaxed);
+        if pid != 0 {
+            super::platform::kill_tree(pid, true);
+        }
     }
 
     /// Takes the lines that arrived; true while it still runs.
@@ -236,6 +269,27 @@ mod tests {
         assert_eq!(missing_exts(&req, &loaded), ["intl", "redis"]);
         assert!(required_exts(Path::new("Z:/nope")).is_empty());
         let _ = fs::remove_dir_all(p);
+    }
+
+    /// Cancel kills the running command's tree; the next command never runs.
+    #[test]
+    fn cancel_stops_the_run() {
+        let long = if cfg!(windows) { "ping -n 30 127.0.0.1 >NUL" } else { "sleep 30" };
+        let mut task = Task::spawn(String::from("t"), std::env::temp_dir(), vec![long.to_string(), String::from("echo after")], |l| super::super::siteprocs::shell(l));
+        let start = std::time::Instant::now();
+        while task.lines.is_empty() {
+            task.poll();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        task.cancel();
+        while task.poll() {
+            assert!(start.elapsed().as_secs() < 15, "still running");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(task.done, Some(false));
+        assert_eq!(task.lines.last().map(String::as_str), Some("cancelled"));
+        assert!(!task.lines.iter().any(|l| l.contains("after")), "{:?}", task.lines);
     }
 
     #[test]

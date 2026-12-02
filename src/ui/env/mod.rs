@@ -13,6 +13,7 @@ pub(crate) mod hosts;
 pub mod import;
 mod logview;
 pub mod mysql;
+mod newproj;
 mod nginx;
 mod octane;
 mod osprobe;
@@ -241,6 +242,8 @@ pub struct EnvState {
     site_tool: Option<sitetools::Open>,
     /// Quick tunnels of shared sites; dropping one stops its cloudflared.
     tunnels: Vec<sitetools::Tunnel>,
+    /// The New project card on the Sites page.
+    new_project: Option<newproj::NewProject>,
 }
 
 impl EnvState {
@@ -327,6 +330,7 @@ impl EnvState {
             octane_task: None,
             site_tool: None,
             tunnels: Vec::new(),
+            new_project: None,
         };
         state.check_ca();
         state.path_job(None);
@@ -434,14 +438,18 @@ impl EnvState {
                 .or_else(|| self.php_options().first().cloned())
                 .unwrap_or_default(),
             ssl: false,
-            // Apache unless only another server is installed.
-            web: Web::ALL.into_iter().find(|w| self.is_installed(w.kind())).unwrap_or(Web::Apache),
+            web: self.default_web(),
             error: None,
             fw: framework::RootPick::default(),
             proxy: ProxyForm { run: true, ..ProxyForm::default() },
             worker: false,
             probe: None,
         });
+    }
+
+    /// The web server of a new site: Apache unless only another server is installed.
+    fn default_web(&self) -> Web {
+        Web::ALL.into_iter().find(|w| self.is_installed(w.kind())).unwrap_or(Web::Apache)
     }
 
     /// An explicit "Install" click on another page (Database, API Client).
@@ -1155,6 +1163,9 @@ impl EnvState {
                     if action_button(ui, "Add site", Icon::Plus, false, &p, true).clicked() {
                         action = Some(SiteAction::Add);
                     }
+                    if self.new_project.is_none() && ghost_button(ui, "New project", Icon::Folder, &p).clicked() {
+                        self.new_project = Some(newproj::NewProject::new());
+                    }
                     if self.applied_hosts != self.host_list()
                         && ghost_button(ui, "Update hosts", Icon::Refresh, &p).clicked()
                     {
@@ -1233,6 +1244,7 @@ impl EnvState {
             }
         });
 
+        self.new_project_ui(ui, &p);
         let mkcert_ready = self.mkcert_ready();
         let php_versions = self.php_options();
         let web_note: Vec<(Web, bool, u16)> = Web::ALL
