@@ -881,6 +881,8 @@ mod tests {
         dir
     }
 
+    // Windows paths and .cmd output: `\` is not a separator elsewhere.
+    #[cfg(windows)]
     #[test]
     fn file_lists() {
         let paths = EnvPaths::new("D:\\g");

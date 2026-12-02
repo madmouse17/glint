@@ -197,6 +197,8 @@ mod tests {
         assert_eq!(sql_quote("a'b\\c"), "'a\\'b\\\\c'");
     }
 
+    // Windows paths and .cmd output: `\` is not a separator elsewhere.
+    #[cfg(windows)]
     #[test]
     fn ini_contents() {
         let sql = engines::sql(Kind::Mysql).unwrap();
@@ -222,6 +224,8 @@ mod tests {
         assert!(sock.as_os_str().len() < long.as_os_str().len() && sock.ends_with("glint-mysql-8.4.13.1.sock"), "{}", sock.display());
     }
 
+    // Windows paths and .cmd output: `\` is not a separator elsewhere.
+    #[cfg(windows)]
     #[test]
     fn mariadb_ini() {
         let sql = engines::sql(Kind::Mariadb).unwrap();

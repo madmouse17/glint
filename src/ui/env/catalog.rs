@@ -170,7 +170,7 @@ pub fn github_releases(text: &str, kind: Kind) -> Vec<Release> {
 }
 
 /// `releases/latest` from the GitHub API -> the asset of DBX or Hurl for this machine.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub fn github_latest(text: &str, kind: Kind) -> Vec<Release> {
     github_releases(text, kind).into_iter().take(1).collect()
 }

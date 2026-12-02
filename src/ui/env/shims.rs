@@ -420,6 +420,8 @@ mod profile {
 mod tests {
     use super::*;
 
+    // Windows paths: a backslash is not a separator elsewhere.
+    #[cfg(windows)]
     #[test]
     fn shims_windows() {
         let active = |kind: Kind| match kind {
@@ -449,6 +451,8 @@ mod tests {
         assert!(targets(only_composer, true).is_empty(), "composer needs a PHP");
     }
 
+    // Windows paths: a backslash is not a separator elsewhere.
+    #[cfg(windows)]
     #[test]
     fn shims_set_env_and_resolve_clashes() {
         let both = |kind: Kind| match kind {
@@ -508,6 +512,7 @@ mod tests {
         assert_eq!(get("php.cmd"), "@\"C:\\Program Files\\glint\\glint.exe\" env exec php -- %*\r\n");
         assert_eq!(get("composer.cmd"), "@\"C:\\Program Files\\glint\\glint.exe\" env exec composer -- %*\r\n");
         assert_eq!(get("go.cmd"), "@\"C:\\Program Files\\glint\\glint.exe\" env exec go -- %*\r\n", "GOROOT is set by glint, not the shim");
+        #[cfg(windows)]
         assert!(get("mysql.cmd").contains(r"mysql-8.4.3\bin\mysql.exe"));
         let unix = |kind: Kind| (kind == Kind::Node).then(|| PathBuf::from("/opt/g/node"));
         let files = shim_files(&targets(unix, false), false, Some(Path::new("/opt/glint $x/glint")));

@@ -766,7 +766,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     struct Server(std::process::Child);
+    #[cfg(windows)]
     impl Drop for Server {
         fn drop(&mut self) {
             let _ = self.0.kill();
@@ -774,6 +776,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     fn wait(updater: &mut Updater) {
         for _ in 0..1200 {
             updater.poll();
