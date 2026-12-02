@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::paths::{EnvPaths, Kind};
-use super::sites::{Site, Web};
+use super::sites::{Proxy, Site, Web};
 
 fn q(path: &Path) -> String {
     format!("\"{}\"", path.to_string_lossy().replace('\\', "/"))
@@ -63,6 +63,8 @@ pub fn nginx_conf(app_dir: &Path, paths: &EnvPaths, pools: &[(String, Vec<u16>)]
         }
         out.push_str("    }\n");
     }
+    // Proxy sites pass WebSocket upgrades (Vite HMR, Reverb) through and close other requests.
+    out.push_str("    map $http_upgrade $connection_upgrade {\n        default upgrade;\n        '' close;\n    }\n");
     // Requests for a host no site claims end here instead of in the first site.
     out.push_str(&format!(
         "    server {{\n        listen 127.0.0.1:{http} default_server;\n        server_name _;\n        return 404;\n    }}\n"
@@ -73,17 +75,41 @@ pub fn nginx_conf(app_dir: &Path, paths: &EnvPaths, pools: &[(String, Vec<u16>)]
     out
 }
 
+/// A proxy site's only location: everything, WebSocket upgrades included, goes to the target.
+fn proxy_location(proxy: &Proxy) -> String {
+    // `$http_host` keeps the port, as Apache's ProxyPreserveHost does; `$proxy_host` is the target's.
+    let host = if proxy.rewrite_host { "$proxy_host" } else { "$http_host" };
+    let mut out = format!("    location / {{\n        proxy_pass {};\n", proxy.target);
+    out.push_str("        proxy_http_version 1.1;\n");
+    out.push_str("        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $connection_upgrade;\n");
+    out.push_str(&format!("        proxy_set_header Host {host};\n"));
+    out.push_str("        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_set_header X-Forwarded-Host $http_host;\n");
+    out.push_str("        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Real-IP $remote_addr;\n");
+    // Idle HMR sockets stay open; streamed responses (SSE) are not held back.
+    out.push_str("        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n");
+    if proxy.https() {
+        out.push_str("        proxy_ssl_server_name on;\n");
+    }
+    out.push_str("    }\n");
+    out
+}
+
 fn server_block(site: &Site, listen: &str, tls: Option<(&Path, &Path)>, app_dir: &Path, logs: &Path, custom: &Path, suffix: &str) -> String {
     let mut out = format!("server {{\n    listen 127.0.0.1:{listen};\n    server_name {};\n", site.host);
     if let Some((cert, key)) = tls {
         out.push_str(&format!("    ssl_certificate {};\n    ssl_certificate_key {};\n", q(cert), q(key)));
     }
-    out.push_str(&format!("    root {};\n    index index.php index.html;\n", q(&site.root)));
     out.push_str(&format!(
         "    access_log {};\n    error_log {};\n",
         q(&logs.join(format!("{}-nginx{suffix}-access.log", site.host))),
         q(&logs.join(format!("{}-nginx{suffix}-error.log", site.host)))
     ));
+    if let Some(proxy) = &site.proxy {
+        out.push_str(&proxy_location(proxy));
+        out.push_str(&format!("    include {};\n}}\n", q(custom)));
+        return out;
+    }
+    out.push_str(&format!("    root {};\n    index index.php index.html;\n", q(&site.root)));
     // Front-controller routing for Laravel and CodeIgniter; `index.php/segment` URLs work too.
     out.push_str("    location / {\n        try_files $uri $uri/ /index.php?$query_string;\n    }\n");
     out.push_str(&super::framework::nginx_guard(&site.root));
@@ -155,9 +181,9 @@ pub fn write_all(
     }
     let mine: Vec<&Site> = sites.iter().filter(|s| s.web == Web::Nginx).collect();
     let mut pools: Vec<(String, Vec<u16>)> = Vec::new();
-    for site in &mine {
-        if !pools.iter().any(|(php, _)| upstream_name(php) == upstream_name(&site.php)) {
-            pools.push((site.php.clone(), php_ports(&site.php)));
+    for php in mine.iter().filter_map(|site| site.php_pool()) {
+        if !pools.iter().any(|(have, _)| upstream_name(have) == upstream_name(php)) {
+            pools.push((php.to_string(), php_ports(php)));
         }
     }
     ensure_file(&custom_main(paths), "# Your http-level nginx settings; glint never rewrites this file.\n")?;
@@ -193,7 +219,43 @@ mod tests {
     use super::*;
 
     fn site(root: &str, ssl: bool) -> Site {
-        Site { host: String::from("shop.test"), root: PathBuf::from(root), php: String::from("8.4.1"), ssl, web: Web::Nginx }
+        Site { host: String::from("shop.test"), root: PathBuf::from(root), php: String::from("8.4.1"), ssl, web: Web::Nginx, proxy: None }
+    }
+
+    fn proxy_site(target: &str, rewrite_host: bool, ssl: bool) -> Site {
+        Site { proxy: Some(Proxy { target: target.to_string(), rewrite_host }), php: String::new(), ..site("D:/p/vite", ssl) }
+    }
+
+    #[test]
+    fn proxy_server_http_and_https() {
+        let cert = PathBuf::from("D:\\g x\\certs\\shop.test\\cert.pem");
+        let key = PathBuf::from("D:\\g x\\certs\\shop.test\\key.pem");
+        let out = conf(&proxy_site("http://127.0.0.1:5173", false, true), Some((&cert, &key)));
+        assert_eq!(out.matches("server {").count(), 2, "{out}");
+        let (http, https) = out.split_once("listen 127.0.0.1:8448 ssl;").expect("https server");
+        for block in [http, https] {
+            assert!(block.contains("    location / {\n        proxy_pass http://127.0.0.1:5173;\n        proxy_http_version 1.1;\n"), "{block}");
+            assert!(block.contains("proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $connection_upgrade;"), "{block}");
+            assert!(block.contains("proxy_set_header Host $http_host;"), "{block}");
+            assert!(block.contains("proxy_set_header X-Forwarded-Proto $scheme;"), "{block}");
+            assert!(block.contains("proxy_set_header X-Forwarded-Host $http_host;"), "{block}");
+            assert!(block.contains("proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;"), "{block}");
+            assert!(block.contains("include \"D:/g x/conf/nginx/sites/custom/shop.test.conf\";"), "{block}");
+            assert!(!block.contains("root ") && !block.contains("fastcgi") && !block.contains("try_files") && !block.contains("composer"), "{block}");
+        }
+        assert!(https.contains("ssl_certificate \"D:/g x/certs/shop.test/cert.pem\";"), "{https}");
+        assert!(!out.contains("proxy_ssl_server_name"), "{out}");
+    }
+
+    #[test]
+    fn proxy_server_rewrites_host_and_https_upstream() {
+        let out = conf(&proxy_site("https://10.0.0.5:8443", true, false), None);
+        assert!(out.contains("proxy_pass https://10.0.0.5:8443;"), "{out}");
+        assert!(out.contains("proxy_set_header Host $proxy_host;"), "{out}");
+        assert!(out.contains("proxy_ssl_server_name on;"), "{out}");
+        assert_eq!(out.matches("server {").count(), 1, "{out}");
+        let main = nginx_conf(Path::new("D:/apps/nginx"), &EnvPaths::new("D:/g"), &[], 8088);
+        assert!(main.contains("    map $http_upgrade $connection_upgrade {\n        default upgrade;\n        '' close;\n    }\n"), "{main}");
     }
 
     fn conf(site: &Site, cert: Option<(&Path, &Path)>) -> String {

@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::paths::EnvPaths;
-use super::sites::{Site, Web};
+use super::sites::{Proxy, Site, Web};
 
 fn q(path: &Path) -> String {
     format!("\"{}\"", path.to_string_lossy().replace('\\', "/"))
@@ -71,7 +71,7 @@ pub fn run_dir(paths: &EnvPaths) -> PathBuf {
 
 /// Modules every config loads; on Unix the ones marked required are loaded even when the
 /// file is missing, so httpd -t names what is wrong.
-const MODULES: [(&str, bool); 18] = [
+const MODULES: [(&str, bool); 19] = [
     ("authz_core", true),
     ("authz_host", false),
     ("dir", true),
@@ -86,6 +86,8 @@ const MODULES: [(&str, bool); 18] = [
     ("setenvif", false),
     ("proxy", true),
     ("proxy_fcgi", true),
+    // Proxy sites; `ProxyPass ... upgrade=websocket` (2.4.47+) needs no mod_proxy_wstunnel.
+    ("proxy_http", false),
     ("proxy_balancer", false),
     ("lbmethod_byrequests", false),
     ("slotmem_shm", false),
@@ -119,8 +121,9 @@ audio/mpeg mp3
 ";
 
 /// `unix`: `None` for Apache Lounge on Windows (modules relative to its own root, php-cgi
-/// pools), `Some` for a system httpd on Linux/macOS (php-fpm).
-pub fn httpd_conf(server_root: &Path, paths: &EnvPaths, http: u16, https: u16, ssl: bool, unix: Option<&UnixLayout>) -> String {
+/// pools), `Some` for a system httpd on Linux/macOS (php-fpm). `ssl` listens on `https`;
+/// `tls_upstream` (a proxy site forwards to `https://`) loads mod_ssl without listening.
+pub fn httpd_conf(server_root: &Path, paths: &EnvPaths, http: u16, https: u16, ssl: bool, tls_upstream: bool, unix: Option<&UnixLayout>) -> String {
     let mut out = String::new();
     let root = match unix {
         Some(_) => paths.conf_apache(),
@@ -140,7 +143,7 @@ pub fn httpd_conf(server_root: &Path, paths: &EnvPaths, http: u16, https: u16, s
             for (name, _) in MODULES {
                 out.push_str(&module(name));
             }
-            if ssl {
+            if ssl || tls_upstream {
                 out.push_str(&module("socache_shmcb"));
                 out.push_str(&module("ssl"));
             }
@@ -157,7 +160,7 @@ pub fn httpd_conf(server_root: &Path, paths: &EnvPaths, http: u16, https: u16, s
                     out.push_str(&layout.load(name));
                 }
             }
-            if ssl {
+            if ssl || tls_upstream {
                 out.push_str(&layout.load("socache_shmcb"));
                 out.push_str(&layout.load("ssl"));
             }
@@ -274,6 +277,41 @@ fn balancer_name(php: &str) -> String {
     format!("php{major}{minor}")
 }
 
+/// A proxy site's vhost: everything, WebSocket upgrades included, goes to the target. No
+/// document root, no framework guard, no PHP.
+fn proxy_vhost(site: &Site, proxy: &Proxy, port: u16, tls: Option<(&Path, &Path)>, logs: &Path, custom: &Path) -> String {
+    let mut out = format!("<VirtualHost *:{port}>\n    ServerName {}\n", site.host);
+    if let Some((cert, key)) = tls {
+        out.push_str(&format!("    SSLEngine on\n    SSLCertificateFile {}\n    SSLCertificateKeyFile {}\n", q(cert), q(key)));
+    }
+    out.push_str("    ProxyRequests Off\n");
+    out.push_str(&format!("    ProxyPreserveHost {}\n", if proxy.rewrite_host { "Off" } else { "On" }));
+    // HMR sockets sit idle for long; `nocanon` + NoDecode pass `/@fs/D:/...` paths untouched.
+    out.push_str("    ProxyTimeout 86400\n    AllowEncodedSlashes NoDecode\n");
+    if proxy.https() {
+        // A dev server's own certificate is rarely one Apache trusts.
+        out.push_str("    SSLProxyEngine on\n    SSLProxyVerify none\n    SSLProxyCheckPeerCN off\n    SSLProxyCheckPeerName off\n    SSLProxyCheckPeerExpire off\n");
+    }
+    // mod_proxy_http adds X-Forwarded-For, -Host and -Server itself.
+    out.push_str(&format!(
+        "    <IfModule headers_module>\n        RequestHeader set X-Forwarded-Proto \"{}\"\n    </IfModule>\n",
+        if tls.is_some() { "https" } else { "http" }
+    ));
+    // retry=0: a dev server started after Apache is reached at once, not 60 s later.
+    out.push_str(&format!(
+        "    ProxyPass / {t}/ retry=0 upgrade=websocket nocanon\n    ProxyPassReverse / {t}/\n",
+        t = proxy.target
+    ));
+    let suffix = if tls.is_some() { "-ssl" } else { "" };
+    out.push_str(&format!(
+        "    ErrorLog {}\n    CustomLog {} common\n    IncludeOptional {}\n</VirtualHost>\n",
+        q(&logs.join(format!("{}{suffix}-error.log", site.host))),
+        q(&logs.join(format!("{}{suffix}-access.log", site.host))),
+        q(custom)
+    ));
+    out
+}
+
 pub fn vhost_conf(
     site: &Site,
     php_ports: &[u16],
@@ -284,6 +322,14 @@ pub fn vhost_conf(
     custom: &Path,
     fpm: bool,
 ) -> String {
+    if let Some(proxy) = &site.proxy {
+        let mut out = proxy_vhost(site, proxy, http, None, logs, custom);
+        if let (true, Some(tls)) = (site.ssl, cert) {
+            out.push('\n');
+            out.push_str(&proxy_vhost(site, proxy, https, Some(tls), logs, custom));
+        }
+        return out;
+    }
     let mut out = format!("<VirtualHost *:{http}>\n");
     out.push_str(&format!("    ServerName {}\n", site.host));
     out.push_str(&format!("    DocumentRoot {}\n", q(&site.root)));
@@ -349,9 +395,10 @@ pub fn write_all(
         fs::create_dir_all(&layout.run).map_err(|e| format!("Could not create {}: {e}", layout.run.display()))?;
         fs::write(conf_dir.join("mime.types"), MIME_TYPES).map_err(|e| format!("Could not write mime.types: {e}"))?;
     }
+    let tls_upstream = sites.iter().any(|site| site.proxy.as_ref().is_some_and(Proxy::https));
     fs::write(
         conf_dir.join("httpd.conf"),
-        httpd_conf(server_root, paths, http, https, ssl, unix),
+        httpd_conf(server_root, paths, http, https, ssl, tls_upstream, unix),
     )
     .map_err(|e| format!("Could not write httpd.conf: {e}"))?;
 
@@ -364,7 +411,7 @@ pub fn write_all(
             vhosts.join(format!("{}.conf", site.host)),
             vhost_conf(
                 site,
-                &php_ports(&site.php),
+                &site.php_pool().map(&php_ports).unwrap_or_default(),
                 http,
                 https,
                 cert_refs,
@@ -404,11 +451,84 @@ mod tests {
             php: String::from("8.3"),
             ssl: false,
             web: Web::Apache,
+            proxy: None,
         }
     }
 
     fn logs() -> PathBuf {
         PathBuf::from("D:/g/logs")
+    }
+
+    fn proxy_site(target: &str, rewrite_host: bool, ssl: bool) -> Site {
+        Site {
+            host: String::from("vite.test"),
+            root: PathBuf::from("D:/p/vite"),
+            php: String::new(),
+            ssl,
+            web: Web::Apache,
+            proxy: Some(Proxy { target: target.to_string(), rewrite_host }),
+        }
+    }
+
+    #[test]
+    fn proxy_vhost_http_and_https() {
+        let cert = PathBuf::from("D:/g/certs/vite.test/cert.pem");
+        let key = PathBuf::from("D:/g/certs/vite.test/key.pem");
+        let site = proxy_site("http://127.0.0.1:5173", false, true);
+        let out = vhost_conf(&site, &[], 8080, 8443, Some((&cert, &key)), &logs(), Path::new("D:/g/custom/vite.test.conf"), false);
+        assert_eq!(out.matches("<VirtualHost").count(), 2, "{out}");
+        let (http, https) = out.split_once("<VirtualHost *:8443>").expect("https vhost");
+        for block in [http, https] {
+            assert!(block.contains("    ProxyPass / http://127.0.0.1:5173/ retry=0 upgrade=websocket nocanon\n"), "{block}");
+            assert!(block.contains("    ProxyPassReverse / http://127.0.0.1:5173/\n"), "{block}");
+            assert!(block.contains("    ProxyPreserveHost On\n"), "{block}");
+            assert!(block.contains("ProxyRequests Off"), "{block}");
+            assert!(block.contains("IncludeOptional \"D:/g/custom/vite.test.conf\""), "{block}");
+            assert!(!block.contains("DocumentRoot") && !block.contains("<Directory") && !block.contains("FilesMatch"), "{block}");
+            assert!(!block.contains("balancer") && !block.contains("fcgi") && !block.contains("SSLProxyEngine"), "{block}");
+        }
+        assert!(http.contains("RequestHeader set X-Forwarded-Proto \"http\""), "{http}");
+        assert!(!http.contains("SSLEngine"), "{http}");
+        assert!(https.contains("RequestHeader set X-Forwarded-Proto \"https\""), "{https}");
+        assert!(https.contains("SSLEngine on\n    SSLCertificateFile \"D:/g/certs/vite.test/cert.pem\""), "{https}");
+        assert!(https.contains("vite.test-ssl-access.log"), "{https}");
+        // Without a certificate the site stays HTTP-only.
+        let no_cert = vhost_conf(&site, &[], 8080, 8443, None, &logs(), Path::new("D:/g/c.conf"), false);
+        assert_eq!(no_cert.matches("<VirtualHost").count(), 1, "{no_cert}");
+    }
+
+    #[test]
+    fn proxy_vhost_rewrites_host_and_trusts_any_upstream_cert() {
+        let out = vhost_conf(&proxy_site("https://10.0.0.5:8443", true, false), &[], 8080, 8443, None, &logs(), Path::new("D:/g/c.conf"), true);
+        assert!(out.contains("    ProxyPreserveHost Off\n"), "{out}");
+        assert!(out.contains("    ProxyPass / https://10.0.0.5:8443/ retry=0 upgrade=websocket nocanon\n"), "{out}");
+        assert!(out.contains("SSLProxyEngine on\n    SSLProxyVerify none\n"), "{out}");
+        assert!(!out.contains("SSLEngine on"), "{out}");
+        let paths = EnvPaths::new("D:\\g");
+        // An https:// upstream loads mod_ssl without listening on the HTTPS port.
+        let main = httpd_conf(Path::new("D:/a"), &paths, 8080, 8443, false, true, None);
+        assert!(main.contains("LoadModule ssl_module") && !main.contains("Listen 127.0.0.1:8443"), "{main}");
+        assert!(main.contains("LoadModule proxy_http_module \"modules/mod_proxy_http.so\""), "{main}");
+        assert!(main.contains("LoadModule headers_module"), "{main}");
+        let debian = layout(&["proxy", "proxy_fcgi", "proxy_http", "headers"]);
+        let unix = httpd_conf(Path::new("/g/apps/apache-2.4.58"), &EnvPaths::new("/g"), 8080, 8443, false, false, Some(&debian));
+        assert!(unix.contains("    LoadModule proxy_http_module \"/g/apps/apache-2.4.58/modules/mod_proxy_http.so\"\n"), "{unix}");
+        let bare = httpd_conf(Path::new("/x"), &EnvPaths::new("/g"), 8080, 8443, false, false, Some(&layout(&["proxy"])));
+        assert!(!bare.contains("proxy_http"), "optional on Unix: {bare}");
+    }
+
+    #[test]
+    fn write_all_skips_php_pool_for_proxy_sites() {
+        let root = std::env::temp_dir().join(format!("glint-apache-proxy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = EnvPaths::new(root.to_str().unwrap());
+        let asked = std::cell::RefCell::new(Vec::new());
+        let sites = vec![proxy_site("http://127.0.0.1:5173", false, false), site("D:/g/site")];
+        write_all(Path::new("D:/a"), &paths, &sites, |v| { asked.borrow_mut().push(v.to_string()); vec![9930] }, 8080, 8443, |_| None, None).unwrap();
+        assert_eq!(*asked.borrow(), vec![String::from("8.3")]);
+        let vhost = fs::read_to_string(paths.vhosts().join("vite.test.conf")).unwrap();
+        assert!(vhost.contains("ProxyPass / http://127.0.0.1:5173/"), "{vhost}");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -435,7 +555,7 @@ mod tests {
         assert!(out.contains("<Proxy \"balancer://php83/\">"), "{out}");
         assert!(out.contains("ProxyFCGIBackendType GENERIC"), "{out}");
         assert!(out.contains("    IncludeOptional \"D:/g/custom/x.conf\"\n</VirtualHost>"), "{out}");
-        let main = httpd_conf(Path::new("D:/a"), &EnvPaths::new("D:\\g"), 8080, 8443, false, None);
+        let main = httpd_conf(Path::new("D:/a"), &EnvPaths::new("D:\\g"), 8080, 8443, false, false, None);
         let custom = main.find("custom.conf").unwrap();
         assert!(custom < main.find("vhosts/*.conf").unwrap(), "{main}");
     }
@@ -481,7 +601,7 @@ mod tests {
     fn unix_httpd_conf() {
         let paths = EnvPaths::new("/g");
         let debian = layout(&["mpm_event", "mpm_prefork", "proxy", "proxy_fcgi", "rewrite", "headers", "ssl", "socache_shmcb"]);
-        let main = httpd_conf(Path::new("/g/apps/apache-2.4.58"), &paths, 8080, 8443, true, Some(&debian));
+        let main = httpd_conf(Path::new("/g/apps/apache-2.4.58"), &paths, 8080, 8443, true, false, Some(&debian));
         assert!(main.starts_with("ServerRoot \"/g/conf/apache\"\n"), "{main}");
         assert!(main.contains("LoadModule mpm_event_module \"/g/apps/apache-2.4.58/modules/mod_mpm_event.so\""), "{main}");
         assert_eq!(main.matches("LoadModule mpm_").count(), 1, "one MPM: {main}");
@@ -495,12 +615,12 @@ mod tests {
         assert!(main.contains("PidFile \"/g/run/apache/httpd.pid\"\nDefaultRuntimeDir \"/g/run/apache\"\nMutex default:/g/run/apache\n"), "{main}");
         assert!(main.contains("TypesConfig \"/g/conf/apache/mime.types\""), "{main}");
         assert!(!main.contains("\"modules/"), "no relative module path: {main}");
-        let mac = httpd_conf(Path::new("/g/apps/apache-2.4.66"), &paths, 8080, 8443, false, Some(&layout(&["mpm_prefork", "mpm_worker"])));
+        let mac = httpd_conf(Path::new("/g/apps/apache-2.4.66"), &paths, 8080, 8443, false, false, Some(&layout(&["mpm_prefork", "mpm_worker"])));
         assert!(mac.contains("LoadModule mpm_prefork_module"), "{mac}");
         assert!(!mac.contains("LoadModule ssl_module"), "{mac}");
-        let built_in = httpd_conf(Path::new("/x"), &paths, 8080, 8443, false, Some(&layout(&[])));
+        let built_in = httpd_conf(Path::new("/x"), &paths, 8080, 8443, false, false, Some(&layout(&[])));
         assert!(!built_in.contains("LoadModule mpm_"), "static MPM: {built_in}");
-        let win = httpd_conf(Path::new("D:/a"), &EnvPaths::new("D:\\g"), 8080, 8443, false, None);
+        let win = httpd_conf(Path::new("D:/a"), &EnvPaths::new("D:\\g"), 8080, 8443, false, false, None);
         assert!(win.contains("LoadModule proxy_balancer_module \"modules/mod_proxy_balancer.so\"") && !win.contains("PidFile"), "{win}");
     }
 

@@ -111,7 +111,7 @@ fn push_site(sites: &mut Vec<Site>, host: &str, root: PathBuf, ssl: bool, php: S
     if sites.iter().any(|s| s.host == host) {
         return;
     }
-    sites.push(Site { host, root, php, ssl, web: Web::Apache });
+    sites.push(Site { host, root, php, ssl, web: Web::Apache, proxy: None });
 }
 
 fn unquote(value: &str) -> &str {

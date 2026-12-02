@@ -546,9 +546,10 @@ impl EnvState {
         }
         let mut work: Vec<(procs::Svc, PathBuf, u16)> = Vec::new();
         let mut versions: Vec<String> = Vec::new();
-        for site in &self.sites {
-            if !versions.contains(&site.php) {
-                versions.push(site.php.clone());
+        // Proxy sites need no PHP pool.
+        for php in self.sites.iter().filter_map(|site| site.php_pool()) {
+            if !versions.iter().any(|v| v == php) {
+                versions.push(php.to_string());
             }
         }
         for version in versions {

@@ -48,11 +48,18 @@ pub fn env(tag: &str, ports: &[(&str, u16)], kinds: &[Kind]) -> (EnvState, Setti
         }
         let archive = archives
             .iter()
-            .find(|p| p.file_name().and_then(|n| n.to_str()).and_then(catalog::guess_file).is_some_and(|(k, _)| k == kind))
-            .unwrap_or_else(|| panic!("no {} archive in {}", kind.label(), downloads().display()))
-            .clone();
-        println!("installing {} from {}", kind.label(), archive.display());
-        env.install_local(archive);
+            .find(|p| p.file_name().and_then(|n| n.to_str()).and_then(catalog::guess_file).is_some_and(|(k, _)| k == kind));
+        match archive {
+            Some(archive) => {
+                println!("installing {} from {}", kind.label(), archive.display());
+                env.install_local(archive.clone());
+            }
+            // An empty download cache: fetch the newest release into the scratch root.
+            None => {
+                println!("downloading {} (no archive in {})", kind.label(), downloads().display());
+                env.install_latest(kind).unwrap();
+            }
+        }
         wait(&mut env, kind.label(), 900, |e| e.job.is_none());
         assert!(env.last_error.is_none(), "{:?}", env.last_error);
         assert!(env.active(kind).is_some(), "{} installed", kind.label());
@@ -110,7 +117,7 @@ fn real_wave_a_pages_lay_out() {
         fs::write(path, text).unwrap();
     }
     let php = env.active(Kind::Php).unwrap();
-    env.sites = vec![Site { host: String::from("ci3.test"), root: app.clone(), php, ssl: false, web: Web::Apache }];
+    env.sites = vec![Site { host: String::from("ci3.test"), root: app.clone(), php, ssl: false, web: Web::Apache, proxy: None }];
     env.site_procs.defs = vec![super::siteprocs::ProcDef { host: String::from("ci3.test"), command: String::from("php -v"), with_site: false }];
     let mysql = env.active(Kind::Mysql).unwrap();
     env.start_sql(Kind::Mysql, &mysql).unwrap();
@@ -199,4 +206,210 @@ fn real_wave_a_pages_lay_out() {
         }
     }
     env.stop_engine(Kind::Mysql, &mysql);
+}
+
+/// `curl` output for `url` with its host resolved to 127.0.0.1; `-k` because the scratch mkcert
+/// CA is not trusted. Extra args go before the URL.
+fn curl(host: &str, port: u16, url: &str, extra: &[&str]) -> String {
+    let out = std::process::Command::new("curl")
+        .args(["-s", "-k", "--max-time", "5", "--resolve"])
+        .arg(format!("{host}:{port}:127.0.0.1"))
+        .args(extra)
+        .arg(url)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+/// Proxy sites on the real Apache and Nginx of a scratch root, forwarding to a Node HTTP +
+/// WebSocket server in %TEMP%: HTTP and HTTPS bodies come from the upstream with the site's
+/// Host (or the target's, when rewritten) and X-Forwarded-*, a WebSocket handshake answers
+/// 101 through the proxy, and a stopped upstream is seen as down.
+#[test]
+#[ignore]
+fn real_proxy_sites() {
+    use super::sites::{reachable, Proxy, Site, Web};
+    use std::fs;
+    let (a_http, a_https, n_http, n_https, up) = (18681, 18943, 18682, 18944, 18690);
+    let ports = [("apache_http", a_http), ("apache_https", a_https), ("nginx_http", n_http), ("nginx_https", n_https), ("php_port_base", 34000)];
+    let (mut env, _) = env("proxy", &ports, &[Kind::Apache, Kind::Nginx, Kind::Mkcert]);
+    let dir = std::env::temp_dir().join("glint-proxy-upstream");
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("server.js");
+    fs::write(
+        &script,
+        r#"const http = require('http'), crypto = require('crypto');
+const server = http.createServer((req, res) => {
+  const h = req.headers;
+  res.setHeader('content-type', 'text/plain');
+  res.end(`upstream ok path=${req.url} host=${h.host} proto=${h['x-forwarded-proto'] || ''} fhost=${h['x-forwarded-host'] || ''} ffor=${h['x-forwarded-for'] || ''}\n`);
+});
+server.on('upgrade', (req, socket) => {
+  socket.on('error', () => {});
+  const accept = crypto.createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
+  const msg = Buffer.from('ws ok host=' + req.headers.host);
+  socket.write(Buffer.concat([Buffer.from([0x81, msg.length]), msg]));
+});
+server.listen(Number(process.argv[2]), '127.0.0.1');
+"#,
+    )
+    .unwrap();
+    let mut node = std::process::Command::new("node").arg(&script).arg(up.to_string()).spawn().expect("node on PATH");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !super::super::services::port_open(up) {
+        assert!(std::time::Instant::now() < deadline, "upstream did not listen");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let site = |host: &str, web: Web, target: &str, rewrite_host: bool| Site {
+        host: host.to_string(),
+        root: PathBuf::new(),
+        php: String::new(),
+        ssl: true,
+        web,
+        proxy: Some(Proxy { target: target.to_string(), rewrite_host }),
+    };
+    // `localhost` targets ([::1] first on Windows, the upstream is on 127.0.0.1 only) and a
+    // rewritten Host on each server.
+    let local = super::sites::normalize_target(&up.to_string()).unwrap();
+    let raw = format!("http://127.0.0.1:{up}");
+    env.sites = vec![
+        site("vite-a.test", Web::Apache, &local, false),
+        site("vite-n.test", Web::Nginx, &local, false),
+        site("raw-a.test", Web::Apache, &raw, true),
+        site("raw-n.test", Web::Nginx, &raw, true),
+    ];
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.start_web().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while ![a_http, a_https, n_http, n_https].into_iter().all(super::super::services::port_open) {
+            assert!(std::time::Instant::now() < deadline, "web ports did not open");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let mut failures = Vec::new();
+        for (host, http, https, server) in [
+            ("vite-a.test", a_http, a_https, "Apache"),
+            ("vite-n.test", n_http, n_https, "Nginx"),
+            ("raw-a.test", a_http, a_https, "Apache"),
+            ("raw-n.test", n_http, n_https, "Nginx"),
+        ] {
+            for (scheme, port) in [("http", http), ("https", https)] {
+                let url = format!("{scheme}://{host}:{port}/src/main.ts?v=1");
+                let body = curl(host, port, &url, &[]);
+                println!("[{server}] GET {url} -> {}", body.trim());
+                let want_host = if host.starts_with("raw") { format!("host=127.0.0.1:{up}") } else { format!("host={host}:{port}") };
+                for want in ["upstream ok path=/src/main.ts?v=1", &want_host, &format!("proto={scheme} "), &format!("fhost={host}:{port}"), "ffor=127.0.0.1"] {
+                    if !body.contains(want) {
+                        failures.push(format!("{server} {url}: lacks {want}"));
+                    }
+                }
+                let ws = curl(
+                    host,
+                    port,
+                    &url.replace("/src/main.ts?v=1", "/hmr"),
+                    &["-i", "-N", "--http1.1", "--max-time", "3", "-H", "Connection: Upgrade", "-H", "Upgrade: websocket", "-H", "Sec-WebSocket-Version: 13", "-H", "Sec-WebSocket-Key: SGVsbG8sIHdvcmxkIQ=="],
+                );
+                let status = ws.lines().next().unwrap_or("").trim().to_string();
+                let frame = ws.split("ws ok").nth(1).map(|r| format!("ws ok{}", r.trim_end())).unwrap_or_default();
+                println!("[{server}] WS {scheme} {host} -> {status} | {frame}");
+                if !status.contains("101 Switching Protocols") || !ws.contains("Sec-WebSocket-Accept: qGEgH3En71di5rrssAZTmtRTyFk=") || frame.is_empty() {
+                    failures.push(format!("{server} ws {url}: {ws}"));
+                }
+            }
+        }
+        // The upstream stops: the probe sees it, the servers answer 503 / 502.
+        let _ = node.kill();
+        let _ = node.wait();
+        std::thread::sleep(Duration::from_millis(300));
+        println!("after stopping the upstream: reachable({local}) = {}", reachable(&local));
+        if reachable(&local) {
+            failures.push(String::from("upstream still reachable"));
+        }
+        for (host, port, want) in [("vite-a.test", a_http, "503"), ("vite-n.test", n_http, "502")] {
+            let got = status(host, port, "/");
+            println!("upstream down: {host}:{port} -> {got}");
+            if got != want {
+                failures.push(format!("{host} with the upstream down: {got}, want {want}"));
+            }
+        }
+        // Back up: Apache forwards at once (`retry=0`), not after its 60 s backend retry.
+        node = std::process::Command::new("node").arg(&script).arg(up.to_string()).spawn().unwrap();
+        while !super::super::services::port_open(up) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let back = curl("vite-a.test", a_http, &format!("http://vite-a.test:{a_http}/"), &[]);
+        println!("upstream back: vite-a.test -> {}", back.trim());
+        if !back.contains("upstream ok") {
+            failures.push(format!("Apache after the upstream came back: {back}"));
+        }
+        failures
+    }));
+    let _ = node.kill();
+    env.stop_stack();
+    let failures = result.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// The Sites page laid out headlessly with a proxy site whose upstream is down and the Add
+/// form pointed at a Vite folder: the form turns into a proxy form with the detected port and
+/// command, the list shows the target and the "upstream down" pill, no ID clashes.
+#[test]
+#[ignore]
+fn real_proxy_form_lays_out() {
+    use super::super::theme::Palette;
+    use super::sites::{Proxy, Site, Web};
+    use std::fs;
+    let (mut env, settings) = env("proxy-ui", &[("apache_http", 18781), ("apache_https", 18782)], &[]);
+    let ctx = egui::Context::default();
+    super::super::theme::install_fonts(&ctx);
+    super::super::theme::apply(&ctx, &settings);
+    let p = Palette::from_settings(&settings);
+    let app = root("proxy-ui").join("vite app");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("package.json"), r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"^6"}}"#).unwrap();
+    fs::write(app.join("vite.config.ts"), "export default { server: { port: 5200 } }").unwrap();
+    fs::write(app.join("index.html"), "<!doctype html>").unwrap();
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let target = format!("http://localhost:{free}");
+    env.sites = vec![Site {
+        host: String::from("down.test"),
+        root: app.clone(),
+        php: String::new(),
+        ssl: false,
+        web: Web::Apache,
+        proxy: Some(Proxy { target: target.clone(), rewrite_host: false }),
+    }];
+    env.begin_add_site();
+    let form = env.form.as_mut().unwrap();
+    form.root = app.display().to_string();
+    form.host = String::from("vite-app.test");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let text = loop {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| env.show_sites(ui, &p));
+        });
+        out.textures_delta.clear();
+        let text = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if env.upstreams.is_down(&target) && text.contains("upstream down") {
+            break text;
+        }
+        assert!(std::time::Instant::now() < deadline, "probe: {text}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let form = env.form.as_ref().unwrap();
+    println!("form: proxy={} target={} command={} dev={:?}", form.proxy.on, form.proxy.target, form.proxy.command, form.proxy.dev);
+    assert!(form.proxy.on && form.proxy.target == "5200" && form.proxy.command == "npm run dev", "{text}");
+    for needle in ["Apache — → :", "upstream down", "Forward to", "Vite :5200", "Rewrite Host header to target", "allowedHosts: ['vite-app.test']", "Add as a site process"] {
+        assert!(text.contains(needle), "lacks {needle}: {text}");
+    }
+    assert!(!text.contains("ID clash") && !text.contains("Double use"), "{text}");
+    println!("sites page: {} text lines; list line: {}", text.lines().count(), text.lines().find(|l| l.contains('→')).unwrap_or(""));
 }

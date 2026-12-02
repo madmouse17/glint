@@ -135,6 +135,112 @@ pub fn nginx_guard(root: &Path) -> String {
     out
 }
 
+/// A JavaScript (or Flutter web) dev server that a proxy site forwards to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevServer {
+    pub label: &'static str,
+    pub port: u16,
+    /// The command that starts it, with the port filled in where the command takes one.
+    pub command: String,
+}
+
+/// Flutter has no default web port; this one is free of the usual dev servers.
+pub const FLUTTER_PORT: u16 = 8686;
+
+/// Dev commands a proxy site can run as a site process; `{port}` is the site's target port.
+pub const DEV_PRESETS: [(&str, &str); 4] = [
+    ("npm", "npm run dev"),
+    ("Bun", "bun run dev"),
+    ("pnpm", "pnpm dev"),
+    ("Flutter web", "flutter run -d web-server --web-port {port}"),
+];
+
+pub fn dev_command(template: &str, port: u16) -> String {
+    template.replace("{port}", &port.to_string())
+}
+
+/// What dev server a project folder runs and on which port: Flutter from `pubspec.yaml`, JS
+/// frameworks from `package.json` dependencies, the port from the `dev` script's `--port`/`-p`
+/// or `server.port` in `vite.config.*`, else the framework's default.
+pub fn dev_server(dir: &Path) -> Option<DevServer> {
+    if std::fs::read_to_string(dir.join("pubspec.yaml")).is_ok_and(|t| t.contains("sdk: flutter")) {
+        return Some(DevServer { label: "Flutter web", port: FLUTTER_PORT, command: dev_command(DEV_PRESETS[3].1, FLUTTER_PORT) });
+    }
+    let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).ok()?).ok()?;
+    let has = |name: &str| ["dependencies", "devDependencies"].iter().any(|k| json.get(k).and_then(|d| d.get(name)).is_some());
+    let bun = dir.join("bun.lockb").is_file() || dir.join("bun.lock").is_file();
+    let (label, port, vite) = if has("next") {
+        ("Next.js", 3000, false)
+    } else if has("nuxt") {
+        ("Nuxt", 3000, false)
+    } else if has("astro") {
+        ("Astro", 4321, false)
+    } else if has("@sveltejs/kit") {
+        ("SvelteKit", 5173, true)
+    } else if has("vite") {
+        ("Vite", 5173, true)
+    } else if bun {
+        ("Bun", 3000, false)
+    } else {
+        ("Node", 3000, false)
+    };
+    let script = json.get("scripts").and_then(|s| s.get("dev")).and_then(|v| v.as_str()).unwrap_or("");
+    let port = script_port(script).or_else(|| if vite { vite_config_port(dir) } else { None }).unwrap_or(port);
+    let command = if bun {
+        DEV_PRESETS[1].1
+    } else if dir.join("pnpm-lock.yaml").is_file() {
+        DEV_PRESETS[2].1
+    } else {
+        DEV_PRESETS[0].1
+    };
+    Some(DevServer { label, port, command: command.to_string() })
+}
+
+/// `--port 4000`, `--port=4000` or `-p 4000` in a package.json script.
+fn script_port(script: &str) -> Option<u16> {
+    let words: Vec<&str> = script.split_whitespace().collect();
+    for (i, word) in words.iter().enumerate() {
+        if let Some(value) = word.strip_prefix("--port=") {
+            return value.parse().ok();
+        }
+        if matches!(*word, "--port" | "-p") {
+            return words.get(i + 1)?.parse().ok();
+        }
+    }
+    None
+}
+
+/// `port` directly inside `server: { ... }` of `vite.config.*`; `hmr: { port }` deeper in is not it.
+fn vite_config_port(dir: &Path) -> Option<u16> {
+    let text = ["ts", "js", "mjs", "mts", "cjs", "cts"]
+        .iter()
+        .find_map(|ext| std::fs::read_to_string(dir.join(format!("vite.config.{ext}"))).ok())?;
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(at) = text[from..].find("server").map(|i| i + from) {
+        from = at + 6;
+        let rest = text[from..].trim_start();
+        let Some(rest) = rest.strip_prefix(':').map(str::trim_start).and_then(|r| r.strip_prefix('{')) else { continue };
+        let start = text.len() - rest.len();
+        let mut depth = 1;
+        let mut i = start;
+        while i < bytes.len() && depth > 0 {
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                b'p' if depth == 1 && text[i..].starts_with("port") && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) => {
+                    let value = text[i + 4..].trim_start().strip_prefix(':')?.trim_start();
+                    let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+                    return digits.parse().ok();
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
 /// The site form's document-root row: what was detected in the folder and the root it suggests.
 #[derive(Clone, Debug, Default)]
 pub struct RootPick {
@@ -242,6 +348,45 @@ mod tests {
         }
     }
 
+    fn js_fixture(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("glint-js-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (name, text) in files {
+            fs::write(dir.join(name), text).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn detects_dev_servers_and_ports() {
+        let vite_config = "import { defineConfig } from 'vite'\nexport default defineConfig({\n  plugins: [],\n  server: {\n    hmr: { port: 24678 },\n    port: 5200,\n  },\n})\n";
+        let laravel_config = "export default defineConfig({ server: { hmr: { host: 'localhost', port: 5999 } } });";
+        let cases: [(&str, &[(&str, &str)], Option<(&str, u16, &str)>); 12] = [
+            ("vite", &[("package.json", r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"^6"}}"#)], Some(("Vite", 5173, "npm run dev"))),
+            ("vite-cfg", &[("package.json", r#"{"devDependencies":{"vite":"^6"}}"#), ("vite.config.ts", vite_config), ("pnpm-lock.yaml", "")], Some(("Vite", 5200, "pnpm dev"))),
+            ("vite-hmr-only", &[("package.json", r#"{"devDependencies":{"vite":"^6"}}"#), ("vite.config.js", laravel_config)], Some(("Vite", 5173, "npm run dev"))),
+            ("vite-script", &[("package.json", r#"{"scripts":{"dev":"vite --port=4001"},"devDependencies":{"vite":"^6"}}"#), ("vite.config.ts", vite_config)], Some(("Vite", 4001, "npm run dev"))),
+            ("next", &[("package.json", r#"{"scripts":{"dev":"next dev -p 3005"},"dependencies":{"next":"15","react":"19"}}"#)], Some(("Next.js", 3005, "npm run dev"))),
+            ("nuxt", &[("package.json", r#"{"devDependencies":{"nuxt":"^3","vite":"^5"}}"#)], Some(("Nuxt", 3000, "npm run dev"))),
+            ("astro", &[("package.json", r#"{"dependencies":{"astro":"^5"}}"#)], Some(("Astro", 4321, "npm run dev"))),
+            ("kit", &[("package.json", r#"{"devDependencies":{"@sveltejs/kit":"^2","vite":"^6"}}"#)], Some(("SvelteKit", 5173, "npm run dev"))),
+            ("bun", &[("package.json", r#"{"scripts":{"dev":"bun --hot index.ts"}}"#), ("bun.lock", "")], Some(("Bun", 3000, "bun run dev"))),
+            ("flutter", &[("pubspec.yaml", "name: app\ndependencies:\n  flutter:\n    sdk: flutter\n")], Some(("Flutter web", FLUTTER_PORT, "flutter run -d web-server --web-port 8686"))),
+            ("bad-json", &[("package.json", "{ not json")], None),
+            ("none", &[("index.html", "x")], None),
+        ];
+        for (tag, files, want) in cases {
+            let dir = js_fixture(tag, files);
+            let got = dev_server(&dir);
+            assert_eq!(got.as_ref().map(|d| (d.label, d.port, d.command.as_str())), want, "{tag}");
+            let _ = fs::remove_dir_all(dir);
+        }
+        assert_eq!(dev_command(DEV_PRESETS[3].1, 9000), "flutter run -d web-server --web-port 9000");
+        assert_eq!(script_port("next dev --port 3100"), Some(3100));
+        assert_eq!(script_port("vite"), None);
+    }
+
     #[test]
     fn ci3_without_root_index_is_not_ci3() {
         let dir = fixture("ci3-noindex", &["system/core/CodeIgniter.php"], &[]);
@@ -283,7 +428,7 @@ mod tests {
     }
 
     fn site(root: &Path, web: Web) -> Site {
-        Site { host: String::from("ci3.test"), root: root.to_path_buf(), php: String::from("8.3"), ssl: true, web }
+        Site { host: String::from("ci3.test"), root: root.to_path_buf(), php: String::from("8.3"), ssl: true, web, proxy: None }
     }
 
     #[test]

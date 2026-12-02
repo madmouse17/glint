@@ -97,6 +97,61 @@ struct Form {
     web: Web,
     error: Option<String>,
     fw: framework::RootPick,
+    proxy: ProxyForm,
+}
+
+/// The proxy half of the site form: target, Host handling, and the dev command to run.
+#[derive(Clone, Default)]
+struct ProxyForm {
+    on: bool,
+    target: String,
+    rewrite_host: bool,
+    command: String,
+    run: bool,
+    /// The folder the detection below belongs to.
+    folder: String,
+    dev: Option<framework::DevServer>,
+}
+
+impl ProxyForm {
+    /// Re-detects the dev server when the folder changed; fills the target and command the
+    /// user left empty or as the last detection put them. A new site whose folder holds a JS
+    /// app and no PHP framework turns into a proxy site.
+    fn sync(&mut self, folder: &str, fw: Option<framework::Framework>, new_site: bool) {
+        let folder = folder.trim();
+        if folder == self.folder {
+            return;
+        }
+        self.folder = folder.to_string();
+        let old = self.dev.take();
+        self.dev = if folder.is_empty() { None } else { framework::dev_server(std::path::Path::new(folder)) };
+        let old_target = old.as_ref().map(|d| d.port.to_string()).unwrap_or_default();
+        let old_command = old.as_ref().map(|d| d.command.clone()).unwrap_or_default();
+        if let Some(dev) = &self.dev {
+            if self.target.trim().is_empty() || self.target == old_target {
+                self.target = dev.port.to_string();
+            }
+            if self.command.trim().is_empty() || self.command == old_command {
+                self.command = dev.command.clone();
+            }
+        }
+        if new_site {
+            self.on = self.dev.is_some() && matches!(fw, None | Some(framework::Framework::Static));
+        }
+    }
+
+    fn from_site(site: &sites::Site, command: Option<String>) -> Self {
+        let mut out = Self { on: site.proxy.is_some(), ..Self::default() };
+        if let Some(proxy) = &site.proxy {
+            out.target = proxy.target.clone();
+            out.rewrite_host = proxy.rewrite_host;
+        }
+        out.folder = site.root.display().to_string();
+        out.dev = framework::dev_server(&site.root);
+        // The command it already runs, else the detected one; "Add" stays unticked on edit.
+        out.command = command.or_else(|| out.dev.as_ref().map(|d| d.command.clone())).unwrap_or_default();
+        out
+    }
 }
 
 enum SiteAction {
@@ -168,6 +223,8 @@ pub struct EnvState {
     dbtools: dbtools::DbTools,
     site_procs: siteprocs::SiteProcs,
     logs_view: logview::LogView,
+    /// Proxy targets that refuse connections ("upstream down" in the site list).
+    upstreams: sites::UpstreamProbe,
 }
 
 impl EnvState {
@@ -250,6 +307,7 @@ impl EnvState {
             dbtools: dbtools::DbTools::default(),
             site_procs: siteprocs::SiteProcs::load(),
             logs_view: logview::LogView::new(),
+            upstreams: sites::UpstreamProbe::default(),
         };
         state.check_ca();
         state.path_job(None);
@@ -360,6 +418,7 @@ impl EnvState {
             web: if self.is_installed(Kind::Apache) || !self.is_installed(Kind::Nginx) { Web::Apache } else { Web::Nginx },
             error: None,
             fw: framework::RootPick::default(),
+            proxy: ProxyForm { run: true, ..ProxyForm::default() },
         });
     }
 
@@ -1066,9 +1125,17 @@ impl EnvState {
             if self.sites.is_empty() {
                 empty_hint(ui, Icon::Link, "No sites yet", "Add one to generate a vhost and hosts entry.", &p);
             }
+            let targets: Vec<String> = self.sites.iter().filter_map(|s| s.proxy.as_ref().map(|x| x.target.clone())).collect();
+            if !targets.is_empty() {
+                ui.ctx().request_repaint_after(Duration::from_secs(3));
+            }
+            self.upstreams.poll(targets);
             for (idx, site) in self.sites.iter().enumerate() {
                 ui.horizontal(|ui| {
                     stack_badge(ui, running, &p);
+                    if let Some(proxy) = site.proxy.as_ref().filter(|x| self.upstreams.is_down(&x.target)) {
+                        badge(ui, "upstream down", p.danger_fill, &p).on_hover_text(format!("Nothing answers at {}; start the dev server", proxy.target));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ghost_button(ui, "Delete", Icon::Trash, &p).clicked() {
                             action = Some(SiteAction::Delete(idx));
@@ -1086,10 +1153,13 @@ impl EnvState {
                         ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                             let url = self.site_http(site);
                             ui.add(egui::Label::new(RichText::new(url).color(p.text).font(super::theme::bold(12.5))).truncate());
+                            let kind = match &site.proxy {
+                                Some(proxy) => format!("→ {}", proxy.short()),
+                                None => format!("PHP {}", site.php),
+                            };
                             let detail = format!(
-                                "{} — PHP {}{} — {}",
+                                "{} — {kind}{} — {}",
                                 site.web.label(),
-                                site.php,
                                 if site.ssl { " — HTTPS" } else { "" },
                                 site.root.display()
                             );
@@ -1117,7 +1187,11 @@ impl EnvState {
                 card_title(
                     ui,
                     if form.index.is_some() { "Edit site" } else { "Add site" },
-                    "Host name, document root, web server and PHP version",
+                    if form.proxy.on {
+                        "Host name, the dev server it forwards to, and web server"
+                    } else {
+                        "Host name, document root, web server and PHP version"
+                    },
                     &p,
                 );
                 ui.add_space(10.0);
@@ -1125,6 +1199,15 @@ impl EnvState {
                     .num_columns(2)
                     .spacing([18.0, 10.0])
                     .show(ui, |ui| {
+                        ui.label(RichText::new("Type").color(p.muted).size(11.0));
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut form.proxy.on, false, "PHP");
+                            ui.add_space(8.0);
+                            ui.radio_value(&mut form.proxy.on, true, "Proxy to a dev server")
+                                .on_hover_text("Vite, Next.js, Nuxt, Bun, Flutter web, Reverb: name.test forwards to its port, WebSockets included");
+                        });
+                        ui.end_row();
+
                         ui.label(RichText::new("Host").color(p.muted).size(11.0));
                         ui.add(
                             egui::TextEdit::singleline(&mut form.host)
@@ -1139,7 +1222,7 @@ impl EnvState {
                             let root_edit = ui.add(
                                 egui::TextEdit::singleline(&mut form.root)
                                 .margin(egui::Margin::symmetric(8, 5))
-                                    .hint_text("D:/projects/app/public")
+                                    .hint_text(if form.proxy.on { "D:/projects/app (optional)" } else { "D:/projects/app/public" })
                                     .desired_width(320.0),
                             );
                             if root_edit.changed() && form.host.trim().is_empty() {
@@ -1151,22 +1234,27 @@ impl EnvState {
                         });
                         ui.end_row();
                         form.fw.sync(&form.root);
-                        form.fw.row(ui, &p);
-
-                        ui.label(RichText::new("PHP").color(p.muted).size(11.0));
-                        let selected = if form.php.is_empty() {
-                            String::from("Select version")
+                        form.proxy.sync(&form.root, form.fw.detected, form.index.is_none());
+                        if form.proxy.on {
+                            proxy_rows(ui, &p, &mut form.proxy);
                         } else {
-                            form.php.clone()
-                        };
-                        egui::ComboBox::from_id_salt("site-php")
-                            .selected_text(selected)
-                            .show_ui(ui, |ui| {
-                                for version in &php_versions {
-                                    ui.selectable_value(&mut form.php, version.clone(), version);
-                                }
-                            });
-                        ui.end_row();
+                            form.fw.row(ui, &p);
+
+                            ui.label(RichText::new("PHP").color(p.muted).size(11.0));
+                            let selected = if form.php.is_empty() {
+                                String::from("Select version")
+                            } else {
+                                form.php.clone()
+                            };
+                            egui::ComboBox::from_id_salt("site-php")
+                                .selected_text(selected)
+                                .show_ui(ui, |ui| {
+                                    for version in &php_versions {
+                                        ui.selectable_value(&mut form.php, version.clone(), version);
+                                    }
+                                });
+                            ui.end_row();
+                        }
 
                         ui.label(RichText::new("Web server").color(p.muted).size(11.0));
                         ui.horizontal(|ui| {
@@ -1185,7 +1273,10 @@ impl EnvState {
                         );
                         ui.end_row();
                     });
-                if form.web == Web::Nginx {
+                if form.proxy.on {
+                    ui.add_space(6.0);
+                    vite_note(ui, &p, &form.host);
+                } else if form.web == Web::Nginx {
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new("Nginx ignores .htaccess: rewrite rules, redirects and access rules in it do not apply. Routing through index.php (Laravel, CodeIgniter) works; put anything else in this site's custom include (Environment > Nginx > Files).")
@@ -1213,16 +1304,26 @@ impl EnvState {
             Some(SiteAction::Add) => self.begin_add_site(),
             Some(SiteAction::Edit(idx)) => {
                 if let Some(site) = self.sites.get(idx) {
-                    let (root, fw) = framework::RootPick::for_site(&site.root);
+                    let (root, fw) = if site.proxy.is_some() {
+                        // A proxy site's root is the project folder itself.
+                        let folder = site.root.display().to_string();
+                        let mut fw = framework::RootPick::default();
+                        fw.sync(&folder);
+                        (folder, fw)
+                    } else {
+                        framework::RootPick::for_site(&site.root)
+                    };
+                    let command = self.site_procs.defs.iter().find(|d| d.host == site.host).map(|d| d.command.clone());
                     self.form = Some(Form {
                         index: Some(idx),
                         host: site.host.clone(),
                         root,
-                        php: site.php.clone(),
+                        php: if site.php.is_empty() { self.active(Kind::Php).unwrap_or_default() } else { site.php.clone() },
                         ssl: site.ssl,
                         web: site.web,
                         error: None,
                         fw,
+                        proxy: ProxyForm::from_site(site, command),
                     });
                 }
             }
@@ -1245,7 +1346,12 @@ impl EnvState {
                         Some("public") => site.root.parent().unwrap_or(&site.root).to_path_buf(),
                         _ => site.root.clone(),
                     };
-                    if let Err(e) = super::spawn_terminal(&dir, &self.tool_path(Some(&site.php)), &self.tool_env()) {
+                    let result = if dir.as_os_str().is_empty() {
+                        Err(format!("{} has no project folder", site.host))
+                    } else {
+                        super::spawn_terminal(&dir, &self.tool_path(site.php_pool()), &self.tool_env())
+                    };
+                    if let Err(e) = result {
                         self.last_error = Some(e);
                     }
                 }
@@ -1405,24 +1511,50 @@ impl EnvState {
                 return;
             }
         };
-        if form.root.trim().is_empty() {
-            self.form_error(String::from("Choose the site folder"));
-            return;
-        }
         let typed = PathBuf::from(form.root.trim());
-        if !typed.is_dir() {
-            self.form_error(format!("{} is not a folder", typed.display()));
-            return;
-        }
-        let root = form.fw.resolve(&typed);
-        if !root.is_dir() {
-            self.form_error(format!("Document root {} is not a folder", root.display()));
-            return;
-        }
-        if form.php.is_empty() {
-            self.form_error(String::from("Select a PHP version"));
-            return;
-        }
+        let proxy = if form.proxy.on {
+            // The folder is optional: it is where the dev command runs.
+            if !form.root.trim().is_empty() && !typed.is_dir() {
+                self.form_error(format!("{} is not a folder", typed.display()));
+                return;
+            }
+            let command = form.proxy.command.trim();
+            if form.proxy.run && !command.is_empty() && form.root.trim().is_empty() {
+                self.form_error(format!("Choose the project folder `{command}` runs in, or untick Add as a site process"));
+                return;
+            }
+            match sites::normalize_target(&form.proxy.target) {
+                Ok(target) => Some(sites::Proxy { target, rewrite_host: form.proxy.rewrite_host }),
+                Err(e) => {
+                    self.form_error(e);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let root = if proxy.is_some() {
+            typed
+        } else {
+            if form.root.trim().is_empty() {
+                self.form_error(String::from("Choose the site folder"));
+                return;
+            }
+            if !typed.is_dir() {
+                self.form_error(format!("{} is not a folder", typed.display()));
+                return;
+            }
+            let root = form.fw.resolve(&typed);
+            if !root.is_dir() {
+                self.form_error(format!("Document root {} is not a folder", root.display()));
+                return;
+            }
+            if form.php.is_empty() {
+                self.form_error(String::from("Select a PHP version"));
+                return;
+            }
+            root
+        };
         if let Some(error) = &self.sites_error {
             self.form_error(format!("{error} (fix or delete the file first)"));
             return;
@@ -1437,12 +1569,22 @@ impl EnvState {
             return;
         }
         let site = sites::Site {
-            host,
+            host: host.clone(),
             root,
-            php: form.php.clone(),
+            php: if proxy.is_some() { String::new() } else { form.php.clone() },
             ssl: form.ssl && self.mkcert_ready(),
             web: form.web,
+            proxy,
         };
+        // The dev command becomes a site process unless the site already runs it.
+        let command = form.proxy.command.trim().to_string();
+        if site.proxy.is_some() && form.proxy.run && !command.is_empty() {
+            let def = siteprocs::ProcDef { host, command, with_site: true };
+            if !self.site_procs.defs.iter().any(|d| d.key() == def.key()) {
+                self.site_procs.defs.push(def);
+                self.site_procs_save();
+            }
+        }
         let index = match form.index {
             Some(idx) if idx < self.sites.len() => {
                 self.sites[idx] = site;
@@ -1521,9 +1663,9 @@ impl EnvState {
 
     fn pool_versions(&self) -> Vec<String> {
         let mut versions = self.versions(Kind::Php);
-        for site in &self.sites {
-            if !versions.contains(&site.php) {
-                versions.push(site.php.clone());
+        for php in self.sites.iter().filter_map(|site| site.php_pool()) {
+            if !versions.iter().any(|v| v == php) {
+                versions.push(php.to_string());
             }
         }
         versions
@@ -1588,6 +1730,76 @@ fn ensure_free(port: u16) -> Result<(), String> {
     std::net::TcpListener::bind(("127.0.0.1", port))
         .map(|_| ())
         .map_err(|e| format!("127.0.0.1:{port} is not available: {e}"))
+}
+
+/// The site form rows of a proxy site (grid cells: label, then field).
+fn proxy_rows(ui: &mut Ui, p: &Palette, form: &mut ProxyForm) {
+    ui.label(RichText::new("Forward to").color(p.muted).size(11.0));
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut form.target)
+                .margin(egui::Margin::symmetric(8, 5))
+                .hint_text("5173 or http://127.0.0.1:5173")
+                .desired_width(240.0),
+        );
+        if let Some(dev) = &form.dev {
+            badge(ui, &format!("{} :{}", dev.label, dev.port), p.accent, p)
+                .on_hover_text("Detected from package.json, vite.config or pubspec.yaml");
+        }
+    });
+    ui.end_row();
+
+    ui.label(RichText::new("Host header").color(p.muted).size(11.0));
+    ui.checkbox(&mut form.rewrite_host, "Rewrite Host header to target")
+        .on_hover_text("Send the target's host:port instead of the site name, for dev servers that refuse unknown hosts");
+    ui.end_row();
+
+    let port = sites::normalize_target(&form.target)
+        .ok()
+        .and_then(|target| sites::Proxy { target, rewrite_host: false }.parts().map(|(_, _, port)| port))
+        .or(form.dev.as_ref().map(|d| d.port))
+        .unwrap_or(3000);
+    ui.label(RichText::new("Dev command").color(p.muted).size(11.0));
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("site-proxy-preset").selected_text("Preset").show_ui(ui, |ui| {
+            for (label, template) in framework::DEV_PRESETS {
+                let command = framework::dev_command(template, port);
+                if ui.selectable_label(form.command == command, format!("{label}: {command}")).clicked() {
+                    form.command = command;
+                }
+            }
+        });
+        ui.add(
+            egui::TextEdit::singleline(&mut form.command)
+                .margin(egui::Margin::symmetric(8, 5))
+                .hint_text("custom command, e.g. node server.js")
+                .desired_width(260.0),
+        );
+    });
+    ui.end_row();
+
+    ui.label("");
+    ui.checkbox(&mut form.run, "Add as a site process (runs in the folder, starts with the stack)");
+    ui.end_row();
+}
+
+/// Vite 6+ checks the Host header; the line to paste into vite.config, with a copy button.
+fn vite_note(ui: &mut Ui, p: &Palette, host: &str) {
+    let host = host.trim().to_ascii_lowercase();
+    let host = if host.is_empty() { String::from("app.test") } else { host };
+    let snippet = format!("server: {{ allowedHosts: ['{host}'] }},");
+    ui.label(
+        RichText::new("Vite answers 403 \"Blocked request\" to host names it does not know: add this to vite.config, or tick Rewrite Host header. Forwarding to 127.0.0.1 and seeing \"upstream down\"? Vite listens on [::1] only; start it with --host.")
+            .color(p.warning)
+            .size(10.5),
+    );
+    ui.horizontal(|ui| {
+        let mut view = snippet.as_str();
+        ui.add(egui::TextEdit::singleline(&mut view).font(egui::FontId::monospace(11.0)).desired_width(320.0));
+        if ghost_button(ui, "Copy", Icon::Copy, p).clicked() {
+            ui.ctx().copy_text(snippet.clone());
+        }
+    });
 }
 
 fn stack_badge(ui: &mut Ui, running: bool, p: &Palette) {
@@ -1714,6 +1926,7 @@ mod tests {
             php: php.clone(),
             ssl: true,
             web: Web::Apache,
+            proxy: None,
         });
         sites::save(&env.sites_path(), &env.sites).unwrap();
 
@@ -1937,7 +2150,7 @@ mod tests {
             let php = env.active(Kind::Php).expect("PHP installed");
             let host = "glint-nginx.test";
             env.sites.retain(|s| s.host != host);
-            env.sites.push(sites::Site { host: host.to_string(), root: site_dir.clone(), php: php.clone(), ssl: true, web: Web::Nginx });
+            env.sites.push(sites::Site { host: host.to_string(), root: site_dir.clone(), php: php.clone(), ssl: true, web: Web::Nginx, proxy: None });
             env.start_web().unwrap();
             assert!(env.sup.is_running("nginx") && !env.sup.is_running("apache"));
             wait_port(http);
@@ -2347,7 +2560,7 @@ mod tests {
 
         env.picker = None;
         env.big = None;
-        env.sites.push(sites::Site { host: String::from("shop.test"), root: root.clone(), php: String::from("8.4.1"), ssl: false, web: Web::Nginx });
+        env.sites.push(sites::Site { host: String::from("shop.test"), root: root.clone(), php: String::from("8.4.1"), ssl: false, web: Web::Nginx, proxy: None });
         env.begin_add_site();
         if let Some(form) = env.form.as_mut() {
             form.web = Web::Nginx;

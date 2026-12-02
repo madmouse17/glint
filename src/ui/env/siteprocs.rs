@@ -225,10 +225,19 @@ impl EnvState {
         fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
         let key = def.key();
         let log = dir.join(format!("{key}.log"));
-        log_line(&log, &format!("starting `{}` in {} (PHP {})", def.command, cwd.display(), site.php));
+        if cwd.as_os_str().is_empty() {
+            return Err(format!("{} has no project folder to run `{}` in", def.host, def.command));
+        }
+        // A proxy site has no PHP of its own: the active one comes first, as in a terminal.
+        let php = site.php_pool().map(str::to_string);
+        let line = match &php {
+            Some(php) => format!("starting `{}` in {} (PHP {php})", def.command, cwd.display()),
+            None => format!("starting `{}` in {}", def.command, cwd.display()),
+        };
+        log_line(&log, &line);
         let out = OpenOptions::new().create(true).append(true).open(&log).map_err(|e| format!("Could not open {}: {e}", log.display()))?;
         let err = out.try_clone().map_err(|e| format!("Could not open {}: {e}", log.display()))?;
-        let path = super::super::prepend_path(&std::env::var_os("PATH").unwrap_or_default(), &self.tool_path(Some(&site.php)));
+        let path = super::super::prepend_path(&std::env::var_os("PATH").unwrap_or_default(), &self.tool_path(php.as_deref()));
         let mut cmd = shell(&def.command);
         cmd.current_dir(&cwd).env("PATH", path).envs(self.tool_env().into_iter().map(|(k, v)| (k, v.into_os_string())));
         let child = run_hidden(&mut cmd)
@@ -301,7 +310,7 @@ impl EnvState {
         }
     }
 
-    fn site_procs_save(&mut self) {
+    pub(super) fn site_procs_save(&mut self) {
         if let Err(e) = save(&file_path(), &self.site_procs.defs) {
             self.last_error = Some(e);
         }
@@ -505,7 +514,7 @@ mod tests {
         fs::write(app.join("artisan"), "<?php").unwrap();
         fs::write(app.join("public").join("index.php"), "<?php echo 'ok';").unwrap();
         let php = env.active(Kind::Php).unwrap();
-        env.sites = vec![Site { host: String::from("procs.test"), root: app.join("public"), php: php.clone(), ssl: false, web: Web::Apache }];
+        env.sites = vec![Site { host: String::from("procs.test"), root: app.join("public"), php: php.clone(), ssl: false, web: Web::Apache, proxy: None }];
         let def = ProcDef {
             host: String::from("procs.test"),
             command: String::from(r#"php -r "echo 'cwd=', getcwd(), ' php=', PHP_VERSION, ' bin=', PHP_BINARY, PHP_EOL; while (true) { echo 'tick ', time(), PHP_EOL; sleep(1); }""#),
