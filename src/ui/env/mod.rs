@@ -3,6 +3,7 @@ mod catalog;
 mod dbtools;
 mod detail;
 mod doctor;
+mod dotenv;
 mod engines;
 mod envpage;
 mod fetch;
@@ -24,6 +25,7 @@ mod scratch;
 mod shims;
 mod siteprocs;
 mod sites;
+mod sitetools;
 pub mod ssl;
 mod svc;
 mod wizard;
@@ -235,6 +237,10 @@ pub struct EnvState {
     upstreams: sites::UpstreamProbe,
     /// Octane install commands of the site form, with their output.
     octane_task: Option<octane::Task>,
+    /// The Mail or Share panel open under a site row.
+    site_tool: Option<sitetools::Open>,
+    /// Quick tunnels of shared sites; dropping one stops its cloudflared.
+    tunnels: Vec<sitetools::Tunnel>,
 }
 
 impl EnvState {
@@ -319,6 +325,8 @@ impl EnvState {
             logs_view: logview::LogView::new(),
             upstreams: sites::UpstreamProbe::default(),
             octane_task: None,
+            site_tool: None,
+            tunnels: Vec::new(),
         };
         state.check_ca();
         state.path_job(None);
@@ -921,6 +929,7 @@ impl EnvState {
         }
         self.sup.tick();
         self.site_procs_tick(ctx);
+        self.tunnels_tick(ctx);
         if self.stack_running() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
@@ -1136,6 +1145,7 @@ impl EnvState {
         }
 
         let mut action = None;
+        let mut tool = None;
         let running = self.stack_running();
         card(ui, &p, |ui| {
             ui.set_width(ui.available_width());
@@ -1171,6 +1181,9 @@ impl EnvState {
                     if let Some(proxy) = site.proxy.as_ref().filter(|x| self.upstreams.is_down(&x.target)) {
                         badge(ui, "upstream down", p.danger_fill, &p).on_hover_text(format!("Nothing answers at {}; start the dev server", proxy.target));
                     }
+                    if let Some(url) = self.tunnel(&site.host).and_then(|t| t.url.as_ref()) {
+                        badge(ui, "shared", p.success_fill, &p).on_hover_text(url);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ghost_button(ui, "Delete", Icon::Trash, &p).clicked() {
                             action = Some(SiteAction::Delete(idx));
@@ -1183,6 +1196,12 @@ impl EnvState {
                         }
                         if ghost_button(ui, "Terminal", Icon::Terminal, &p).clicked() {
                             action = Some(SiteAction::Terminal(idx));
+                        }
+                        if ghost_button(ui, "Share", Icon::Globe, &p).clicked() {
+                            tool = Some(sitetools::ToolAction::Toggle(site.host.clone(), sitetools::Tool::Share));
+                        }
+                        if ghost_button(ui, "Mail", Icon::Send, &p).clicked() {
+                            tool = Some(sitetools::ToolAction::Toggle(site.host.clone(), sitetools::Tool::Mail));
                         }
                         // Buttons first, then the texts in the space that is left: long paths are cut, not overlapped.
                         ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
@@ -1205,6 +1224,9 @@ impl EnvState {
                         });
                     });
                 });
+                if let Some(act) = self.site_tool_ui(ui, &p, idx, site) {
+                    tool = Some(act);
+                }
                 if idx + 1 < self.sites.len() {
                     ui.separator();
                 }
@@ -1410,6 +1432,9 @@ impl EnvState {
         if let Some(octane) = octane_action {
             form_action = Some(FormAction::Octane(octane));
         }
+        if let Some(act) = tool {
+            self.site_tool_act(act);
+        }
         match action {
             Some(SiteAction::Add) => self.begin_add_site(),
             Some(SiteAction::Edit(idx)) => {
@@ -1443,7 +1468,8 @@ impl EnvState {
                 if let Some(error) = &self.sites_error {
                     self.last_error = Some(format!("{error} (fix or delete the file first)"));
                 } else if idx < self.sites.len() {
-                    self.sites.remove(idx);
+                    let host = self.sites.remove(idx).host;
+                    self.tunnels.retain(|t| t.host != host);
                     // Deleted from disk first; keep it gone and retry hosts via the button.
                     match self.commit_sites() {
                         Ok(()) => self.last_error = None,
