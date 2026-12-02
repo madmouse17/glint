@@ -21,7 +21,7 @@ use super::sites::{self, Web};
 use super::{doctor, hosts, EnvState};
 
 /// (name, usage, what it does). A command accepts exactly the options its usage names.
-const COMMANDS: [(&str, &str, &str); 11] = [
+const COMMANDS: [(&str, &str, &str); 12] = [
     ("status", "status [--json]", "Installed engines, running services (pid, ports) and sites"),
     ("start", "start [<engine>]", "Start the stack, or one service"),
     ("stop", "stop [<engine>]", "Stop the stack, or one service"),
@@ -33,10 +33,11 @@ const COMMANDS: [(&str, &str, &str); 11] = [
     ("site add", "site add <folder> [--host h] [--php v] [--web apache|nginx|frankenphp] [--ssl]", "Add a site; the hosts file change asks for admin rights"),
     ("site rm", "site rm <host>", "Remove a site"),
     ("doctor", "doctor [--json]", "The Doctor checks"),
+    ("mcp", "mcp", "MCP server (JSON-RPC on stdin/stdout) for AI agents such as Claude"),
 ];
 
 #[derive(Debug, PartialEq)]
-enum Cmd {
+pub(super) enum Cmd {
     Help(Option<&'static str>),
     Status { json: bool },
     Start(Option<String>),
@@ -49,6 +50,14 @@ enum Cmd {
     SiteAdd { folder: String, host: Option<String>, php: Option<String>, web: Option<String>, ssl: bool },
     SiteRm(String),
     Doctor { json: bool },
+    Mcp,
+}
+
+/// What a command produced: data (printed by the function, or as JSON when it is `None`) or
+/// a message.
+pub(super) enum Out {
+    Data(Value, Option<fn(&Value)>),
+    Text(String),
 }
 
 /// The arguments after `env`. Exit code: 0 ok, 1 error, 2 usage.
@@ -69,21 +78,42 @@ pub fn run(args: &[String]) -> u8 {
         }
     };
     private_std_handles();
-    let (mut settings, warning) = Settings::load();
-    if let Some(warning) = warning {
-        eprintln!("glint env: {warning}");
+    if cmd == Cmd::Mcp {
+        return super::mcp::serve();
     }
-    let mut env = EnvState::load_as(&settings, false);
-    let result = exec(&mut env, &mut settings, cmd);
-    // EnvState's Drop stops every service it tracks; services started here must outlive the CLI.
-    std::mem::forget(env);
-    match result {
-        Ok(()) => 0,
+    match with_env(|env, settings| exec(env, settings, cmd, &mut |line| eprintln!("{line}"))) {
+        Ok(Out::Data(value, Some(text))) => {
+            text(&value);
+            0
+        }
+        Ok(Out::Data(value, None)) => {
+            println!("{value}");
+            0
+        }
+        Ok(Out::Text(text)) => {
+            println!("{text}");
+            0
+        }
         Err(e) => {
             eprintln!("glint env: {e}");
             1
         }
     }
+}
+
+/// Runs `f` on the stack as it is on disk now.
+pub(super) fn with_env<T>(f: impl FnOnce(&mut EnvState, &mut Settings) -> T) -> T {
+    let (mut settings, warning) = Settings::load();
+    if let Some(warning) = warning {
+        eprintln!("glint env: {warning}");
+    }
+    let mut env = EnvState::load_as(&settings, false);
+    let result = f(&mut env, &mut settings);
+    // EnvState's Drop stops every service it tracks; services started here must outlive the
+    // CLI. Only the version lists, the bulk of it, are freed: the MCP server loads one per call.
+    drop(std::mem::take(&mut env.releases));
+    std::mem::forget(env);
+    result
 }
 
 fn help(topic: Option<&str>) -> String {
@@ -169,12 +199,13 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
         "sites" => Cmd::Sites { json },
         "site add" => Cmd::SiteAdd { folder: next(), host, php, web, ssl: flags.contains(&"--ssl") },
         "site rm" => Cmd::SiteRm(next()),
+        "mcp" => Cmd::Mcp,
         _ => Cmd::Doctor { json },
     })
 }
 
 /// An engine by slug or label, any case.
-fn kind_of(word: &str) -> Result<Kind, String> {
+pub(super) fn kind_of(word: &str) -> Result<Kind, String> {
     ENGINES
         .iter()
         .find(|e| e.slug.eq_ignore_ascii_case(word) || e.label.eq_ignore_ascii_case(word))
@@ -182,9 +213,10 @@ fn kind_of(word: &str) -> Result<Kind, String> {
         .ok_or_else(|| format!("unknown engine '{word}' (see glint env list --available)"))
 }
 
-fn exec(env: &mut EnvState, settings: &mut Settings, cmd: Cmd) -> Result<(), String> {
-    match cmd {
-        Cmd::Help(_) => {}
+/// `progress` gets the steps of a long command (install).
+pub(super) fn exec(env: &mut EnvState, settings: &mut Settings, cmd: Cmd, progress: &mut dyn FnMut(String)) -> Result<Out, String> {
+    Ok(match cmd {
+        Cmd::Help(_) | Cmd::Mcp => Out::Text(String::new()),
         Cmd::Status { json } => {
             let value = json!({
                 "data_root": env.paths.root.display().to_string(),
@@ -193,13 +225,13 @@ fn exec(env: &mut EnvState, settings: &mut Settings, cmd: Cmd) -> Result<(), Str
                 "services": services(env),
                 "sites": site_list(env),
             });
-            show(json, &value, print_status);
+            show(json, value, print_status)
         }
-        Cmd::Start(engine) => start(env, engine.as_deref())?,
-        Cmd::Stop(engine) => stop(env, engine.as_deref())?,
+        Cmd::Start(engine) => Out::Text(start(env, engine.as_deref())?),
+        Cmd::Stop(engine) => Out::Text(stop(env, engine.as_deref())?),
         Cmd::Restart(engine) => {
-            stop(env, engine.as_deref())?;
-            start(env, engine.as_deref())?;
+            let stopped = stop(env, engine.as_deref())?;
+            Out::Text(format!("{stopped}\n{}", start(env, engine.as_deref())?))
         }
         Cmd::Use(engine, ver) => {
             let kind = kind_of(&engine)?;
@@ -208,20 +240,18 @@ fn exec(env: &mut EnvState, settings: &mut Settings, cmd: Cmd) -> Result<(), Str
                 return Err(format!("{} {ver} is not installed (installed: {})", kind.label(), list_or_none(&versions)));
             }
             env.set_active(kind, ver.clone(), settings)?;
-            println!("{} {ver} is active", kind.label());
+            Out::Text(format!("{} {ver} is active", kind.label()))
         }
         Cmd::List { engine, available, json } => {
             let only = engine.as_deref().map(kind_of).transpose()?;
             if available {
-                let value = Value::Array(releases(env, only));
-                show(json, &value, print_releases);
+                show(json, Value::Array(releases(env, only)), print_releases)
             } else {
-                let value = Value::Array(installed(env, only));
-                show(json, &value, print_installed);
+                show(json, Value::Array(installed(env, only)), print_installed)
             }
         }
-        Cmd::Install(engine, ver) => install(env, kind_of(&engine)?, &ver)?,
-        Cmd::Sites { json } => show(json, &Value::Array(site_list(env)), print_sites),
+        Cmd::Install(engine, ver) => Out::Text(install(env, kind_of(&engine)?, &ver, progress)?),
+        Cmd::Sites { json } => show(json, Value::Array(site_list(env)), print_sites),
         Cmd::SiteAdd { folder, host, php, web, ssl } => {
             let web = web.map(|w| Web::ALL.into_iter().find(|x| x.slug() == w).ok_or(format!("unknown web server '{w}' (apache, nginx, frankenphp)"))).transpose()?;
             if let Some(php) = php.as_ref().filter(|v| !env.versions(Kind::Php).contains(v)) {
@@ -247,7 +277,7 @@ fn exec(env: &mut EnvState, settings: &mut Settings, cmd: Cmd) -> Result<(), Str
             }
             env.last_error.take().map_or(Ok(()), Err)?;
             let site = env.sites.last().map(|s| (s.host.clone(), s.root.display().to_string())).unwrap_or_default();
-            println!("{} -> {}", site.0, site.1);
+            Out::Text(format!("{} -> {}", site.0, site.1))
         }
         Cmd::SiteRm(host) => {
             if let Some(error) = &env.sites_error {
@@ -257,17 +287,16 @@ fn exec(env: &mut EnvState, settings: &mut Settings, cmd: Cmd) -> Result<(), Str
             env.sites.remove(idx);
             env.tunnels.retain(|t| t.host != host);
             env.commit_sites()?;
-            println!("{host} removed");
+            Out::Text(format!("{host} removed"))
         }
         Cmd::Doctor { json } => {
             let checks: Vec<Value> = doctor::run(env.doctor_input())
                 .into_iter()
                 .map(|c| json!({"level": c.level.label(), "title": c.title, "detail": c.detail}))
                 .collect();
-            show(json, &Value::Array(checks), print_doctor);
+            show(json, Value::Array(checks), print_doctor)
         }
-    }
-    Ok(())
+    })
 }
 
 fn list_or_none(list: &[String]) -> String {
@@ -278,20 +307,15 @@ fn list_or_none(list: &[String]) -> String {
     }
 }
 
-fn show(json: bool, value: &Value, text: fn(&Value)) {
-    if json {
-        println!("{value}");
-    } else {
-        text(value);
-    }
+fn show(json: bool, value: Value, text: fn(&Value)) -> Out {
+    Out::Data(value, (!json).then_some(text))
 }
 
-fn start(env: &mut EnvState, engine: Option<&str>) -> Result<(), String> {
+fn start(env: &mut EnvState, engine: Option<&str>) -> Result<String, String> {
     let Some(engine) = engine else {
         env.start_stack()?;
         wait_init(env)?;
-        println!("stack started");
-        return Ok(());
+        return Ok(String::from("stack started"));
     };
     let kind = kind_of(engine)?;
     if matches!(engines::get(kind).run, Run::None) {
@@ -300,8 +324,7 @@ fn start(env: &mut EnvState, engine: Option<&str>) -> Result<(), String> {
     let ver = env.active(kind).ok_or(format!("{} is not installed", kind.label()))?;
     env.start_engine(kind, &ver)?;
     wait_init(env)?;
-    println!("{} {ver} started", kind.label());
-    Ok(())
+    Ok(format!("{} {ver} started", kind.label()))
 }
 
 /// A first start that initializes a data dir (PostgreSQL `initdb`) runs on a worker.
@@ -317,22 +340,21 @@ fn wait_init(env: &mut EnvState) -> Result<(), String> {
     env.last_error.take().map_or(Ok(()), Err)
 }
 
-fn stop(env: &mut EnvState, engine: Option<&str>) -> Result<(), String> {
+fn stop(env: &mut EnvState, engine: Option<&str>) -> Result<String, String> {
     match engine {
         None => {
             env.stop_stack();
-            println!("stack stopped");
+            Ok(String::from("stack stopped"))
         }
         Some(engine) => {
             let kind = kind_of(engine)?;
             env.stop_kind(kind);
-            println!("{} stopped", kind.label());
+            Ok(format!("{} stopped", kind.label()))
         }
     }
-    Ok(())
 }
 
-fn install(env: &mut EnvState, kind: Kind, ver: &str) -> Result<(), String> {
+fn install(env: &mut EnvState, kind: Kind, ver: &str, progress: &mut dyn FnMut(String)) -> Result<String, String> {
     let label = kind.label();
     let pick = |env: &EnvState| env.releases.iter().find(|r| r.kind == kind && (ver == "latest" || r.version == ver)).cloned();
     let rel = match pick(env) {
@@ -343,8 +365,7 @@ fn install(env: &mut EnvState, kind: Kind, ver: &str) -> Result<(), String> {
         }
     };
     if env.versions(kind).contains(&rel.version) {
-        println!("{label} {} is already installed", rel.version);
-        return Ok(());
+        return Ok(format!("{label} {} is already installed", rel.version));
     }
     env.start_install(rel.clone())?;
     let job = env.job.take().ok_or("the install did not start")?;
@@ -352,7 +373,7 @@ fn install(env: &mut EnvState, kind: Kind, ver: &str) -> Result<(), String> {
     for msg in job.rx.iter() {
         match msg {
             JobMsg::Progress(step) if step != last => {
-                eprintln!("{label} {}: {step}", rel.version);
+                progress(format!("{label} {}: {step}", rel.version));
                 last = step;
             }
             JobMsg::Progress(_) => {}
@@ -360,8 +381,7 @@ fn install(env: &mut EnvState, kind: Kind, ver: &str) -> Result<(), String> {
                 result?;
                 env.refresh();
                 env.last_error.take().map_or(Ok(()), Err)?;
-                println!("{label} {} installed", rel.version);
-                return Ok(());
+                return Ok(format!("{label} {} installed", rel.version));
             }
         }
     }
@@ -632,6 +652,8 @@ mod tests {
         );
         assert_eq!(p("site rm a.test"), Ok(Cmd::SiteRm(String::from("a.test"))));
         assert_eq!(p("doctor --json"), Ok(Cmd::Doctor { json: true }));
+        assert_eq!(p("mcp"), Ok(Cmd::Mcp));
+        assert!(p("mcp --json").is_err() && p("mcp x").is_err());
     }
 
     #[test]

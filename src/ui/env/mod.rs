@@ -13,6 +13,7 @@ mod frankenphp;
 pub(crate) mod hosts;
 pub mod import;
 mod logview;
+mod mcp;
 pub mod mysql;
 mod newproj;
 mod nginx;

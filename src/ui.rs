@@ -937,6 +937,16 @@ impl App {
         let p = self.palette;
         match self.ai.show(ui, &p) {
             Some(AiAction::Refresh) => self.ai = AiState::scan(),
+            Some(AiAction::Desktop(add)) => {
+                let (Some(file), Some(exe)) = (self.ai.desktop_config(), self.ai.exe.clone()) else { return };
+                let text = match ai::set_glint_server(&file, add.then(|| ai::glint_entry(&exe))) {
+                    Ok(()) if add => String::from("glint added to Claude Desktop; restart Claude Desktop to load it"),
+                    Ok(()) => String::from("glint removed from Claude Desktop"),
+                    Err(e) => e,
+                };
+                self.notify(ui.ctx(), text);
+                self.ai = AiState::scan();
+            }
             Some(AiAction::Open(path)) => {
                 if let Err(e) = open_path(&path) {
                     self.notify(ui.ctx(), e);

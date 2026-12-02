@@ -1,13 +1,14 @@
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Align, Align2, FontId, Layout, RichText, Sense, Ui, Vec2};
+use serde_json::{json, Value};
 
 use super::config::home_dir;
 use super::icons::{self, Icon};
 use super::theme::Palette;
-use super::{card, card_title, ghost_button};
+use super::{action_button, badge, card, card_title, ghost_button};
 
 const CLIENTS: &[(&str, &str)] = &[
     ("Claude Code", "claude"),
@@ -35,16 +36,22 @@ pub struct McpFile {
     pub found: bool,
     pub servers: Option<usize>,
     pub error: Option<String>,
+    /// `mcpServers.glint` is declared.
+    pub glint: bool,
 }
 
 pub struct AiState {
     pub clients: Vec<Client>,
     pub mcps: Vec<McpFile>,
+    /// This glint, which clients start as `<exe> env mcp`.
+    pub exe: Option<PathBuf>,
 }
 
 pub enum AiAction {
     Refresh,
     Open(PathBuf),
+    /// Add (true) or remove glint's server in Claude Desktop's config.
+    Desktop(bool),
 }
 
 impl AiState {
@@ -77,6 +84,7 @@ impl AiState {
             let found = path.is_file();
             let mut servers = None;
             let mut error = None;
+            let mut glint = false;
             if found {
                 match fs::read_to_string(&path) {
                     Ok(text) => {
@@ -88,7 +96,10 @@ impl AiState {
                             );
                         } else {
                             match serde_json::from_str::<serde_json::Value>(&text) {
-                                Ok(value) => servers = json_servers(&value),
+                                Ok(value) => {
+                                    servers = json_servers(&value);
+                                    glint = value["mcpServers"]["glint"].is_object();
+                                }
                                 Err(e) => error = Some(e.to_string()),
                             }
                         }
@@ -102,9 +113,67 @@ impl AiState {
                 found,
                 servers,
                 error,
+                glint,
             });
         }
-        Self { clients, mcps }
+        Self { clients, mcps, exe: super::env::platform::self_exe().ok() }
+    }
+
+    fn config(&self, label: &str) -> Option<&McpFile> {
+        self.mcps.iter().find(|m| m.label == label)
+    }
+
+    /// Claude Desktop's config file.
+    pub fn desktop_config(&self) -> Option<PathBuf> {
+        self.config("Claude Desktop").map(|m| m.path.clone())
+    }
+
+    /// glint's own MCP server: the command line, Claude Desktop (edited here) and Claude Code
+    /// (a command to run: Claude Code rewrites `~/.claude.json` while it runs, so an edit from
+    /// here could be lost or clobber its own).
+    fn glint_server(&self, ui: &mut Ui, p: &Palette) -> Option<AiAction> {
+        let mut action = None;
+        card_title(ui, "glint MCP server", "Lets Claude Code, Claude Desktop or Cursor manage this stack (stdio, JSON-RPC)", p);
+        ui.add_space(8.0);
+        let Some(exe) = &self.exe else {
+            ui.label(RichText::new("The glint executable was not found, so there is no command to register.").color(p.danger).size(11.0));
+            return None;
+        };
+        let line = format!("\"{}\" env mcp", exe.display());
+        let code_add = format!("claude mcp add --scope user glint -- {line}");
+        let rows = [
+            ("Command", line.clone(), None),
+            ("Claude Desktop", self.config("Claude Desktop").map(|m| m.path.display().to_string()).unwrap_or_default(), self.config("Claude Desktop").map(|m| m.glint)),
+            ("Claude Code", if self.config("Claude Code").is_some_and(|m| m.glint) { String::from("claude mcp remove --scope user glint") } else { code_add }, self.config("Claude Code").map(|m| m.glint)),
+        ];
+        for (label, text, added) in rows {
+            ui.horizontal(|ui| {
+                ui.add_sized([120.0, 24.0], egui::Label::new(RichText::new(label).strong().size(12.0)));
+                if let Some(added) = added {
+                    badge(ui, if added { "added" } else { "not added" }, if added { p.success_fill } else { p.idle_fill }, p);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if label == "Claude Desktop" {
+                        let added = added == Some(true);
+                        if action_button(ui, if added { "Remove" } else { "Add" }, if added { Icon::Trash } else { Icon::Plus }, !added, p, true).clicked() {
+                            action = Some(AiAction::Desktop(!added));
+                        }
+                    } else if ghost_button(ui, "Copy", Icon::Copy, p).clicked() {
+                        ui.ctx().copy_text(text.clone());
+                    }
+                    ui.add(egui::Label::new(RichText::new(&text).monospace().size(10.0).color(p.muted)).truncate());
+                });
+            });
+        }
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "Add merges glint into Claude Desktop's mcpServers and keeps a .bak copy; restart Claude Desktop to load it. For Claude Code, run the copied command in a terminal: glint does not edit ~/.claude.json, which Claude Code rewrites while it runs.",
+            )
+            .color(p.faint)
+            .size(10.5),
+        );
+        action
     }
 
     pub fn available(&self) -> usize {
@@ -165,6 +234,14 @@ impl AiState {
 
         card(ui, p, |ui| {
             ui.set_width(ui.available_width());
+            if let Some(a) = self.glint_server(ui, p) {
+                action = Some(a);
+            }
+        });
+        ui.add_space(12.0);
+
+        card(ui, p, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     card_title(
@@ -204,7 +281,7 @@ impl AiState {
             ui.add_space(10.0);
             ui.label(
                 RichText::new(
-                    "Counts are declared entries only. glint does not host an MCP server and does not connect to these clients.",
+                    "Counts are declared entries only. glint does not connect to these clients; they start glint's server themselves.",
                 )
                 .color(p.faint)
                 .size(10.5),
@@ -345,6 +422,52 @@ fn json_servers(value: &serde_json::Value) -> Option<usize> {
     None
 }
 
+/// What a client runs to start glint's MCP server.
+pub fn glint_entry(exe: &Path) -> Value {
+    json!({"command": exe.display().to_string(), "args": ["env", "mcp"]})
+}
+
+/// Adds (`Some`) or removes (`None`) `mcpServers.glint` in a JSON config, keeping every other
+/// key and server. An existing file is copied to `<file>.bak` first; one that does not parse
+/// is left alone.
+pub fn set_glint_server(path: &Path, entry: Option<Value>) -> Result<(), String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    let mut root: Value = match text.as_deref().map(str::trim) {
+        None | Some("") => json!({}),
+        Some(text) => serde_json::from_str(text).map_err(|e| format!("{} is not valid JSON ({e}); it was not changed", path.display()))?,
+    };
+    let servers = root
+        .as_object_mut()
+        .ok_or_else(|| format!("{} is not a JSON object; it was not changed", path.display()))?
+        .entry("mcpServers")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| format!("mcpServers in {} is not an object; it was not changed", path.display()))?;
+    match entry {
+        Some(entry) => {
+            servers.insert(String::from("glint"), entry);
+        }
+        None if servers.remove("glint").is_none() => return Ok(()),
+        None => {}
+    }
+    if text.is_some() {
+        let mut bak = path.as_os_str().to_owned();
+        bak.push(".bak");
+        fs::copy(path, &bak).map_err(|e| format!("could not back up {}: {e}", path.display()))?;
+    } else if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".glint-tmp");
+    let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    fs::write(&tmp, pretty + "\n").map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    fs::rename(&tmp, path).map_err(|e| format!("could not replace {}: {e}", path.display()))
+}
+
 fn claude_desktop_config(home: &std::path::Path) -> PathBuf {
     #[cfg(windows)]
     if let Some(appdata) = env::var_os("APPDATA") {
@@ -372,4 +495,85 @@ pub(crate) fn which(command: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join("glint-mcp").join(format!("{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Other servers and keys stay, the old file goes to .bak, removing twice is a no-op.
+    #[test]
+    fn desktop_config_merge() {
+        let dir = scratch("merge");
+        let file = dir.join("Claude").join("claude_desktop_config.json");
+        let entry = glint_entry(Path::new("C:\\Program Files\\glint\\glint.exe"));
+        set_glint_server(&file, Some(entry.clone())).unwrap();
+        let fresh: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(fresh, json!({"mcpServers": {"glint": entry}}));
+        let mut bak = file.as_os_str().to_owned();
+        bak.push(".bak");
+        assert!(!Path::new(&bak).exists(), "no .bak for a new file");
+
+        let before = r#"{"globalShortcut":"Ctrl+Space","mcpServers":{"fs":{"command":"npx","args":["-y","fs"]},"glint":{"command":"old"}}}"#;
+        fs::write(&file, before).unwrap();
+        set_glint_server(&file, Some(entry.clone())).unwrap();
+        let merged: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(merged["globalShortcut"], "Ctrl+Space");
+        assert_eq!(merged["mcpServers"]["fs"], json!({"command": "npx", "args": ["-y", "fs"]}));
+        assert_eq!(merged["mcpServers"]["glint"], entry);
+        assert_eq!(fs::read_to_string(&bak).unwrap(), before);
+
+        set_glint_server(&file, None).unwrap();
+        let removed: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(removed["mcpServers"], json!({"fs": {"command": "npx", "args": ["-y", "fs"]}}));
+        let after = fs::read_to_string(&file).unwrap();
+        set_glint_server(&file, None).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), after, "nothing to remove: untouched");
+
+        fs::write(&file, "{broken").unwrap();
+        assert!(set_glint_server(&file, Some(entry.clone())).unwrap_err().contains("not valid JSON"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{broken");
+        fs::write(&file, r#"{"mcpServers":[]}"#).unwrap();
+        assert!(set_glint_server(&file, Some(entry)).is_err());
+        assert!(!dir.join("Claude").join("claude_desktop_config.json.glint-tmp").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The AI page, headless: the command line, both clients and the Desktop button.
+    #[test]
+    fn ai_page_glint_server() {
+        let settings = super::super::config::Settings::default();
+        let ctx = egui::Context::default();
+        super::super::theme::install_fonts(&ctx);
+        super::super::theme::apply(&ctx, &settings);
+        let p = Palette::from_settings(&settings);
+        let file = |label: &'static str, glint: bool| McpFile { label, path: PathBuf::from(format!("/scratch/{label}.json")), found: true, servers: Some(1), error: None, glint };
+        let mut state = AiState { clients: Vec::new(), mcps: vec![file("Claude Code", false), file("Claude Desktop", true)], exe: Some(PathBuf::from("/opt/glint/glint")) };
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0))), ..Default::default() };
+        let mut text = String::new();
+        for _ in 0..2 {
+            text.clear();
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| state.show(ui, &p));
+            });
+            out.textures_delta.clear();
+            for s in &out.shapes {
+                if let egui::epaint::Shape::Text(t) = &s.shape {
+                    text.push_str(&t.galley.job.text);
+                    text.push('\n');
+                }
+            }
+        }
+        for want in ["glint MCP server", "\"/opt/glint/glint\" env mcp", "claude mcp add --scope user glint -- \"/opt/glint/glint\" env mcp", "Remove", "not added", "/scratch/Claude Desktop.json"] {
+            assert!(text.contains(want), "{want} missing in:\n{text}");
+        }
+        assert_eq!(state.desktop_config(), Some(PathBuf::from("/scratch/Claude Desktop.json")));
+    }
 }

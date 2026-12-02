@@ -338,7 +338,7 @@ impl LogView {
 
 impl EnvState {
     /// glint's own logs, then every site with its framework logs.
-    fn log_sources(&self) -> (Vec<Source>, Vec<(String, Vec<Source>)>) {
+    pub(super) fn log_sources(&self) -> (Vec<Source>, Vec<(String, Vec<Source>)>) {
         let mut glint = dir_logs(&self.paths.logs(), "");
         glint.extend(dir_logs(&siteprocs::pid_dir(&self.paths), "site process: "));
         let sites = self.sites.iter().map(|s| (s.host.clone(), site_sources(&framework::project_dir(&s.root)))).collect();
