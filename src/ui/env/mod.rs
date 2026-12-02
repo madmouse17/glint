@@ -55,6 +55,27 @@ use fetch::JobMsg;
 use sites::Web;
 use svc::svc_key;
 
+/// Auto picks Apache unless only another server is installed; a chosen one wins when installed.
+fn pick_web(chosen: &str, installed: impl Fn(Kind) -> bool) -> Web {
+    let have: Vec<Web> = Web::ALL.into_iter().filter(|w| installed(w.kind())).collect();
+    have.iter().copied().find(|w| w.slug() == chosen).or_else(|| have.first().copied()).unwrap_or_default()
+}
+
+/// Database servers a new project may use: the chosen running one, else (Auto) the first running.
+fn pick_db(chosen: &str, running: &[(Kind, String)]) -> Option<(Kind, String)> {
+    running.iter().find(|(k, _)| k.slug() == chosen).or(running.first()).cloned()
+}
+
+/// What a new default means for this engine: shims change at once, running services may not.
+fn default_note(kind: Kind) -> &'static str {
+    match engines::get(kind).run {
+        Run::None => "open a new terminal to use it",
+        Run::PhpPool => "saved sites keep their own PHP; new sites get the default",
+        Run::Sql(_) => "a running server keeps its version until you stop it",
+        Run::Apache | Run::Nginx | Run::Frankenphp | Run::Simple(_) => "a running server restarts on the new version",
+    }
+}
+
 /// The default of a port setting, by its engine-table key.
 pub fn port_default(key: &str) -> u16 {
     engines::port_default(key)
@@ -204,6 +225,9 @@ pub struct EnvState {
     applied_hosts: Vec<String>,
     autostart: bool,
     active: BTreeMap<String, String>,
+    /// Web server of new sites and database server of new projects (kind slugs; empty = Auto).
+    pref_web: String,
+    pref_db: String,
     sql_job: Option<svc::SqlJob>,
     /// A templated service whose one-time init (PostgreSQL `initdb`) runs on a worker.
     init_job: Option<(Kind, String, Receiver<Result<(), String>>)>,
@@ -313,6 +337,8 @@ impl EnvState {
             applied_hosts,
             autostart,
             active: settings.env_active.clone(),
+            pref_web: settings.env_default_web.clone(),
+            pref_db: settings.env_default_db.clone(),
             sql_job: None,
             init_job: None,
             sql_pw: String::new(),
@@ -471,9 +497,19 @@ impl EnvState {
         });
     }
 
-    /// The web server of a new site: Apache unless only another server is installed.
+    /// The web server of a new site: the chosen one when installed, else Auto.
     fn default_web(&self) -> Web {
-        Web::ALL.into_iter().find(|w| self.is_installed(w.kind())).unwrap_or(Web::Apache)
+        pick_web(&self.pref_web, |kind| self.is_installed(kind))
+    }
+
+    /// Saves the web server (`web`) or the database server of new sites and projects; "" = Auto.
+    fn set_pref(&mut self, web: bool, slug: &str, settings: &mut Settings) -> Result<(), String> {
+        let mut next = settings.clone();
+        *if web { &mut next.env_default_web } else { &mut next.env_default_db } = slug.to_string();
+        next.save()?;
+        *settings = next;
+        *if web { &mut self.pref_web } else { &mut self.pref_db } = slug.to_string();
+        Ok(())
     }
 
     /// An explicit "Install" click on another page (Database, API Client).

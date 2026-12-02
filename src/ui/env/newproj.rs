@@ -211,12 +211,16 @@ fn flatten_wordpress(dir: &Path) -> Result<(), String> {
 }
 
 impl EnvState {
-    /// The MySQL, MariaDB or PostgreSQL server that is running, for the Laravel database option.
-    fn project_db_server(&self) -> Option<(Kind, String)> {
-        [Kind::Mysql, Kind::Mariadb, Kind::Postgres].into_iter().find_map(|kind| {
-            let ver = self.active(kind)?;
-            self.version_running(kind, &ver).then_some((kind, ver))
-        })
+    /// The running MySQL, MariaDB or PostgreSQL for the Laravel database option: the default one, else any.
+    pub(super) fn project_db_server(&self) -> Option<(Kind, String)> {
+        let running: Vec<(Kind, String)> = [Kind::Mysql, Kind::Mariadb, Kind::Postgres]
+            .into_iter()
+            .filter_map(|kind| {
+                let ver = self.active(kind)?;
+                self.version_running(kind, &ver).then_some((kind, ver))
+            })
+            .collect();
+        super::pick_db(&self.pref_db, &running)
     }
 
     /// Checks the inputs and tools, then starts the template's commands on a worker.
@@ -334,7 +338,8 @@ impl EnvState {
 
     /// The New project card under the site list.
     pub(super) fn new_project_ui(&mut self, ui: &mut Ui, p: &Palette) {
-        let db_running = self.project_db_server().is_some();
+        let db_server = self.project_db_server().map(|(kind, _)| kind.label());
+        let db_running = db_server.is_some();
         let Some(np) = self.new_project.as_mut() else { return };
         if let Some(rx) = &np.pick_rx {
             match rx.try_recv() {
@@ -413,7 +418,7 @@ impl EnvState {
                         ui.label(RichText::new("Database").color(p.muted).size(11.0));
                         let mut on = np.create_db && db_running;
                         if ui
-                            .add_enabled(db_running, egui::Checkbox::new(&mut on, "Create a database and user named after it, set in .env"))
+                            .add_enabled(db_running, egui::Checkbox::new(&mut on, format!("Create a {} database and user named after it, set in .env", db_server.unwrap_or("MySQL"))))
                             .on_disabled_hover_text("Start MySQL, MariaDB or PostgreSQL on the Environment page first")
                             .changed()
                         {

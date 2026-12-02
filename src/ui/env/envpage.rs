@@ -28,6 +28,42 @@ pub(super) enum Action {
     OpenUrl(String),
     PhpIni(Kind),
     CancelInstall,
+    /// Web server (`true`) or database server of new sites and projects; "" = Auto.
+    Pref(bool, &'static str),
+}
+
+const DEFAULT_TIP: &str = "The default version runs the php, node, … commands on PATH (glint's shims, which switch at once), \
+starts with the stack, and is the PHP of new sites.";
+
+/// A combo over the installed versions; picking one makes it the default.
+fn default_combo(ui: &mut Ui, id: &str, kind: Kind, versions: &[String], active: Option<&str>, prefix: &str, actions: &mut Vec<Action>) {
+    let current = active.unwrap_or_default();
+    egui::ComboBox::from_id_salt((id, kind.slug()))
+        .selected_text(format!("{prefix}{current}"))
+        .show_ui(ui, |ui| {
+            for ver in versions {
+                if ui.selectable_label(ver == current, ver).clicked() && ver != current {
+                    actions.push(Action::SetActive(kind, ver.clone()));
+                }
+            }
+        })
+        .response
+        .on_hover_text(format!("{DEFAULT_TIP}\n{}: {}.", kind.label(), super::default_note(kind)));
+}
+
+/// "Auto (…)" plus one entry per server; a pick saves the preference.
+fn pref_combo(ui: &mut Ui, web: bool, chosen: &str, auto: &str, kinds: &[Kind], actions: &mut Vec<Action>) {
+    let selected = kinds.iter().find(|k| k.slug() == chosen).map_or_else(|| format!("Auto ({auto})"), |k| k.label().to_string());
+    egui::ComboBox::from_id_salt(("default-pref", web)).selected_text(selected).show_ui(ui, |ui| {
+        if ui.selectable_label(chosen.is_empty(), format!("Auto ({auto})")).clicked() {
+            actions.push(Action::Pref(web, ""));
+        }
+        for kind in kinds {
+            if ui.selectable_label(kind.slug() == chosen, kind.label()).clicked() {
+                actions.push(Action::Pref(web, kind.slug()));
+            }
+        }
+    });
 }
 
 /// What a card shows for one installed version.
@@ -45,6 +81,10 @@ fn muted(ui: &mut Ui, p: &Palette, text: impl Into<String>) {
 }
 
 /// "community build" and "not available" as text pills.
+fn warn(ui: &mut Ui, p: &Palette, text: impl Into<String>) {
+    ui.label(RichText::new(text.into()).color(p.warning).size(11.0));
+}
+
 fn source_pills(ui: &mut Ui, p: &Palette, engine: &Engine) {
     match engine.source() {
         None => {
@@ -171,6 +211,11 @@ impl EnvState {
             });
         });
         ui.add_space(12.0);
+        let mut actions = Vec::new();
+        if any_installed {
+            self.defaults_card(ui, &p, &mut actions);
+            ui.add_space(12.0);
+        }
         self.show_wizard(ui, &p);
         let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
         if let Some(path) = dropped.iter().map(|f| f.path().to_path_buf()).find(|p| !p.as_os_str().is_empty()) {
@@ -205,7 +250,6 @@ impl EnvState {
             ui.add_space(10.0);
         }
 
-        let mut actions = Vec::new();
         if let Some((rel, _)) = &self.size_rx {
             muted(ui, &p, format!("reading the download size of {} {}…", rel.kind.label(), rel.version));
             ui.add_space(8.0);
@@ -247,6 +291,7 @@ impl EnvState {
             self.anchor(ui, "Installed");
             // The card closure reads `self` for every row, so the password draft is lent to it.
             let mut sql_pw = std::mem::take(&mut self.sql_pw);
+            let mut jumped = false;
             card(ui, &p, |ui| {
                 ui.set_width(ui.available_width());
                 card_title(ui, "Installed", "Click a version for its config files and logs", &p);
@@ -265,6 +310,11 @@ impl EnvState {
                             ui.separator();
                         }
                         first = false;
+                        // An engine name clicked on the Defaults card scrolls to its block.
+                        if self.jump == Some(engine.label) {
+                            ui.scroll_to_cursor(Some(egui::Align::TOP));
+                            jumped = true;
+                        }
                         let rows: Vec<Row> = installed
                             .iter()
                             .map(|ver| Row { ver: ver.clone(), state: self.svc_state(engine.kind, ver), ports: self.ports_text(engine, ver) })
@@ -286,6 +336,9 @@ impl EnvState {
                 }
             });
             self.sql_pw = sql_pw;
+            if jumped {
+                self.jump = None;
+            }
             ui.add_space(12.0);
             self.anchor(ui, "Ports");
             self.ports_card(ui, &p, settings);
@@ -297,73 +350,150 @@ impl EnvState {
         self.catalogue(ui, &p, &mut actions);
 
         for action in actions {
-            match action {
-                Action::SetActive(kind, ver) => {
-                    if let Err(e) = self.set_active(kind, ver, settings) {
-                        self.last_error = Some(e);
-                    }
-                }
-                Action::SetupOpen(target) => {
-                    self.sql_pw.clear();
-                    self.setup_open = target;
-                }
-                Action::Setup(kind, ver) => {
-                    if let Err(e) = self.begin_sql_setup(kind, ver) {
-                        self.last_error = Some(e);
-                    }
-                }
-                Action::Start(kind, ver) => match self.start_engine(kind, &ver) {
-                    Ok(()) => self.last_error = None,
+            self.act(action, settings);
+        }
+    }
+
+    /// Runs one click of the page, after the frame that drew it.
+    pub(super) fn act(&mut self, action: Action, settings: &mut Settings) {
+        match action {
+            Action::SetActive(kind, ver) => {
+                let text = format!("{} {ver} is the default now: {}.", kind.label(), super::default_note(kind));
+                match self.set_active(kind, ver, settings) {
+                    Ok(()) => self.notice = Some(text),
                     Err(e) => self.last_error = Some(e),
-                },
-                Action::Stop(kind, ver) => self.stop_engine(kind, &ver),
-                Action::Install(rel) => match self.request_release(rel) {
-                    Ok(()) => {
-                        self.confirm = None;
-                        self.picker = None;
-                    }
-                    Err(e) => self.last_error = Some(e),
-                },
-                Action::CancelInstall => self.cancel_install(),
-                Action::AskUninstall(kind, ver) => self.confirm = Some((kind, ver)),
-                Action::CancelConfirm => self.confirm = None,
-                Action::Uninstall(kind, ver) => {
+                }
+            }
+            Action::Pref(web, slug) => {
+                if let Err(e) = self.set_pref(web, slug, settings) {
+                    self.last_error = Some(e);
+                }
+            }
+            Action::SetupOpen(target) => {
+                self.sql_pw.clear();
+                self.setup_open = target;
+            }
+            Action::Setup(kind, ver) => {
+                if let Err(e) = self.begin_sql_setup(kind, ver) {
+                    self.last_error = Some(e);
+                }
+            }
+            Action::Start(kind, ver) => match self.start_engine(kind, &ver) {
+                Ok(()) => self.last_error = None,
+                Err(e) => self.last_error = Some(e),
+            },
+            Action::Stop(kind, ver) => self.stop_engine(kind, &ver),
+            Action::Install(rel) => match self.request_release(rel) {
+                Ok(()) => {
                     self.confirm = None;
-                    if self.version_running(kind, &ver) {
-                        self.last_error = Some(format!("Stop {} {ver} before uninstalling it", kind.label()));
+                    self.picker = None;
+                }
+                Err(e) => self.last_error = Some(e),
+            },
+            Action::CancelInstall => self.cancel_install(),
+            Action::AskUninstall(kind, ver) => self.confirm = Some((kind, ver)),
+            Action::CancelConfirm => self.confirm = None,
+            Action::Uninstall(kind, ver) => {
+                self.confirm = None;
+                if self.version_running(kind, &ver) {
+                    self.last_error = Some(format!("Stop {} {ver} before uninstalling it", kind.label()));
+                    return;
+                }
+                match super::fetch::uninstall(&self.paths, kind, &ver) {
+                    Ok(()) => {
+                        self.restart.retain(|v| v != &ver);
+                        self.refresh();
+                    }
+                    Err(e) => self.last_error = Some(e),
+                }
+            }
+            Action::OpenDetail(kind, ver) => {
+                let hosts = self.hosts_of(kind);
+                self.detail = Some(detail::Detail::new(kind, ver, &self.paths, &hosts));
+            }
+            Action::OpenPicker(kind) => {
+                self.picker = Some(Picker { kind, filter: String::new(), typed: String::new() });
+                self.ensure_index(kind, false);
+                self.jump = Some("picker");
+            }
+            Action::OpenUrl(url) => {
+                if let Err(e) = open_path(std::path::Path::new(&url)) {
+                    self.last_error = Some(e);
+                }
+            }
+            Action::PhpIni(kind) => match self.apply_php_ini(kind) {
+                Ok(text) => {
+                    self.last_error = None;
+                    self.notice = Some(text);
+                }
+                Err(e) => self.last_error = Some(e),
+            },
+        }
+    }
+
+    /// One line per installed engine with its default version, then the servers of new sites
+    /// and projects, and whether terminals reach the shims at all.
+    fn defaults_card(&mut self, ui: &mut Ui, p: &Palette, actions: &mut Vec<Action>) {
+        card(ui, p, |ui| {
+            ui.set_width(ui.available_width());
+            card_title(ui, "Defaults", "The version each command on PATH, service and new site uses", p);
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| match self.on_path {
+                Some(true) => {
+                    badge(ui, "Shims on PATH", p.success_fill, p);
+                    muted(ui, p, "php, node and the rest in a new terminal run these versions");
+                }
+                Some(false) => {
+                    badge(ui, "Shims not on PATH", p.warning_fill, p);
+                    muted(ui, p, "terminals outside glint run other copies; the glint Terminal and the stack still use these. Fix it under");
+                    let link = egui::Label::new(RichText::new("Command line").color(p.accent_text).font(bold(11.0)).underline()).sense(egui::Sense::click());
+                    if ui.add(link).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.jump = Some("Command line");
+                    }
+                }
+                None => muted(ui, p, "checking whether the shims are on PATH…"),
+            });
+            ui.add_space(6.0);
+            egui::Grid::new("env-defaults").num_columns(3).spacing([18.0, 6.0]).show(ui, |ui| {
+                for engine in ENGINES {
+                    let versions = self.versions(engine.kind);
+                    if versions.is_empty() {
                         continue;
                     }
-                    match super::fetch::uninstall(&self.paths, kind, &ver) {
-                        Ok(()) => {
-                            self.restart.retain(|v| v != &ver);
-                            self.refresh();
-                        }
-                        Err(e) => self.last_error = Some(e),
+                    let name = egui::Label::new(RichText::new(engine.label).color(p.accent_text).font(bold(11.5)).underline()).sense(egui::Sense::click());
+                    if ui.add(name).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Show its card").clicked() {
+                        self.jump = Some(engine.label);
                     }
-                }
-                Action::OpenDetail(kind, ver) => {
-                    let hosts = self.hosts_of(kind);
-                    self.detail = Some(detail::Detail::new(kind, ver, &self.paths, &hosts));
-                }
-                Action::OpenPicker(kind) => {
-                    self.picker = Some(Picker { kind, filter: String::new(), typed: String::new() });
-                    self.ensure_index(kind, false);
-                    self.jump = Some("picker");
-                }
-                Action::OpenUrl(url) => {
-                    if let Err(e) = open_path(std::path::Path::new(&url)) {
-                        self.last_error = Some(e);
+                    let active = self.active(engine.kind);
+                    if engine.multi && versions.len() > 1 {
+                        default_combo(ui, "defaults", engine.kind, &versions, active.as_deref(), "", actions);
+                    } else {
+                        ui.label(RichText::new(active.unwrap_or_default()).color(p.text).size(11.5)).on_hover_text(DEFAULT_TIP);
                     }
+                    muted(ui, p, super::default_note(engine.kind));
+                    ui.end_row();
                 }
-                Action::PhpIni(kind) => match self.apply_php_ini(kind) {
-                    Ok(text) => {
-                        self.last_error = None;
-                        self.notice = Some(text);
-                    }
-                    Err(e) => self.last_error = Some(e),
-                },
-            }
-        }
+                let webs = [Kind::Apache, Kind::Nginx, Kind::Frankenphp];
+                let auto = super::pick_web("", |k| self.is_installed(k)).label();
+                ui.label(RichText::new("New sites").color(p.text).font(bold(11.5)));
+                pref_combo(ui, true, &self.pref_web, auto, &webs, actions);
+                match webs.into_iter().find(|k| k.slug() == self.pref_web) {
+                    Some(k) if !self.is_installed(k) => warn(ui, p, format!("{} is not installed: new sites use Auto ({auto})", k.label())),
+                    _ => muted(ui, p, "web server of sites added from now on"),
+                }
+                ui.end_row();
+                let dbs = [Kind::Mysql, Kind::Mariadb, Kind::Postgres];
+                let running = self.project_db_server().map(|(k, _)| k.label());
+                let auto = running.unwrap_or("the running MySQL, MariaDB or PostgreSQL");
+                ui.label(RichText::new("New projects' database").color(p.text).font(bold(11.5)));
+                pref_combo(ui, false, &self.pref_db, auto, &dbs, actions);
+                match dbs.into_iter().find(|k| k.slug() == self.pref_db) {
+                    Some(k) if !self.is_installed(k) => warn(ui, p, format!("{} is not installed: new projects use Auto", k.label())),
+                    _ => muted(ui, p, "where New project creates a Laravel database (the server must run)"),
+                }
+                ui.end_row();
+            });
+        });
     }
 
     /// "port 3307" or "ports 9940-9943" for a card row.
@@ -695,6 +825,10 @@ fn engine_block(ui: &mut Ui, p: &Palette, engine: &Engine, view: &CardView, sql_
             {
                 actions.push(Action::PhpIni(kind));
             }
+            if engine.multi && view.rows.len() > 1 {
+                let versions: Vec<String> = view.rows.iter().map(|r| r.ver.clone()).collect();
+                default_combo(ui, "card-default", kind, &versions, view.active.as_deref(), "Default: ", actions);
+            }
             hint_line(ui, p, engine);
         });
     });
@@ -737,12 +871,12 @@ fn engine_block(ui: &mut Ui, p: &Palette, engine: &Engine, view: &CardView, sql_
                 }
             }
             if view.active.as_deref() == Some(ver.as_str()) && (engine.multi || view.rows.len() > 1) {
-                badge(ui, "Active", p.accent, p);
+                badge(ui, "Default", p.accent, p).on_hover_text(DEFAULT_TIP);
             }
             if !row.ports.is_empty() {
                 muted(ui, p, row.ports.as_str());
             }
-            // Left to right: Files, service control, Set active, Uninstall (destructive last).
+            // Left to right: Files, service control, Set as default, Uninstall (destructive last).
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some((k, v)) = view.confirm.filter(|(k, v)| *k == kind && v == ver) {
                     if ghost_button(ui, "Cancel", Icon::Close, p).clicked() {
@@ -756,7 +890,7 @@ fn engine_block(ui: &mut Ui, p: &Palette, engine: &Engine, view: &CardView, sql_
                 }
                 if view.active.as_deref() != Some(ver.as_str())
                     && engine.multi
-                    && ghost_button(ui, "Set active", Icon::Check, p).clicked()
+                    && ghost_button(ui, "Set as default", Icon::Check, p).on_hover_text(format!("{DEFAULT_TIP}\n{}.", super::default_note(kind))).clicked()
                 {
                     actions.push(Action::SetActive(kind, ver.clone()));
                 }
@@ -817,5 +951,108 @@ fn engine_block(ui: &mut Ui, p: &Palette, engine: &Engine, view: &CardView, sql_
                 ui.label(RichText::new("restart PHP to apply").color(p.warning).size(10.0));
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use eframe::egui;
+
+    use super::super::super::config::Settings;
+    use super::super::paths::Kind;
+    use super::super::sites::Web;
+    use super::super::{pick_db, pick_web, EnvState};
+    use super::Action;
+
+    fn only(kinds: &'static [Kind]) -> impl Fn(Kind) -> bool {
+        move |k| kinds.contains(&k)
+    }
+
+    #[test]
+    fn new_site_and_project_servers_fall_back_to_auto() {
+        assert_eq!(pick_web("", only(&[])), Web::Apache);
+        assert_eq!(pick_web("", only(&[Kind::Nginx, Kind::Frankenphp])), Web::Nginx);
+        assert_eq!(pick_web("", only(&[Kind::Apache, Kind::Nginx])), Web::Apache);
+        assert_eq!(pick_web("nginx", only(&[Kind::Apache, Kind::Nginx])), Web::Nginx);
+        assert_eq!(pick_web("frankenphp", only(&[Kind::Apache, Kind::Frankenphp])), Web::Frankenphp);
+        assert_eq!(pick_web("frankenphp", only(&[Kind::Nginx])), Web::Nginx, "not installed: Auto");
+        let running = vec![(Kind::Mysql, String::from("8.4.3")), (Kind::Mariadb, String::from("11.8.2"))];
+        assert_eq!(pick_db("", &running), Some(running[0].clone()));
+        assert_eq!(pick_db("mariadb", &running), Some(running[1].clone()));
+        assert_eq!(pick_db("mariadb", &running[..1]), Some(running[0].clone()), "not running: Auto");
+        assert_eq!(pick_db("postgres", &running), Some(running[0].clone()), "not running: Auto");
+        let with_pg = vec![running[0].clone(), (Kind::Postgres, String::from("18.7"))];
+        assert_eq!(pick_db("postgres", &with_pg), Some(with_pg[1].clone()));
+        assert_eq!(pick_db("mysql", &[]), None);
+    }
+
+    /// The Environment page over two fake PHP installs in a scratch root: the Defaults card and
+    /// its combos render, a pick through the page's handler switches `active_php` and rewrites
+    /// the php shim, the new-site server falls back to Auto while not installed, no ID clashes.
+    #[test]
+    #[ignore]
+    fn real_defaults_card() {
+        use super::super::super::theme;
+        let (mut env, mut settings) = super::super::scratch::env("defaults", &[], &[]);
+        let apps = env.paths.root.join("apps");
+        let _ = fs::remove_dir_all(&apps);
+        for ver in ["8.3.30", "8.4.15"] {
+            let dir = apps.join(format!("php-{ver}"));
+            fs::create_dir_all(&dir).unwrap();
+            for exe in ["php", "php.exe", "php-cgi", "php-cgi.exe"] {
+                fs::write(dir.join(exe), "").unwrap();
+            }
+        }
+        env.refresh();
+        assert_eq!(env.active(Kind::Php).as_deref(), Some("8.4.15"));
+        let shim = env.shim_dir().join(if cfg!(windows) { "php.cmd" } else { "php" });
+        let read = || fs::read_to_string(&shim).unwrap();
+        assert!(read().contains("php-8.4.15"), "{}", read());
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        theme::apply(&ctx, &settings);
+        let p = theme::Palette::from_settings(&settings);
+        let input = || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 4000.0))), ..Default::default() };
+        let frame = |env: &mut EnvState, settings: &mut Settings| {
+            let mut text = String::new();
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(input(), |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| env.show_environment(ui, &p, settings));
+                });
+                out.textures_delta.clear();
+                text = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).collect::<Vec<_>>().join("\n");
+            }
+            assert!(!text.contains("ID clash") && !text.contains("Double use"), "{text}");
+            text
+        };
+        let text = frame(&mut env, &mut settings);
+        for needle in ["Defaults", "PATH", "Default: 8.4.15", "New sites", "Auto (Apache)", "New projects' database", "Set as default"] {
+            assert!(text.contains(needle), "lacks {needle}: {text}");
+        }
+        assert!(!text.contains("Set active") && !text.lines().any(|l| l == "Active"), "{text}");
+
+        env.act(Action::SetActive(Kind::Php, String::from("8.3.30")), &mut settings);
+        assert!(env.last_error.is_none(), "{:?}", env.last_error);
+        assert_eq!(env.active(Kind::Php).as_deref(), Some("8.3.30"));
+        assert_eq!(settings.env_active.get("php").map(String::as_str), Some("8.3.30"));
+        assert_eq!(Settings::load().0.env_active.get("php").map(String::as_str), Some("8.3.30"), "saved to the scratch config");
+        assert!(read().contains("php-8.3.30") && !read().contains("php-8.4.15"), "{}", read());
+        let text = frame(&mut env, &mut settings);
+        assert!(text.contains("Default: 8.3.30") && text.contains("PHP 8.3.30 is the default now"), "{text}");
+
+        env.act(Action::Pref(true, "nginx"), &mut settings);
+        env.act(Action::Pref(false, "postgres"), &mut settings);
+        assert_eq!(env.default_web(), Web::Apache, "Nginx not installed: Auto");
+        let text = frame(&mut env, &mut settings);
+        assert!(text.contains("Nginx is not installed") && text.contains("PostgreSQL is not installed"), "{text}");
+        fs::create_dir_all(apps.join("nginx-1.30.0")).unwrap();
+        env.refresh();
+        assert_eq!(env.default_web(), Web::Nginx);
+        let saved = Settings::load().0;
+        assert_eq!((saved.env_default_web.as_str(), saved.env_default_db.as_str()), ("nginx", "postgres"));
+        println!("php shim now: {}", read().trim());
     }
 }

@@ -34,6 +34,10 @@ pub struct Settings {
     pub env_ports: std::collections::BTreeMap<String, u16>,
     /// `use_<slug>`: does the engine join "Start stack"? Missing means yes.
     pub env_use: std::collections::BTreeMap<String, bool>,
+    /// `default_web`: web server slug of new sites; empty = Auto.
+    pub env_default_web: String,
+    /// `default_db`: database server slug of new projects; empty = Auto.
+    pub env_default_db: String,
     /// Self-update preferences (`update_*` keys); the Updater owns the live copy.
     pub update: super::update::UpdateSettings,
 }
@@ -63,6 +67,8 @@ impl Default for Settings {
             env_active: std::collections::BTreeMap::new(),
             env_ports: std::collections::BTreeMap::new(),
             env_use: std::collections::BTreeMap::new(),
+            env_default_web: String::new(),
+            env_default_db: String::new(),
             update: Default::default(),
         }
     }
@@ -199,6 +205,8 @@ impl Settings {
                 }
                 "env_apache" => settings.env_apache = value != "0",
                 "env_mysql" => settings.env_mysql = value != "0",
+                "default_web" => settings.env_default_web = value,
+                "default_db" => settings.env_default_db = value,
                 _ if key.starts_with("active_") && !value.is_empty() => {
                     settings.env_active.insert(key["active_".len()..].to_string(), value);
                 }
@@ -255,6 +263,10 @@ impl Settings {
         out.push_str(&format!("bg_dim\t{}\n", self.bg_dim));
         out.push_str(&format!("env_apache\t{}\n", u8::from(self.env_apache)));
         out.push_str(&format!("env_mysql\t{}\n", u8::from(self.env_mysql)));
+        out.push_str(&format!("default_web	{}
+", escape(&self.env_default_web)));
+        out.push_str(&format!("default_db	{}
+", escape(&self.env_default_db)));
         for (kind, ver) in &self.env_active {
             out.push_str(&format!("active_{kind}\t{}\n", escape(ver)));
         }
@@ -403,6 +415,8 @@ mod tests {
         settings.dbx_embed = false;
         settings.dbx_close_with_glint = true;
         settings.env_active.insert(String::from("php"), String::from("8.3.37"));
+        settings.env_default_web = String::from("nginx");
+        settings.env_default_db = String::from("mariadb");
         settings.update.apply("update_mode", "auto");
         settings.update.skipped = String::from("0.3.0");
         let text = settings.to_text();
@@ -419,6 +433,9 @@ mod tests {
         assert!(parsed.env_apache && !parsed.env_mysql);
         assert!(!parsed.dbx_embed && parsed.dbx_close_with_glint);
         assert_eq!(parsed.env_active.get("php").map(String::as_str), Some("8.3.37"));
+        assert_eq!((parsed.env_default_web.as_str(), parsed.env_default_db.as_str()), ("nginx", "mariadb"));
+        // Missing keys mean Auto.
+        assert_eq!((Settings::default().env_default_web, Settings::default().env_default_db), (String::new(), String::new()));
     }
 
     #[test]
