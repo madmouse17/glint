@@ -2,6 +2,44 @@
 
 All notable changes to glint. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.6.0 - 2026-12-02
+
+### Added
+- **Rust** as a runtime: any channel (stable, beta, nightly) or release
+  installs as a toolchain through a rustup kept inside glint's data folder,
+  and the active version is `rustup default`. Shims for `cargo`, `rustc`,
+  `rustup`, `rustfmt` and clippy. Your own `~/.rustup` and `~/.cargo` are
+  never touched. Doctor shows which `cargo` wins on PATH and checks the
+  MSVC linker on Windows; the GNU toolchain needs no Visual Studio.
+- **Xdebug** per PHP version: one switch on the PHP detail page downloads
+  the matching DLL (checksum verified), enables debug mode with trigger on
+  port 9003 and restarts running pools. Includes a VS Code `launch.json`
+  snippet and a PhpStorm hint.
+- **New project** on the Sites page: Laravel, CodeIgniter 4, WordPress,
+  Vite (npm or Bun), empty PHP or a git clone, created with glint's tools
+  and registered as `<name>.test`. Laravel can get a MySQL database and
+  its `.env` `DB_*` values in the same step.
+- **Mail per site**: point a Laravel or CI4 site's `.env` at Mailpit (only
+  the mail keys change, with a `.env.glint-bak` backup), or copy the
+  values for other frameworks. Opens the Mailpit inbox.
+- **Share a site** through a cloudflared quick tunnel, with a warning when
+  `APP_DEBUG` is on, the public URL to copy, and Stop.
+- **Resources** card on the Dashboard: CPU and RAM per running service,
+  counted over its whole process tree.
+
+### Fixed
+- "Use in php.ini" (Mailpit) no longer doubles carriage returns in a
+  Windows `php.ini`.
+
+### Not yet verified
+- No public tunnel was opened during testing; the URL parsing was tested
+  with sample output.
+- Xdebug is not available for the static PHP builds on Linux and macOS.
+- New project: CodeIgniter 4, WordPress, Vite with Bun, git clone and the
+  MySQL database step were unit-tested only.
+- Mailpit and cloudflared have Windows sources only.
+- Linux and macOS: compile-checked only.
+
 ## 0.5.0 - 2026-12-02
 
 ### Added
