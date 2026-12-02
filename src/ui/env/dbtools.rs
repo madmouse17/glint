@@ -496,6 +496,8 @@ pub struct DbTools {
     key: String,
     /// Root passwords of this session, by server key. Memory only.
     pub(super) pws: BTreeMap<String, String>,
+    /// Servers already tried with glint's default empty root password this session.
+    tried_empty: std::collections::BTreeSet<String>,
     pw_input: String,
     pub(super) dbs: Vec<(String, u64)>,
     pub(super) list_rx: Option<Receiver<Result<Vec<(String, u64)>, String>>>,
@@ -586,8 +588,12 @@ impl EnvState {
                 }
                 Ok(Err(e)) => {
                     t.list_rx = None;
+                    let mut e = e;
                     if e.contains("Access denied") {
-                        t.pws.remove(&t.key);
+                        // glint sets up root without a password; ask only when that fails.
+                        if t.pws.remove(&t.key).is_some_and(|pw| pw.is_empty()) {
+                            e = String::from("This server's root user has a password. Enter it to continue.");
+                        }
                     }
                     t.message = Some((false, e));
                 }
@@ -653,7 +659,11 @@ impl EnvState {
         let key = svc_key(kind, ver);
         if self.dbtools.key != key {
             let pws = std::mem::take(&mut self.dbtools.pws);
-            self.dbtools = DbTools { key: key.clone(), pws, ..DbTools::default() };
+            let tried_empty = std::mem::take(&mut self.dbtools.tried_empty);
+            self.dbtools = DbTools { key: key.clone(), pws, tried_empty, ..DbTools::default() };
+        }
+        if self.sup.is_running(&key) && !self.dbtools.pws.contains_key(&key) && self.dbtools.tried_empty.insert(key.clone()) {
+            self.dbtools.pws.insert(key.clone(), String::new());
         }
         let conn = self.db_conn(kind, ver);
         self.db_poll(conn.as_ref(), ui);

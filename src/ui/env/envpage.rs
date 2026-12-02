@@ -777,14 +777,25 @@ fn engine_block(ui: &mut Ui, p: &Palette, engine: &Engine, view: &CardView, sql_
                             ui.add(
                                 egui::TextEdit::singleline(sql_pw)
                                     .password(true)
-                                    .hint_text("root password (may be empty)")
+                                    .hint_text("root password")
                                     .desired_width(190.0)
                                     .margin(FIELD),
                             );
                         }
                         "needs setup" if is_sql => {
-                            if action_button(ui, "Set up", Icon::Settings, false, p, true).clicked() {
+                            if ghost_button(ui, "Set up with password", Icon::Lock, p)
+                                .on_hover_text("Choose a root password instead of the default empty one")
+                                .clicked()
+                            {
                                 actions.push(Action::SetupOpen(Some((kind, ver.clone()))));
+                            }
+                            // Default like Laragon: root without a password, reachable only on 127.0.0.1.
+                            if action_button(ui, "Set up", Icon::Settings, false, p, true)
+                                .on_hover_text("Initialize with user root and no password (listens on 127.0.0.1 only)")
+                                .clicked()
+                            {
+                                sql_pw.clear();
+                                actions.push(Action::Setup(kind, ver.clone()));
                             }
                         }
                         _ => {}
