@@ -12,9 +12,121 @@ fn module(name: &str) -> String {
     format!("LoadModule {name}_module \"modules/mod_{name}.so\"\n")
 }
 
-pub fn httpd_conf(server_root: &Path, paths: &EnvPaths, http: u16, https: u16, ssl: bool) -> String {
+/// A system httpd on Linux/macOS: modules come from its own dir (absolute paths), and
+/// glint's config dir is the ServerRoot because the system one is not writable.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnixLayout {
+    /// `apps/apache-<ver>/modules`, a link to the distro's module dir.
+    pub modules: PathBuf,
+    /// PidFile, DefaultRuntimeDir and mutexes (httpd would use /run/apache2 otherwise).
+    pub run: PathBuf,
+    /// Module names whose `mod_<name>.so` exists in `modules`.
+    pub available: Vec<String>,
+}
+
+impl UnixLayout {
+    pub fn detect(server_root: &Path, paths: &EnvPaths) -> Self {
+        let modules = server_root.join("modules");
+        let available = fs::read_dir(&modules)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.strip_prefix("mod_")?.strip_suffix(".so").map(str::to_string)
+            })
+            .collect();
+        Self { modules, run: run_dir(paths), available }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.available.iter().any(|m| m == name)
+    }
+
+    /// Wrapped in `<IfModule !x_module>`: Debian builds `log_config` and `unixd` in, and
+    /// loading a built-in module again is an error.
+    fn load(&self, name: &str) -> String {
+        format!(
+            "<IfModule !{name}_module>\n    LoadModule {name}_module {}\n</IfModule>\n",
+            q(&self.modules.join(format!("mod_{name}.so")))
+        )
+    }
+
+    /// One MPM: event, else prefork, else worker; none when the MPM is built in.
+    fn mpm(&self) -> String {
+        let Some(mpm) = ["mpm_event", "mpm_prefork", "mpm_worker"].into_iter().find(|m| self.has(m)) else {
+            return String::new();
+        };
+        format!(
+            "<IfModule !mpm_event_module>\n<IfModule !mpm_prefork_module>\n<IfModule !mpm_worker_module>\n    LoadModule {mpm}_module {}\n</IfModule>\n</IfModule>\n</IfModule>\n",
+            q(&self.modules.join(format!("mod_{mpm}.so")))
+        )
+    }
+}
+
+/// `<root>/run/apache`.
+pub fn run_dir(paths: &EnvPaths) -> PathBuf {
+    paths.root.join("run").join("apache")
+}
+
+/// Modules every config loads; on Unix the ones marked required are loaded even when the
+/// file is missing, so httpd -t names what is wrong.
+const MODULES: [(&str, bool); 18] = [
+    ("authz_core", true),
+    ("authz_host", false),
+    ("dir", true),
+    ("mime", true),
+    ("log_config", true),
+    ("rewrite", true),
+    ("headers", false),
+    ("deflate", false),
+    ("filter", false),
+    ("alias", false),
+    ("env", false),
+    ("setenvif", false),
+    ("proxy", true),
+    ("proxy_fcgi", true),
+    ("proxy_balancer", false),
+    ("lbmethod_byrequests", false),
+    ("slotmem_shm", false),
+    ("access_compat", false),
+];
+
+/// A small `mime.types` for Unix: system httpd builds look for one under their own root.
+pub const MIME_TYPES: &str = "\
+text/html html htm
+text/css css
+text/javascript js mjs
+application/json json map
+application/xml xml
+text/plain txt
+text/csv csv
+image/png png
+image/jpeg jpg jpeg
+image/gif gif
+image/svg+xml svg
+image/webp webp
+image/avif avif
+image/x-icon ico
+font/woff woff
+font/woff2 woff2
+font/ttf ttf
+application/pdf pdf
+application/zip zip
+application/wasm wasm
+video/mp4 mp4
+audio/mpeg mp3
+";
+
+/// `unix`: `None` for Apache Lounge on Windows (modules relative to its own root, php-cgi
+/// pools), `Some` for a system httpd on Linux/macOS (php-fpm).
+pub fn httpd_conf(server_root: &Path, paths: &EnvPaths, http: u16, https: u16, ssl: bool, unix: Option<&UnixLayout>) -> String {
     let mut out = String::new();
-    out.push_str(&format!("ServerRoot {}\n", q(server_root)));
+    let root = match unix {
+        Some(_) => paths.conf_apache(),
+        None => server_root.to_path_buf(),
+    };
+    out.push_str(&format!("ServerRoot {}\n", q(&root)));
     out.push_str("ServerName 127.0.0.1\n");
     out.push_str("Listen 127.0.0.1:");
     out.push_str(&http.to_string());
@@ -23,31 +135,37 @@ pub fn httpd_conf(server_root: &Path, paths: &EnvPaths, http: u16, https: u16, s
         out.push_str(&format!("Listen 127.0.0.1:{https}\n"));
     }
     out.push('\n');
-    for name in [
-        "authz_core",
-        "authz_host",
-        "dir",
-        "mime",
-        "log_config",
-        "rewrite",
-        "headers",
-        "deflate",
-        "filter",
-        "alias",
-        "env",
-        "setenvif",
-        "proxy",
-        "proxy_fcgi",
-        "proxy_balancer",
-        "lbmethod_byrequests",
-        "slotmem_shm",
-        "access_compat",
-    ] {
-        out.push_str(&module(name));
-    }
-    if ssl {
-        out.push_str(&module("socache_shmcb"));
-        out.push_str(&module("ssl"));
+    match unix {
+        None => {
+            for (name, _) in MODULES {
+                out.push_str(&module(name));
+            }
+            if ssl {
+                out.push_str(&module("socache_shmcb"));
+                out.push_str(&module("ssl"));
+            }
+        }
+        Some(layout) => {
+            out.push_str(&layout.mpm());
+            out.push_str(&layout.load("unixd"));
+            for (name, required) in MODULES {
+                // php-fpm needs no balancer: one master per version manages its workers.
+                if matches!(name, "proxy_balancer" | "lbmethod_byrequests" | "slotmem_shm") {
+                    continue;
+                }
+                if required || layout.has(name) {
+                    out.push_str(&layout.load(name));
+                }
+            }
+            if ssl {
+                out.push_str(&layout.load("socache_shmcb"));
+                out.push_str(&layout.load("ssl"));
+            }
+            out.push_str(&format!("PidFile {}\n", q(&layout.run.join("httpd.pid"))));
+            out.push_str(&format!("DefaultRuntimeDir {}\n", q(&layout.run)));
+            out.push_str(&format!("Mutex default:{}\n", layout.run.to_string_lossy()));
+            out.push_str(&format!("TypesConfig {}\n", q(&paths.conf_apache().join("mime.types"))));
+        }
     }
     out.push('\n');
     out.push_str("DirectoryIndex index.php index.html\n");
@@ -62,6 +180,28 @@ pub fn httpd_conf(server_root: &Path, paths: &EnvPaths, http: u16, https: u16, s
         "IncludeOptional {}\n",
         q(&paths.vhosts().join("*.conf"))
     ));
+    out
+}
+
+/// php-fpm (Linux/macOS): one master per version on the first port of its range. FPM reads
+/// the `proxy:fcgi://` SCRIPT_FILENAME mod_proxy_fcgi sends by default.
+fn fpm_block(port: u16) -> String {
+    format!(
+        r#"    <FilesMatch \.php$>
+        SetHandler "proxy:fcgi://127.0.0.1:{port}"
+    </FilesMatch>
+"#
+    )
+}
+
+/// The PHP handler of a vhost: the php-cgi balancer (Windows) or php-fpm (Unix).
+fn php_handler(php: &str, php_ports: &[u16], fpm: bool) -> String {
+    if fpm {
+        return fpm_block(php_ports.first().copied().unwrap_or(0));
+    }
+    let balancer = balancer_name(php);
+    let mut out = balancer_block(&balancer, php_ports);
+    out.push_str(&php_block(&balancer));
     out
 }
 
@@ -98,6 +238,7 @@ fn ssl_vhost(
     https: u16,
     logs: &Path,
     custom: &Path,
+    fpm: bool,
 ) -> String {
     let mut out = format!("<VirtualHost *:{https}>\n");
     out.push_str(&format!("    ServerName {}\n", site.host));
@@ -116,8 +257,7 @@ fn ssl_vhost(
         q(key)
     ));
     out.push_str(&super::framework::apache_guard(&site.root));
-    out.push_str(&balancer_block(&balancer_name(&site.php), php_ports));
-    out.push_str(&php_block(&balancer_name(&site.php)));
+    out.push_str(&php_handler(&site.php, php_ports, fpm));
     out.push_str(&format!(
         "    ErrorLog {}\n    CustomLog {} common\n</VirtualHost>\n",
         q(&logs.join(format!("{}-ssl-error.log", site.host))),
@@ -142,8 +282,8 @@ pub fn vhost_conf(
     cert: Option<(&Path, &Path)>,
     logs: &Path,
     custom: &Path,
+    fpm: bool,
 ) -> String {
-    let balancer = balancer_name(&site.php);
     let mut out = format!("<VirtualHost *:{http}>\n");
     out.push_str(&format!("    ServerName {}\n", site.host));
     out.push_str(&format!("    DocumentRoot {}\n", q(&site.root)));
@@ -159,8 +299,7 @@ pub fn vhost_conf(
         q(&site.root)
     ));
     out.push_str(&super::framework::apache_guard(&site.root));
-    out.push_str(&balancer_block(&balancer, php_ports));
-    out.push_str(&php_block(&balancer));
+    out.push_str(&php_handler(&site.php, php_ports, fpm));
     out.push_str(&format!(
         "    ErrorLog {}\n    CustomLog {} common\n    IncludeOptional {}\n</VirtualHost>\n",
         q(&logs.join(format!("{}-error.log", site.host))),
@@ -170,7 +309,7 @@ pub fn vhost_conf(
     if site.ssl {
         if let Some((cert, key)) = cert {
             out.push('\n');
-            out.push_str(&ssl_vhost(site, cert, key, php_ports, https, logs, custom));
+            out.push_str(&ssl_vhost(site, cert, key, php_ports, https, logs, custom, fpm));
         }
     }
     out
@@ -190,6 +329,7 @@ pub fn write_all(
     http: u16,
     https: u16,
     cert: impl Fn(&str) -> Option<(PathBuf, PathBuf)>,
+    unix: Option<&UnixLayout>,
 ) -> Result<(), String> {
     // Sites served by Nginx get no vhost here.
     let sites: Vec<&Site> = sites.iter().filter(|s| s.web == Web::Apache).collect();
@@ -205,9 +345,13 @@ pub fn write_all(
     let conf_dir = paths.conf_apache();
     fs::create_dir_all(&conf_dir)
         .map_err(|e| format!("Could not create {}: {e}", conf_dir.display()))?;
+    if let Some(layout) = unix {
+        fs::create_dir_all(&layout.run).map_err(|e| format!("Could not create {}: {e}", layout.run.display()))?;
+        fs::write(conf_dir.join("mime.types"), MIME_TYPES).map_err(|e| format!("Could not write mime.types: {e}"))?;
+    }
     fs::write(
         conf_dir.join("httpd.conf"),
-        httpd_conf(server_root, paths, http, https, ssl),
+        httpd_conf(server_root, paths, http, https, ssl, unix),
     )
     .map_err(|e| format!("Could not write httpd.conf: {e}"))?;
 
@@ -226,6 +370,7 @@ pub fn write_all(
                 cert_refs,
                 &logs,
                 &custom_vhost(paths, &site.host),
+                unix.is_some(),
             ),
         )
         .map_err(|e| format!("Could not write vhost {}: {e}", site.host))?;
@@ -276,6 +421,7 @@ mod tests {
             None,
             &logs(),
             Path::new("D:/g/custom/x.conf"),
+            false,
         );
         assert!(out.contains("DocumentRoot \"D:/My Projects/a b\""), "{out}");
         assert!(out.contains("<Directory \"D:/My Projects/a b\">"), "{out}");
@@ -283,13 +429,13 @@ mod tests {
 
     #[test]
     fn balancer_members() {
-        let out = vhost_conf(&site("D:/g/site"), &[9930, 9931], 8080, 8443, None, &logs(), Path::new("D:/g/custom/x.conf"));
+        let out = vhost_conf(&site("D:/g/site"), &[9930, 9931], 8080, 8443, None, &logs(), Path::new("D:/g/custom/x.conf"), false);
         assert_eq!(out.matches("BalancerMember").count(), 2, "{out}");
         assert!(out.contains("SetHandler \"proxy:balancer://php83/\""), "{out}");
         assert!(out.contains("<Proxy \"balancer://php83/\">"), "{out}");
         assert!(out.contains("ProxyFCGIBackendType GENERIC"), "{out}");
         assert!(out.contains("    IncludeOptional \"D:/g/custom/x.conf\"\n</VirtualHost>"), "{out}");
-        let main = httpd_conf(Path::new("D:/a"), &EnvPaths::new("D:\\g"), 8080, 8443, false);
+        let main = httpd_conf(Path::new("D:/a"), &EnvPaths::new("D:\\g"), 8080, 8443, false, None);
         let custom = main.find("custom.conf").unwrap();
         assert!(custom < main.find("vhosts/*.conf").unwrap(), "{main}");
     }
@@ -308,6 +454,7 @@ mod tests {
             Some((&cert, &key)),
             &logs(),
             Path::new("D:/g/custom/x.conf"),
+            false,
         );
         let ssl = out.split("*:8443").nth(1).expect("ssl vhost");
         assert_eq!(ssl.matches("BalancerMember").count(), 1, "{out}");
@@ -318,7 +465,54 @@ mod tests {
     fn no_ssl_block_without_cert() {
         let mut site = site("D:/g/site");
         site.ssl = true;
-        let out = vhost_conf(&site, &[9930], 8080, 8443, None, &logs(), Path::new("D:/g/custom/x.conf"));
+        let out = vhost_conf(&site, &[9930], 8080, 8443, None, &logs(), Path::new("D:/g/custom/x.conf"), false);
         assert!(!out.contains("*:8443"), "{out}");
+    }
+
+    fn layout(available: &[&str]) -> UnixLayout {
+        UnixLayout {
+            modules: PathBuf::from("/g/apps/apache-2.4.58/modules"),
+            run: PathBuf::from("/g/run/apache"),
+            available: available.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn unix_httpd_conf() {
+        let paths = EnvPaths::new("/g");
+        let debian = layout(&["mpm_event", "mpm_prefork", "proxy", "proxy_fcgi", "rewrite", "headers", "ssl", "socache_shmcb"]);
+        let main = httpd_conf(Path::new("/g/apps/apache-2.4.58"), &paths, 8080, 8443, true, Some(&debian));
+        assert!(main.starts_with("ServerRoot \"/g/conf/apache\"\n"), "{main}");
+        assert!(main.contains("LoadModule mpm_event_module \"/g/apps/apache-2.4.58/modules/mod_mpm_event.so\""), "{main}");
+        assert_eq!(main.matches("LoadModule mpm_").count(), 1, "one MPM: {main}");
+        assert!(main.contains("<IfModule !mpm_prefork_module>"), "{main}");
+        assert!(main.contains("<IfModule !log_config_module>\n    LoadModule log_config_module \"/g/apps/apache-2.4.58/modules/mod_log_config.so\"\n</IfModule>\n"), "{main}");
+        assert!(main.contains("<IfModule !unixd_module>"), "{main}");
+        assert!(main.contains("LoadModule headers_module"), "{main}");
+        assert!(!main.contains("access_compat"), "optional and missing: {main}");
+        assert!(!main.contains("proxy_balancer") && !main.contains("slotmem_shm"), "{main}");
+        assert!(main.contains("LoadModule ssl_module"), "{main}");
+        assert!(main.contains("PidFile \"/g/run/apache/httpd.pid\"\nDefaultRuntimeDir \"/g/run/apache\"\nMutex default:/g/run/apache\n"), "{main}");
+        assert!(main.contains("TypesConfig \"/g/conf/apache/mime.types\""), "{main}");
+        assert!(!main.contains("\"modules/"), "no relative module path: {main}");
+        let mac = httpd_conf(Path::new("/g/apps/apache-2.4.66"), &paths, 8080, 8443, false, Some(&layout(&["mpm_prefork", "mpm_worker"])));
+        assert!(mac.contains("LoadModule mpm_prefork_module"), "{mac}");
+        assert!(!mac.contains("LoadModule ssl_module"), "{mac}");
+        let built_in = httpd_conf(Path::new("/x"), &paths, 8080, 8443, false, Some(&layout(&[])));
+        assert!(!built_in.contains("LoadModule mpm_"), "static MPM: {built_in}");
+        let win = httpd_conf(Path::new("D:/a"), &EnvPaths::new("D:\\g"), 8080, 8443, false, None);
+        assert!(win.contains("LoadModule proxy_balancer_module \"modules/mod_proxy_balancer.so\"") && !win.contains("PidFile"), "{win}");
+    }
+
+    #[test]
+    fn fpm_vhost() {
+        let mut site = site("/home/u/site");
+        site.ssl = true;
+        let cert = PathBuf::from("/g/certs/pdf.test/cert.pem");
+        let key = PathBuf::from("/g/certs/pdf.test/key.pem");
+        let out = vhost_conf(&site, &[9930], 8080, 8443, Some((&cert, &key)), Path::new("/g/logs"), Path::new("/g/custom/x.conf"), true);
+        assert_eq!(out.matches("SetHandler \"proxy:fcgi://127.0.0.1:9930\"").count(), 2, "{out}");
+        assert!(!out.contains("Balancer") && !out.contains("GENERIC"), "{out}");
+        assert!(MIME_TYPES.contains("text/css css") && MIME_TYPES.contains("application/wasm wasm"));
     }
 }

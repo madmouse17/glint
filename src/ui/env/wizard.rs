@@ -139,13 +139,15 @@ impl Wizard {
         !(self.apache_only && row.nginx)
     }
 
-    fn db_source(&self) -> Option<DbSource> {
+    /// `scratch` (`<root>/tmp`) receives the datadir copy a `Datadir` import runs on.
+    fn db_source(&self, scratch: PathBuf) -> Option<DbSource> {
         let bin = self.bin.clone()?;
         match self.db_pick {
             DbPick::Skip => None,
             DbPick::Datadir(i) => Some(DbSource::Datadir {
                 bin,
                 datadir: self.source.as_ref()?.datadirs.get(i)?.clone(),
+                scratch,
             }),
             DbPick::Running => Some(DbSource::Running {
                 bin,
@@ -456,7 +458,7 @@ impl EnvState {
             });
             if matches!(w.db_pick, DbPick::Datadir(_)) {
                 ui.label(
-                    RichText::new("Use the same MySQL version that created the data dir: a newer mysqld upgrades it in place.")
+                    RichText::new("The data dir is copied first (needs free space for one copy) and the temporary mysqld runs on the copy, so the original is never modified. Use the same MySQL version that created it.")
                         .color(p.warning)
                         .size(10.5),
                 );
@@ -465,7 +467,7 @@ impl EnvState {
                 if w.list_rx.is_some() {
                     muted(ui, p, "listing databases…");
                 } else if action_button(ui, "List databases", Icon::Database, false, p, can_list && w.bin.is_some()).clicked() {
-                    if let Some(src) = w.db_source() {
+                    if let Some(src) = w.db_source(self.paths.root.join("tmp")) {
                         let (tx, rx) = mpsc::channel();
                         std::thread::spawn(move || {
                             let _ = tx.send(db::list_databases(&src));
@@ -558,7 +560,7 @@ impl EnvState {
             return;
         }
         let overwrite = w.dbs.iter().filter(|d| d.pick && d.overwrite).map(|d| d.name.clone()).collect();
-        let (Some(src), Some((kind, ver))) = (w.db_source(), self.sql_target(w)) else {
+        let (Some(src), Some((kind, ver))) = (w.db_source(self.paths.root.join("tmp")), self.sql_target(w)) else {
             w.report.push(String::from("database import skipped: choose the source tools and install MySQL or MariaDB"));
             return;
         };

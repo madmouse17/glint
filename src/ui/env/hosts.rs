@@ -1,9 +1,7 @@
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use super::platform::run_hidden;
+use super::platform;
 use super::sites::validate_host;
 
 const BEGIN: &str = "# glint-begin";
@@ -139,14 +137,7 @@ pub fn system_content() -> Result<String, String> {
 }
 
 fn hosts_path() -> Result<PathBuf, String> {
-    let root = env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .ok_or_else(|| String::from("SystemRoot is not set"))?;
-    Ok(root
-        .join("System32")
-        .join("drivers")
-        .join("etc")
-        .join("hosts"))
+    platform::hosts_path()
 }
 
 fn clear_readonly(path: &Path) {
@@ -182,42 +173,49 @@ fn apply_inner(tmp: &Path) -> Result<(), String> {
         .map_err(|e| format!("could not read {}: {e}", hosts.display()))?;
     let merged = merge(&current, &wanted);
     let bak = hosts.with_file_name("hosts.glint.bak");
-    let staged = hosts.with_file_name("hosts.glint.tmp");
     clear_readonly(&hosts);
     fs::copy(&hosts, &bak).map_err(|e| format!("could not back up hosts: {e}"))?;
-    clear_readonly(&staged);
-    fs::write(&staged, &merged).map_err(|e| format!("could not write hosts: {e}"))?;
-    fs::rename(&staged, &hosts).map_err(|e| format!("could not replace hosts: {e}"))?;
+    if cfg!(windows) {
+        let staged = hosts.with_file_name("hosts.glint.tmp");
+        clear_readonly(&staged);
+        fs::write(&staged, &merged).map_err(|e| format!("could not write hosts: {e}"))?;
+        fs::rename(&staged, &hosts).map_err(|e| format!("could not replace hosts: {e}"))?;
+    } else {
+        // In place: a rename would drop the SELinux label and owner/mode, and fails when
+        // /etc/hosts is a symlink or a bind mount (containers, NixOS).
+        fs::write(&hosts, &merged).map_err(|e| format!("could not write {}: {e}", hosts.display()))?;
+    }
     Ok(())
 }
 
-fn ps_quote(value: &str) -> String {
-    value.replace('\'', "''")
-}
-
+/// Writes the new content to a temp file and runs `glint --apply-hosts <file>` as
+/// administrator (UAC, polkit, the macOS admin dialog). The helper re-validates the file.
 pub fn apply_elevated(new_content: &str) -> Result<(), String> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = env::temp_dir().join(format!("glint-hosts-{stamp}.txt"));
+    // A user-owned dir on Linux: the root helper's `.err` file in sticky /tmp could not be removed.
+    let dir = if cfg!(windows) { std::env::temp_dir() } else { platform::runtime_dir() };
+    let tmp = dir.join(format!("glint-hosts-{stamp}.txt"));
     fs::write(&tmp, new_content).map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
     let err_path = PathBuf::from(format!("{}.err", tmp.display()));
-    let exe = env::current_exe().map_err(|e| format!("could not find glint.exe: {e}"))?;
-    let script = format!(
-        "$p = Start-Process -FilePath '{}' -ArgumentList '--apply-hosts',{} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
-        ps_quote(&exe.to_string_lossy()),
-        ps_quote(&format!("\"{}\"", tmp.to_string_lossy()))
-    );
-    let code = run_hidden(&mut {
-        let mut cmd = Command::new("powershell");
-        cmd.args(["-NoProfile", "-Command", &script]);
-        cmd
-    })
-    .status()
-    .map_err(|e| format!("could not start powershell: {e}"))?
-    .code()
-    .unwrap_or(1);
+    let exe = platform::self_exe()?;
+    let args = [std::ffi::OsStr::new("--apply-hosts"), tmp.as_os_str()];
+    if !platform::can_elevate() {
+        // The file stays for the command the user runs by hand.
+        return Err(format!(
+            "glint cannot ask for the administrator password here. Run this in a terminal, then reopen glint: {}",
+            platform::manual_command(&exe, &args)
+        ));
+    }
+    let code = match platform::run_elevated(&exe, &args) {
+        Ok(code) => code,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
     let err = fs::read_to_string(&err_path).ok();
     let _ = fs::remove_file(&tmp);
     let _ = fs::remove_file(&err_path);

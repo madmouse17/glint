@@ -291,7 +291,7 @@ mod tests {
         let dir = fixture("ap (x)", &["index.php", "system/core/CodeIgniter.php", ".env"], &["application/logs"]);
         let cert = PathBuf::from("D:/g/c.pem");
         let key = PathBuf::from("D:/g/k.pem");
-        let out = apache::vhost_conf(&site(&dir, Web::Apache), &[9930], 8080, 8443, Some((&cert, &key)), Path::new("D:/g/logs"), Path::new("D:/g/x.conf"));
+        let out = apache::vhost_conf(&site(&dir, Web::Apache), &[9930], 8080, 8443, Some((&cert, &key)), Path::new("D:/g/logs"), Path::new("D:/g/x.conf"), false);
         // Both the HTTP and the HTTPS vhost carry the rules.
         assert_eq!(out.matches("<FilesMatch \"(?i)^(\\.env.*|\\.git.*|composer\\.(json|lock))$\">").count(), 2, "{out}");
         assert_eq!(out.matches("<DirectoryMatch \"(?i)/\\.git(/|$)\">").count(), 2, "{out}");
@@ -300,7 +300,7 @@ mod tests {
         assert!(out.contains(&format!("<DirectoryMatch \"(?i)^{escaped}/(application|system)(/|$)\">")), "{out}");
         // A public/ root gets the file rules but no folder rule.
         let laravel = fixture("ap-laravel", &["artisan"], &["public", "storage/logs"]);
-        let out = apache::vhost_conf(&site(&laravel.join("public"), Web::Apache), &[9930], 8080, 8443, None, Path::new("D:/g/logs"), Path::new("D:/g/x.conf"));
+        let out = apache::vhost_conf(&site(&laravel.join("public"), Web::Apache), &[9930], 8080, 8443, None, Path::new("D:/g/logs"), Path::new("D:/g/x.conf"), false);
         assert_eq!(out.matches("Require all denied").count(), 3, "{out}");
         for d in [dir, laravel] {
             let _ = fs::remove_dir_all(d);

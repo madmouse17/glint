@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use super::paths::EnvPaths;
-use super::platform::run_hidden;
+use super::platform::{self, run_hidden};
 
 /// glint's own CA, kept apart from FlyEnv's and Laragon's mkcert CAs.
 pub fn ca_root(paths: &EnvPaths) -> PathBuf {
@@ -39,34 +39,35 @@ pub fn ca_installed(paths: &EnvPaths) -> bool {
     pem.is_file() && trusted(&pem)
 }
 
-#[cfg(windows)]
 fn trusted(pem: &Path) -> bool {
-    // Plain .NET, not the Cert: drive, which is missing when PSModulePath points at PowerShell 7 modules.
-    const SCRIPT: &str = "$x = 'System.Security.Cryptography.X509Certificates'; \
-        $c = New-Object \"$x.X509Certificate2\" $env:GLINT_CA; \
-        $s = New-Object \"$x.X509Store\" 'Root', 'CurrentUser'; $s.Open('ReadOnly'); \
-        if ($s.Certificates.Find('FindByThumbprint', $c.Thumbprint, $false).Count) { exit 0 } else { exit 1 }";
-    let mut cmd = Command::new("powershell");
-    matches!(
-        run_hidden(&mut cmd)
-            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-            .env("GLINT_CA", pem)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status(),
-        Ok(s) if s.success()
-    )
+    platform::ca_trusted(pem)
 }
 
-#[cfg(not(windows))]
-fn trusted(_pem: &Path) -> bool {
-    false
-}
-
-/// `mkcert -install`; Windows shows its own confirmation dialog. Only call on an explicit user action.
+/// Trusts glint's CA for the current user; never through sudo. Windows: `mkcert -install`
+/// (Windows asks). macOS: the login keychain (macOS asks). Linux: Chrome's and Firefox's
+/// NSS stores (needs certutil); the system store is in `trust_note`. Only call on an
+/// explicit user action.
 pub fn install_ca(mkcert_exe: &Path, paths: &EnvPaths) -> Result<(), String> {
-    mkcert(mkcert_exe, paths, &["-install".as_ref()]).map(|_| ())
+    let caroot = ca_root(paths);
+    fs::create_dir_all(&caroot).map_err(|e| format!("Could not create {}: {e}", caroot.display()))?;
+    platform::trust_ca(mkcert_exe, &caroot)
+}
+
+/// What "Install CA" covers on this OS; on Linux also the one-time root command for CLI
+/// tools (curl, PHP) that read the system store instead of the browsers' NSS store.
+pub fn trust_note(paths: &EnvPaths) -> Option<String> {
+    match std::env::consts::OS {
+        "linux" => {
+            let release = fs::read_to_string("/etc/os-release").unwrap_or_default();
+            let family = platform::family("linux", &release);
+            Some(format!(
+                "Install CA trusts it in Chrome and Firefox (needs certutil). For curl and PHP, run once: {}",
+                platform::system_trust_commands(&ca_root(paths).join("rootCA.pem"), family)
+            ))
+        }
+        "macos" => Some(String::from("Install CA adds it to your login keychain; macOS asks for your password.")),
+        _ => None,
+    }
 }
 
 /// Issues `certs\<host>\cert.pem`/`key.pem` when either is missing. `host` must pass `sites::validate_host`.
@@ -97,8 +98,8 @@ mod tests {
     fn cert_paths() {
         let paths = EnvPaths::new("D:\\g");
         let (cert, key) = super::cert_paths(&paths, "pdf.test");
-        assert!(cert.ends_with("certs\\pdf.test\\cert.pem"));
-        assert!(key.ends_with("certs\\pdf.test\\key.pem"));
-        assert!(ca_root(&paths).ends_with("certs\\ca"));
+        assert!(cert.ends_with(Path::new("certs").join("pdf.test").join("cert.pem")));
+        assert!(key.ends_with(Path::new("certs").join("pdf.test").join("key.pem")));
+        assert!(ca_root(&paths).ends_with(Path::new("certs").join("ca")));
     }
 }

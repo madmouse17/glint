@@ -1,15 +1,14 @@
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
-use super::catalog::{builtin, version_cmp, Release};
+use super::catalog::{self, builtin, version_cmp, Release};
 use super::engines;
 use super::paths::{EnvPaths, Kind};
-use super::platform::run_hidden;
+use super::platform::{self, run_hidden};
 
 pub enum JobMsg {
     Progress(String),
@@ -109,6 +108,16 @@ fn install(rel: &Release, paths: &EnvPaths, tx: &mpsc::Sender<JobMsg>, cancel: &
     fs::create_dir_all(paths.root.join("apps"))
         .map_err(|e| format!("Could not create apps: {e}"))?;
 
+    // Engines the OS provides (Apache on Linux/macOS): link it, nothing to download.
+    if rel.url.starts_with(SYSTEM) {
+        let _ = tx.send(JobMsg::Progress(String::from("linking the system install")));
+        let dest = link_system(rel.kind, &rel.version, paths)?;
+        if let Some(post) = engines::get(rel.kind).post {
+            post(&dest)?;
+        }
+        return Ok(dest);
+    }
+
     let _ = tx.send(JobMsg::Progress(String::from("checking size")));
     let mut urls = vec![rel.url.clone()];
     urls.extend(rel.mirrors.iter().cloned());
@@ -121,12 +130,54 @@ fn install(rel: &Release, paths: &EnvPaths, tx: &mpsc::Sender<JobMsg>, cancel: &
     let total = if rel.url.starts_with("http") { remote_size(&rel.url) } else { None };
     check_space(paths, total)?;
 
+    let file = paths.downloads().join(&rel.file);
+    download(&urls, &rel.file, &rel.version, &file, total, paths, tx, cancel)?;
+
+    if let Some(expected) = &rel.sha256 {
+        let _ = tx.send(JobMsg::Progress(String::from("verifying")));
+        let actual = platform::sha256(&file)?;
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            let _ = fs::remove_file(&file);
+            return Err(format!(
+                "SHA256 mismatch for {}: expected {expected}, got {actual}",
+                rel.file
+            ));
+        }
+    }
+
+    let dest = place(rel.kind, &rel.version, &file, paths, tx, cancel)?;
+    // Second archives of the same release (static PHP: the CLI next to php-fpm).
+    for url in catalog::parts(rel.kind, &rel.version) {
+        let name = url.rsplit('/').next().unwrap_or("part").to_string();
+        let _ = tx.send(JobMsg::Progress(format!("downloading {name}")));
+        let part_file = paths.downloads().join(&name);
+        let size = remote_size(&url);
+        download(std::slice::from_ref(&url), &name, &rel.version, &part_file, size, paths, tx, cancel)?;
+        merge(&part_file, &dest, cancel)?;
+    }
+    if let Some(post) = engines::get(rel.kind).post {
+        post(&dest)?;
+    }
+    Ok(dest)
+}
+
+/// Downloads the first URL that works into `file`, resuming a kept `<name>.<version>.part`.
+#[allow(clippy::too_many_arguments)]
+fn download(
+    urls: &[String],
+    name: &str,
+    version: &str,
+    file: &Path,
+    total: Option<u64>,
+    paths: &EnvPaths,
+    tx: &mpsc::Sender<JobMsg>,
+    cancel: &Cancel,
+) -> Result<(), String> {
     // The version is part of the name: `mailpit-windows-amd64.zip` is the same for every release,
     // and a kept `.part` must only ever be resumed with the same content.
-    let part = paths.downloads().join(format!("{}.{}.part", rel.file, rel.version));
-    let file = paths.downloads().join(&rel.file);
+    let part = paths.downloads().join(format!("{name}.{version}.part"));
     let mut last_err = String::new();
-    'urls: for url in &urls {
+    'urls: for url in urls {
         // First try resumes a kept `.part`; a server without ranges gets a clean second try.
         for resume in [true, false] {
             if !resume {
@@ -167,22 +218,31 @@ fn install(rel: &Release, paths: &EnvPaths, tx: &mpsc::Sender<JobMsg>, cancel: &
         // The `.part` stays: the next attempt resumes it.
         return Err(last_err);
     }
-    let _ = fs::remove_file(&file);
-    fs::rename(&part, &file).map_err(|e| format!("Could not rename download: {e}"))?;
+    let _ = fs::remove_file(file);
+    fs::rename(&part, file).map_err(|e| format!("Could not rename download: {e}"))
+}
 
-    if let Some(expected) = &rel.sha256 {
-        let _ = tx.send(JobMsg::Progress(String::from("verifying")));
-        let actual = file_sha256(&file)?;
-        if !actual.eq_ignore_ascii_case(expected.trim()) {
-            let _ = fs::remove_file(&file);
-            return Err(format!(
-                "SHA256 mismatch for {}: expected {expected}, got {actual}",
-                rel.file
-            ));
-        }
+/// `system:` release URLs: the engine comes from the OS (see `catalog::pinned`).
+pub const SYSTEM: &str = "system:";
+
+/// Apache on Linux/macOS: no portable build exists, so `apps/apache-<ver>` holds links to
+/// the installed httpd and its module dir. glint runs it as the user with its own config and
+/// never touches the system service or `/etc/apache2`.
+fn link_system(kind: Kind, version: &str, paths: &EnvPaths) -> Result<PathBuf, String> {
+    if kind != Kind::Apache {
+        return Err(format!("{} is not provided by the system", kind.label()));
     }
-
-    finish(rel.kind, &rel.version, &file, paths, tx, cancel)
+    let apache = platform::system_apache().ok_or_else(|| {
+        format!("No Apache httpd with mod_proxy_fcgi found. Install it once, then click Install again: {}", platform::install_hint(platform::Pkg::Apache))
+    })?;
+    let dest = paths.app_dir(kind, version);
+    let _ = fs::remove_dir_all(&dest);
+    fs::create_dir_all(dest.join("bin")).map_err(|e| format!("Could not create {}: {e}", dest.display()))?;
+    platform::link(&apache.httpd, &dest.join("bin").join("httpd"))?;
+    platform::link(&apache.modules, &dest.join("modules"))?;
+    let note = format!("system Apache {}\nhttpd={}\nmodules={}\n", apache.version, apache.httpd.display(), apache.modules.display());
+    fs::write(dest.join("glint-system.txt"), note).map_err(|e| format!("Could not write glint-system.txt: {e}"))?;
+    Ok(dest)
 }
 
 /// Install a local archive (drag and drop or "Install from file…") without downloading.
@@ -201,59 +261,69 @@ pub fn spawn_install_file(kind: Kind, version: String, file: PathBuf, paths: Env
     rx
 }
 
-/// The step shared by downloads and local files: extract or copy into `apps\<kind>-<ver>`.
+/// The step shared by downloads and local files: extract or copy, then the engine's `post`.
 fn finish(kind: Kind, version: &str, file: &Path, paths: &EnvPaths, tx: &mpsc::Sender<JobMsg>, cancel: &Cancel) -> Result<PathBuf, String> {
-    let dest = paths.app_dir(kind, version);
-    let _ = tx.send(JobMsg::Progress(String::from("extracting")));
-    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let lower = name.to_ascii_lowercase();
-    if [".zip", ".nupkg", ".tar.gz", ".tgz", ".tar.xz"].iter().any(|ext| lower.ends_with(ext)) {
-        extract(file, &dest, tx, cancel)?;
-    } else {
-        install_file(kind, file, &name, &dest)?;
-    }
+    let dest = place(kind, version, file, paths, tx, cancel)?;
     if let Some(post) = engines::get(kind).post {
         post(&dest)?;
     }
     Ok(dest)
 }
 
-fn extract(file: &Path, dest: &Path, tx: &mpsc::Sender<JobMsg>, cancel: &Cancel) -> Result<(), String> {
-    let partial = partial_path(dest);
-    let _ = fs::remove_dir_all(&partial);
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+/// Extract or copy into `apps\<kind>-<ver>`.
+fn place(kind: Kind, version: &str, file: &Path, paths: &EnvPaths, tx: &mpsc::Sender<JobMsg>, cancel: &Cancel) -> Result<PathBuf, String> {
+    let dest = paths.app_dir(kind, version);
+    let _ = tx.send(JobMsg::Progress(String::from("extracting")));
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if platform::is_archive(&name) {
+        extract(file, &dest, tx, cancel)?;
+    } else {
+        install_file(kind, file, &name, &dest)?;
     }
-    fs::create_dir_all(&partial).map_err(|e| format!("Could not create {}: {e}", partial.display()))?;
+    Ok(dest)
+}
+
+/// Runs the platform's unpack command for `file` into a fresh `dir`.
+fn unpack(file: &Path, dir: &Path, cancel: &Cancel) -> Result<(), String> {
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
     // tar's own messages go to a file: a deep tree (Flutter, Android) can fail on path length.
-    let errors = partial.with_extension("tar-errors.txt");
-    let mut cmd = Command::new("tar");
-    cmd.arg("-xf").arg(file).arg("-C").arg(&partial);
-    run_hidden(&mut cmd).stdin(Stdio::null()).stdout(Stdio::null());
+    let errors = dir.with_extension("tar-errors.txt");
+    let mut cmd = platform::extract(file, dir)?;
+    cmd.stdin(Stdio::null()).stdout(Stdio::null());
     match fs::File::create(&errors) {
         Ok(log) => cmd.stderr(Stdio::from(log)),
         Err(_) => cmd.stderr(Stdio::null()),
     };
+    let tool = cmd.get_program().to_string_lossy().into_owned();
     let status = run_cancellable(cmd, cancel, || {});
     let said = fs::read_to_string(&errors).unwrap_or_default();
     let _ = fs::remove_file(&errors);
     match status {
-        Ok(s) if s.success() => {}
+        Ok(s) if s.success() => Ok(()),
         Ok(s) => {
-            let _ = fs::remove_dir_all(&partial);
+            let _ = fs::remove_dir_all(dir);
             let last = said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
-            let hint = if partial.as_os_str().len() > 120 || said.to_lowercase().contains("too long") {
+            let hint = if cfg!(windows) && (dir.as_os_str().len() > 120 || said.to_lowercase().contains("too long")) {
                 " Paths inside this archive are long: use a shorter data folder or enable Windows long paths (LongPathsEnabled)."
             } else {
                 ""
             };
-            return Err(format!("Could not extract {} ({s}): {last}{hint}", file.display()));
+            Err(format!("Could not extract {} ({s}): {last}{hint}", file.display()))
         }
         Err(e) => {
-            let _ = fs::remove_dir_all(&partial);
-            return Err(if e == CANCELLED { e } else { format!("Could not run tar: {e}") });
+            let _ = fs::remove_dir_all(dir);
+            Err(if e == CANCELLED { e } else { format!("Could not run {tool}: {e}") })
         }
     }
+}
+
+fn extract(file: &Path, dest: &Path, tx: &mpsc::Sender<JobMsg>, cancel: &Cancel) -> Result<(), String> {
+    let partial = partial_path(dest);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+    }
+    unpack(file, &partial, cancel)?;
     if let Some(inner) = single_top_dir(&partial) {
         let _ = fs::remove_dir_all(dest);
         fs::rename(&inner, dest).map_err(|e| format!("Could not move {}: {e}", inner.display()))?;
@@ -266,6 +336,28 @@ fn extract(file: &Path, dest: &Path, tx: &mpsc::Sender<JobMsg>, cancel: &Cancel)
     Ok(())
 }
 
+/// Unpacks a second archive of a release into an existing install dir (same flattening).
+fn merge(file: &Path, dest: &Path, cancel: &Cancel) -> Result<(), String> {
+    let mut name = dest.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".part-extract");
+    let tmp = dest.with_file_name(name);
+    unpack(file, &tmp, cancel)?;
+    let top = single_top_dir(&tmp).unwrap_or_else(|| tmp.clone());
+    let entries = fs::read_dir(&top).map_err(|e| format!("Could not read {}: {e}", top.display()))?;
+    for entry in entries.flatten() {
+        let to = dest.join(entry.file_name());
+        if to.is_dir() {
+            let _ = fs::remove_dir_all(&to);
+        } else {
+            let _ = fs::remove_file(&to);
+        }
+        fs::rename(entry.path(), &to).map_err(|e| format!("Could not move {}: {e}", entry.path().display()))?;
+        platform::make_executable(&to);
+    }
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
 fn install_file(kind: Kind, file: &Path, name: &str, dest: &Path) -> Result<(), String> {
     let _ = fs::remove_dir_all(dest);
     fs::create_dir_all(dest).map_err(|e| format!("Could not create {}: {e}", dest.display()))?;
@@ -273,6 +365,8 @@ fn install_file(kind: Kind, file: &Path, name: &str, dest: &Path) -> Result<(), 
     let single = engines::get(kind).single;
     let name = if single.is_empty() { name } else { single };
     fs::copy(file, dest.join(name)).map_err(|e| format!("Could not copy {name}: {e}"))?;
+    // Downloads arrive without the execute bit (mkcert, an AppImage).
+    platform::make_executable(&dest.join(name));
     Ok(())
 }
 
@@ -282,42 +376,8 @@ fn partial_path(dest: &Path) -> PathBuf {
     dest.with_file_name(name)
 }
 
-fn file_sha256(file: &Path) -> Result<String, String> {
-    let mut child = run_hidden(Command::new("certutil").args([
-        "-hashfile",
-        &file.to_string_lossy(),
-        "SHA256",
-    ]))
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .spawn()
-    .map_err(|e| format!("Could not run certutil: {e}"))?;
-    let mut out = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        stdout
-            .read_to_string(&mut out)
-            .map_err(|e| format!("Could not read certutil output: {e}"))?;
-    }
-    let _ = child.wait();
-    sha_from_certutil(&out).ok_or_else(|| String::from("Could not parse certutil output"))
-}
-
-fn sha_from_certutil(output: &str) -> Option<String> {
-    for line in output.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with("SHA256") || line.starts_with("CertUtil") {
-            continue;
-        }
-        let hex: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-        if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Some(hex.to_ascii_lowercase());
-        }
-    }
-    None
-}
-
-/// One directory plus loose readme files (Apache zip) still counts as the root.
+/// One directory plus loose readme files (Apache zip) still counts as the root. A macOS
+/// `.app` bundle is the content itself, never a root to flatten.
 fn single_top_dir(dir: &Path) -> Option<PathBuf> {
     let mut dirs = Vec::new();
     for entry in fs::read_dir(dir).ok()? {
@@ -327,15 +387,28 @@ fn single_top_dir(dir: &Path) -> Option<PathBuf> {
             if dirs.len() > 1 {
                 return None;
             }
-        } else {
+        } else if is_program(&entry.path()) {
             // Programs at the top (Hurl: hurl.exe + completions\) mean the top is the root.
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if [".exe", ".dll", ".phar"].iter().any(|ext| name.ends_with(ext)) {
-                return None;
-            }
+            return None;
         }
     }
-    dirs.pop()
+    dirs.pop().filter(|d| !d.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")))
+}
+
+/// `.exe`/`.dll`/`.phar`, or (Unix) an executable file without an extension (`php-fpm`).
+fn is_program(path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if [".exe", ".dll", ".phar"].iter().any(|ext| name.ends_with(ext)) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !name.contains('.') && fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn installed(paths: &EnvPaths, kind: Kind) -> Vec<String> {
@@ -384,15 +457,6 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         root
-    }
-
-    #[test]
-    fn certutil_parse() {
-        let output = "SHA256 hash of x:\\php.zip:\r\nab cd ef 01 23 45 67 89 ab cd ef 01 23 45 67 89 ab cd ef 01 23 45 67 89 ab cd ef 01 23 45 67 89\r\nCertUtil: -hashfile command completed successfully.\r\n";
-        assert_eq!(
-            sha_from_certutil(output).as_deref(),
-            Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
-        );
     }
 
     #[test]
@@ -450,9 +514,9 @@ mod tests {
             match rel.kind {
                 Kind::Php => {
                     let ini = fs::read_to_string(dest.join("php.ini")).unwrap();
-                    assert!(ini.contains("extension_dir = \"ext\""), "no extension_dir");
+                    assert!(!cfg!(windows) || ini.contains("extension_dir = \"ext\""), "no extension_dir");
                     let out = run_hidden(
-                        Command::new(dest.join("php.exe"))
+                        Command::new(dest.join(platform::exe("php")))
                             .arg("-m")
                             .arg("-c")
                             .arg(dest.join("php.ini")),
@@ -463,7 +527,7 @@ mod tests {
                     assert!(mods.contains("pdo_mysql"), "{} modules: {mods}", rel.version);
                     assert!(mods.contains("mbstring"), "{} modules: {mods}", rel.version);
                 }
-                Kind::Composer => assert!(dest.join("composer.bat").is_file()),
+                Kind::Composer => assert!(!cfg!(windows) || dest.join("composer.bat").is_file()),
                 _ => {}
             }
             let _ = fs::remove_dir_all(root);
@@ -489,8 +553,9 @@ mod tests {
         fs::create_dir_all(src.join("Apache24").join("bin")).unwrap();
         fs::write(src.join("Apache24").join("bin").join("httpd.txt"), "x").unwrap();
         fs::write(src.join("ReadMe.txt"), "x").unwrap();
-        let zip = root.join("httpd-2.4.1-x-Win64-VS17.zip");
-        let ok = run_hidden(Command::new("tar").arg("-a").arg("-cf").arg(&zip).arg("-C").arg(&src).args(["Apache24", "ReadMe.txt"]))
+        // bsdtar (Windows, macOS) writes zip from the name; GNU tar (Linux) gets a tar.gz.
+        let (zip, flag) = if cfg!(target_os = "linux") { (root.join("httpd-2.4.1.tar.gz"), "-czf") } else { (root.join("httpd-2.4.1-x-Win64-VS17.zip"), "-acf") };
+        let ok = run_hidden(Command::new("tar").arg(flag).arg(&zip).arg("-C").arg(&src).args(["Apache24", "ReadMe.txt"]))
             .status()
             .unwrap()
             .success();

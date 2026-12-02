@@ -15,7 +15,7 @@ mod nginx;
 mod osprobe;
 mod paths;
 mod phpini;
-mod platform;
+pub(crate) mod platform;
 mod procs;
 #[cfg(test)]
 mod scratch;
@@ -194,10 +194,12 @@ impl EnvState {
         let conflicts = hosts::foreign_conflicts(&system_hosts, &listed);
         let applied_hosts = hosts::managed_hosts(&system_hosts);
         let mut sup = procs::Supervisor::new(paths.logs());
-        // A second glint on the same root leaves the first one's services alone.
+        // A second glint on the same root leaves the first one's services and import copies alone.
         let instance = doctor::Instance::acquire(&paths.root);
         if instance.other.is_none() {
             sup.adopt(&paths.logs());
+            // Datadir copies an interrupted import left behind.
+            import::db::clean_scratch(&paths.root.join("tmp"));
         }
         let autostart = settings.env_autostart;
         let ports: BTreeMap<&'static str, u16> = engines::ports().map(|(_, p)| (p.key, settings.port(p.key))).collect();
@@ -1014,11 +1016,14 @@ impl EnvState {
             p.banner(p.warning_fill)
                 .show_glass(ui, &p, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
+                        let label = ui.label(
                             RichText::new("glint's local CA is not trusted yet; HTTPS sites will show a browser warning.")
                                 .color(p.text)
                                 .size(11.0),
                         );
+                        if let Some(note) = ssl::trust_note(&self.paths) {
+                            label.on_hover_text(note);
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if self.ca_rx.is_none()
                                 && action_button(ui, "Install CA", Icon::Check, false, &p, true).clicked()
@@ -1317,9 +1322,11 @@ impl EnvState {
         self.sites.iter().map(|site| site.host.clone()).collect()
     }
 
+    /// Four php-cgi ports on Windows; one php-fpm master (the first port) on Linux/macOS.
     fn php_ports(&self, version: &str) -> Vec<u16> {
         let first = php_first_port(version, self.port(engines::PHP_BASE));
-        (0..4).map(|i| first + i as u16).collect()
+        let count = if cfg!(windows) { 4 } else { 1 };
+        (0..count).map(|i| first + i as u16).collect()
     }
 
     fn apache_root(&self) -> Result<PathBuf, String> {
@@ -1332,6 +1339,8 @@ impl EnvState {
     fn write_apache(&self) -> Result<(), String> {
         let root = self.apache_root()?;
         self.ensure_certs()?;
+        // Linux/macOS run the system httpd (linked into `root`) with php-fpm.
+        let unix = (!cfg!(windows)).then(|| apache::UnixLayout::detect(&root, &self.paths));
         apache::write_all(
             &root,
             &self.paths,
@@ -1340,6 +1349,7 @@ impl EnvState {
             self.port("apache_http"),
             self.port("apache_https"),
             |host| self.cert_for(host),
+            unix.as_ref(),
         )
     }
     fn commit_sites(&mut self) -> Result<(), String> {
@@ -1473,8 +1483,15 @@ impl EnvState {
             return Err(format!("{} is missing", httpd.display()));
         }
         let conf = self.paths.conf_apache().join("httpd.conf");
+        // Unix: `-d` because a system httpd's compiled-in root is not glint's, and
+        // `-DFOREGROUND` or it daemonizes and leaves the supervisor.
+        let unix_args: Vec<std::ffi::OsString> = if cfg!(windows) {
+            Vec::new()
+        } else {
+            vec!["-d".into(), self.paths.conf_apache().into_os_string(), "-DFOREGROUND".into()]
+        };
         let mut check = Command::new(&httpd);
-        check.arg("-t").arg("-f").arg(&conf);
+        check.args(&unix_args).arg("-t").arg("-f").arg(&conf);
         let output = platform::run_hidden(&mut check)
             .output()
             .map_err(|e| format!("Could not run httpd -t: {e}"))?;
@@ -1498,7 +1515,7 @@ impl EnvState {
             ports.push(self.port("apache_https"));
         }
         let mut cmd = Command::new(&httpd);
-        cmd.arg("-f").arg(&conf).current_dir(&root);
+        cmd.args(&unix_args).arg("-f").arg(&conf).current_dir(&root);
         self.sup.start(procs::Svc::Apache, cmd, &ports)
     }
 
@@ -1752,7 +1769,7 @@ mod tests {
         assert!(out.contains("root@localhost"), "{out}");
 
         let tools = env.tool_path(Some(&php));
-        let path = super::super::prepend_path(&std::env::var_os("PATH").unwrap_or_default(), &tools);
+        let path = platform::prepend_path(&std::env::var_os("PATH").unwrap_or_default(), &tools);
         let out = run(Command::new("cmd").env("PATH", &path).current_dir(&site_dir).args([
             "/C",
             "where php & php -v & composer -V & mysql --version",

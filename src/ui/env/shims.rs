@@ -64,7 +64,8 @@ pub fn shim_files(targets: &[Target], windows: bool) -> Vec<(String, String)> {
     targets
         .iter()
         .map(|t| {
-            let mut words: Vec<String> = t.argv.iter().map(|p| format!("\"{}\"", p.display())).collect();
+            let quote = |p: &Path| if windows { format!("\"{}\"", p.display()) } else { profile::dq(&p.to_string_lossy()) };
+            let mut words: Vec<String> = t.argv.iter().map(|p| quote(p)).collect();
             words.extend(t.args.iter().map(|a| a.to_string()));
             let line = words.join(" ");
             if windows {
@@ -77,7 +78,7 @@ pub fn shim_files(targets: &[Target], windows: bool) -> Vec<(String, String)> {
                 };
                 (format!("{}.cmd", t.name), text)
             } else {
-                let sets: String = t.env.iter().map(|(k, v)| format!("export {k}=\"{}\"\n", v.display())).collect();
+                let sets: String = t.env.iter().map(|(k, v)| format!("export {k}={}\n", quote(v))).collect();
                 (t.name.to_string(), format!("#!/bin/sh\n{sets}exec {line} \"$@\"\n"))
             }
         })
@@ -241,60 +242,169 @@ mod user_path {
 
 #[cfg(not(windows))]
 mod user_path {
-    //! One marked line in `~/.profile` (and `~/.zprofile` when it exists).
+    //! One marked line per value in each shell's startup file (see `profile_files`).
     use std::fs;
     use std::path::PathBuf;
 
-    const MARK: &str = "# glint";
+    use super::profile::{self, MARK};
 
-    fn files() -> Vec<PathBuf> {
+    fn files() -> Vec<(PathBuf, profile::Syntax)> {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        profile::files(&home, std::env::consts::OS, &|p| fs::read_to_string(p).ok(), &|p| p.is_dir())
+    }
+
+    /// The PATH the shell profiles add, rebuilt from the first marked line.
+    pub fn read() -> Result<String, String> {
+        Ok(files()
+            .iter()
+            .find_map(|(file, _)| profile::read_path(&fs::read_to_string(file).unwrap_or_default()))
+            .unwrap_or_default())
+    }
+
+    fn rewrite(mark: &str, line: impl Fn(profile::Syntax) -> Option<String>) -> Result<(), String> {
+        for (file, syntax) in files() {
+            let text = fs::read_to_string(&file).unwrap_or_default();
+            let out = profile::with_marked(&text, mark, line(syntax));
+            if out == text {
+                continue;
+            }
+            if let Some(dir) = file.parent() {
+                fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+            }
+            fs::write(&file, out).map_err(|e| format!("Could not write {}: {e}", file.display()))?;
+        }
+        Ok(())
+    }
+
+    /// One marked line per variable in the same files.
+    pub fn set_var(name: &str, value: &str) -> Result<(), String> {
+        rewrite(&format!("{MARK} {name}"), |syntax| Some(profile::var_line(syntax, name, value)))
+    }
+
+    pub fn write(value: &str) -> Result<(), String> {
+        rewrite(MARK, |syntax| (!value.is_empty()).then(|| profile::path_line(syntax, value)))
+    }
+}
+
+/// Shell startup files on Linux and macOS, as pure text functions (tested on every host).
+#[cfg_attr(windows, allow(dead_code))]
+mod profile {
+    use std::path::{Path, PathBuf};
+
+    pub const MARK: &str = "# glint";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Syntax {
+        Posix,
+        Fish,
+    }
+
+    /// `~/.profile` always (login shells, the desktop session); `~/.bash_profile` when it
+    /// exists (bash then skips `.profile`); `~/.bashrc` when it exists and does not read
+    /// `.profile` itself (new terminal tabs are non-login bash); `~/.zprofile` (created on
+    /// macOS, where zsh is the default) and `~/.zshrc` when present; fish's `conf.d`.
+    pub fn files(home: &Path, os: &str, read: &dyn Fn(&Path) -> Option<String>, is_dir: &dyn Fn(&Path) -> bool) -> Vec<(PathBuf, Syntax)> {
+        let mut out = vec![(home.join(".profile"), Syntax::Posix)];
+        let bash_profile = home.join(".bash_profile");
+        if read(&bash_profile).is_some() {
+            out.push((bash_profile, Syntax::Posix));
+        }
+        let bashrc = home.join(".bashrc");
+        if read(&bashrc).is_some_and(|t| !t.contains(".profile")) {
+            out.push((bashrc, Syntax::Posix));
+        }
         let zprofile = home.join(".zprofile");
-        let mut out = vec![home.join(".profile")];
-        if zprofile.is_file() {
-            out.push(zprofile);
+        if os == "macos" || read(&zprofile).is_some() {
+            out.push((zprofile, Syntax::Posix));
+        }
+        let zshrc = home.join(".zshrc");
+        if read(&zshrc).is_some() {
+            out.push((zshrc, Syntax::Posix));
+        }
+        let fish = home.join(".config").join("fish");
+        if is_dir(&fish) {
+            out.push((fish.join("conf.d").join("glint.fish"), Syntax::Fish));
         }
         out
     }
 
-    /// The PATH the shell profile adds, rebuilt from the marked line.
-    pub fn read() -> Result<String, String> {
-        let text = fs::read_to_string(&files()[0]).unwrap_or_default();
-        let dir = text
-            .lines()
-            .find(|l| l.ends_with(MARK))
-            .and_then(|l| l.strip_prefix("export PATH=\""))
-            .and_then(|l| l.split(":$PATH").next())
-            .unwrap_or("");
-        Ok(dir.to_string())
-    }
-
-    /// One marked `export` line per variable in the same profile files.
-    pub fn set_var(name: &str, value: &str) -> Result<(), String> {
-        let mark = format!("# glint {name}");
-        for file in files() {
-            let text = fs::read_to_string(&file).unwrap_or_default();
-            let mut lines: Vec<String> = text.lines().filter(|l| !l.ends_with(&mark)).map(str::to_string).collect();
-            lines.push(format!("export {name}=\"{value}\" {mark}"));
-            let mut out = lines.join("\n");
-            out.push('\n');
-            fs::write(&file, out).map_err(|e| format!("Could not write {}: {e}", file.display()))?;
-        }
-        Ok(())
-    }
-
-    pub fn write(value: &str) -> Result<(), String> {
-        for file in files() {
-            let text = fs::read_to_string(&file).unwrap_or_default();
-            let mut lines: Vec<String> = text.lines().filter(|l| !l.ends_with(MARK)).map(str::to_string).collect();
-            if !value.is_empty() {
-                lines.push(format!("export PATH=\"{value}:$PATH\" {MARK}"));
+    /// `"..."` for sh: `\`, `"`, `$` and backquote escaped.
+    pub fn dq(value: &str) -> String {
+        let mut out = String::from("\"");
+        for c in value.chars() {
+            if matches!(c, '\\' | '"' | '$' | '`') {
+                out.push('\\');
             }
-            let mut out = lines.join("\n");
-            out.push('\n');
-            fs::write(&file, out).map_err(|e| format!("Could not write {}: {e}", file.display()))?;
+            out.push(c);
         }
-        Ok(())
+        out.push('"');
+        out
+    }
+
+    fn undq(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// `'...'` for fish: only `\` and `'` are special.
+    fn sq(value: &str) -> String {
+        format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
+    }
+
+    /// The line that puts `value` (`:`-separated dirs) first on PATH.
+    pub fn path_line(syntax: Syntax, value: &str) -> String {
+        match syntax {
+            Syntax::Posix => format!("export PATH={}:\"$PATH\" {MARK}", dq(value)),
+            Syntax::Fish => {
+                let dirs: Vec<String> = value.split(':').filter(|d| !d.is_empty()).map(sq).collect();
+                format!("set -gx PATH {} $PATH {MARK}", dirs.join(" "))
+            }
+        }
+    }
+
+    pub fn var_line(syntax: Syntax, name: &str, value: &str) -> String {
+        match syntax {
+            Syntax::Posix => format!("export {name}={} {MARK} {name}", dq(value)),
+            Syntax::Fish => format!("set -gx {name} {} {MARK} {name}", sq(value)),
+        }
+    }
+
+    /// The dirs a marked PATH line adds (`:`-joined), from either syntax.
+    pub fn read_path(text: &str) -> Option<String> {
+        let line = text.lines().find(|l| l.ends_with(MARK))?;
+        if let Some(rest) = line.strip_prefix("export PATH=\"") {
+            let end = rest.find("\":\"$PATH\"").or_else(|| rest.find(":$PATH"))?;
+            return Some(undq(&rest[..end]));
+        }
+        let rest = line.strip_prefix("set -gx PATH ")?;
+        let rest = rest.split(" $PATH").next()?;
+        let dirs: Vec<String> = rest
+            .split("' '")
+            .map(|d| d.trim_matches('\'').replace("\\'", "'").replace("\\\\", "\\"))
+            .collect();
+        Some(dirs.join(":"))
+    }
+
+    /// `text` without the lines ending in `mark`, plus `line` when given.
+    pub fn with_marked(text: &str, mark: &str, line: Option<String>) -> String {
+        let mut lines: Vec<String> = text.lines().filter(|l| !l.ends_with(mark)).map(str::to_string).collect();
+        lines.extend(line);
+        if lines.is_empty() {
+            return String::new();
+        }
+        let mut out = lines.join("\n");
+        out.push('\n');
+        out
     }
 }
 
@@ -366,8 +476,52 @@ mod tests {
         let active = |kind: Kind| (kind == Kind::Php).then(|| PathBuf::from("/opt/g/php"));
         let files = shim_files(&targets(active, false), false);
         assert_eq!(files[0].0, "php");
-        assert!(files[0].1.starts_with("#!/bin/sh\nexec \"/opt/g/php"));
-        assert!(files[0].1.ends_with("\"$@\"\n"));
+        assert!(files[0].1.starts_with("#!/bin/sh\n"));
+        // The joined separator is the host's, so only the shared prefix is compared.
+        assert!(files[0].1.contains("exec \"/opt/g/php") && files[0].1.ends_with("php\" \"$@\"\n"), "{}", files[0].1);
+        let odd = |kind: Kind| (kind == Kind::Php).then(|| PathBuf::from("/home/a \"b\"/$x/php"));
+        let files = shim_files(&targets(odd, false), false);
+        assert!(files[0].1.contains(r#"exec "/home/a \"b\"/\$x/php"#), "{}", files[0].1);
+    }
+
+    #[test]
+    fn profile_files_per_shell() {
+        let home = Path::new("/home/u");
+        let present = |names: &'static [&'static str]| {
+            move |p: &Path| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                names.iter().find(|n| **n == name).map(|_| if name == ".bashrc" { String::from("alias l=ls\n") } else { String::new() })
+            }
+        };
+        let names = |list: Vec<(PathBuf, profile::Syntax)>| list.iter().map(|(p, _)| p.strip_prefix(home).unwrap().to_string_lossy().replace('\\', "/")).collect::<Vec<_>>();
+        let linux = profile::files(home, "linux", &present(&[".bashrc"]), &|_| false);
+        assert_eq!(names(linux), [".profile", ".bashrc"]);
+        let sourced = profile::files(home, "linux", &|p: &Path| p.ends_with(".bashrc").then(|| String::from(". ~/.profile\n")), &|_| false);
+        assert_eq!(names(sourced), [".profile"], ".bashrc that reads .profile gets no second line");
+        let mac = profile::files(home, "macos", &present(&[".bash_profile", ".zshrc"]), &|p| p.ends_with("fish"));
+        assert_eq!(names(mac.clone()), [".profile", ".bash_profile", ".zprofile", ".zshrc", ".config/fish/conf.d/glint.fish"]);
+        assert_eq!(mac.last().unwrap().1, profile::Syntax::Fish);
+    }
+
+    #[test]
+    fn profile_lines_round_trip() {
+        use profile::{path_line, read_path, var_line, with_marked, Syntax, MARK};
+        let dir = "/home/u/.local/share/glint/bin";
+        let posix = path_line(Syntax::Posix, dir);
+        assert_eq!(posix, "export PATH=\"/home/u/.local/share/glint/bin\":\"$PATH\" # glint");
+        let fish = path_line(Syntax::Fish, &format!("{dir}:/opt/it's"));
+        assert_eq!(fish, "set -gx PATH '/home/u/.local/share/glint/bin' '/opt/it\\'s' $PATH # glint");
+        assert_eq!(read_path(&format!("x=1\n{posix}\n")).as_deref(), Some(dir));
+        assert_eq!(read_path(&fish).as_deref(), Some(format!("{dir}:/opt/it's").as_str()));
+        assert_eq!(read_path("export PATH=\"/old/bin:$PATH\" # glint\n").as_deref(), Some("/old/bin"), "v0.2.0 line");
+        assert_eq!(read_path(&path_line(Syntax::Posix, "/a $b")).as_deref(), Some("/a $b"));
+        assert_eq!(var_line(Syntax::Posix, "JAVA_HOME", "/g/jdk"), "export JAVA_HOME=\"/g/jdk\" # glint JAVA_HOME");
+        assert_eq!(var_line(Syntax::Fish, "JAVA_HOME", "/g/jdk"), "set -gx JAVA_HOME '/g/jdk' # glint JAVA_HOME");
+        let text = "umask 022\nexport JAVA_HOME=\"/x\" # glint JAVA_HOME\nexport PATH=\"/old:$PATH\" # glint\n";
+        let out = with_marked(text, MARK, Some(posix.clone()));
+        assert_eq!(out, format!("umask 022\nexport JAVA_HOME=\"/x\" # glint JAVA_HOME\n{posix}\n"));
+        assert_eq!(with_marked(&out, MARK, None), "umask 022\nexport JAVA_HOME=\"/x\" # glint JAVA_HOME\n");
+        assert_eq!(with_marked("", MARK, None), "");
     }
 
     #[cfg(windows)]

@@ -1,6 +1,7 @@
 //! Window background: built-in procedural cartoon scenes or a user image, under a readability scrim.
 
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "windows")]
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 
@@ -272,15 +273,12 @@ fn pick_file() -> Option<String> {
     (!path.is_empty()).then_some(path)
 }
 
+/// zenity or kdialog on Linux, `osascript` on macOS.
 #[cfg(not(target_os = "windows"))]
 fn pick_file() -> Option<String> {
-    let out = Command::new("zenity")
-        .args(["--file-selection", "--title=Choose background image", "--file-filter=Images | *.png *.jpg *.jpeg *.webp"])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!path.is_empty()).then_some(path)
+    use super::env::platform::{pick, Pick};
+    let what = Pick::File { title: "Choose background image", label: "Images", exts: &["png", "jpg", "jpeg", "webp"] };
+    pick(what, "").ok().flatten().map(|p| p.to_string_lossy().into_owned())
 }
 
 fn gradient(painter: &Painter, rect: Rect, top: Color32, bottom: Color32) {

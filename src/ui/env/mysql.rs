@@ -25,12 +25,31 @@ fn check(out: Output, what: &str) -> Result<Output, String> {
 
 /// glint owns datadir/port/bind-address; user settings come last from `<stem>-<ver>.custom.ini`.
 pub fn my_ini(sql: &Sql, datadir: &Path, port: u16) -> String {
+    my_ini_for(sql, datadir, port, cfg!(unix))
+}
+
+/// On Unix the server also gets its own socket next to the datadir: the default
+/// `/tmp/mysql.sock` would clash with a system MySQL. Clients still use TCP.
+pub fn my_ini_for(sql: &Sql, datadir: &Path, port: u16, unix: bool) -> String {
+    let socket = if unix { format!("socket=\"{}\"\n", slashes(&socket_path(datadir))) } else { String::new() };
     format!(
-        "[mysqld]\ndatadir=\"{}\"\nport={port}\nbind-address=127.0.0.1\n{}!include {}\n",
+        "[mysqld]\ndatadir=\"{}\"\nport={port}\nbind-address=127.0.0.1\n{socket}{}!include {}\n",
         slashes(datadir),
         sql.ini_extra,
         slashes(&custom_ini_path(sql, datadir))
     )
+}
+
+/// `data/mysql-<ver>.sock`, or a short path in the runtime dir when that would pass the
+/// ~104-byte limit of a unix socket path (macOS: `~/Library/Application Support/...`).
+pub fn socket_path(datadir: &Path) -> PathBuf {
+    let name = format!("{}.sock", datadir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    let beside = datadir.with_file_name(&name);
+    if beside.as_os_str().len() < 100 {
+        beside
+    } else {
+        super::platform::runtime_dir().join(format!("glint-{name}"))
+    }
 }
 
 /// `data\my-<ver>.custom.ini`, never rewritten by glint.
@@ -67,6 +86,8 @@ pub fn init(sql: &Sql, server_dir: &Path, datadir: &Path, port: u16) -> Result<P
     if fs::read_dir(datadir).map(|mut d| d.next().is_some()).unwrap_or(false) {
         return Err(format!("{} is not empty", datadir.display()));
     }
+    // Linux tarballs need libaio/libnuma from the system: say which package, not a loader error.
+    super::platform::check_sql_libs(&resolve(server_dir, sql.server))?;
     let ini = write_ini(sql, datadir, port)?;
     let (exe, args) = sql.init;
     let mut cmd = Command::new(resolve(server_dir, exe));
@@ -187,6 +208,18 @@ mod tests {
         assert!(ini.contains("mysqlx=OFF"));
         assert!(ini_path(sql, Path::new("D:\\g\\data\\mysql-8.4.3")).ends_with("data\\my-8.4.3.ini"));
         assert!(ini.ends_with("!include D:/My Data/my-8.4.3.custom.ini\n"), "{ini}");
+    }
+
+    #[test]
+    fn unix_ini_has_own_socket() {
+        let sql = engines::sql(Kind::Mysql).unwrap();
+        let ini = my_ini_for(sql, Path::new("/home/u/.local/share/glint/data/mysql-8.4.13.1"), 3306, true);
+        assert!(ini.contains("socket=\"/home/u/.local/share/glint/data/mysql-8.4.13.1.sock\"\n"), "{ini}");
+        assert!(ini.contains("bind-address=127.0.0.1\n") && ini.contains("port=3306\n"), "{ini}");
+        assert!(!my_ini_for(sql, Path::new("/x/mysql-8.4.3"), 3306, false).contains("socket="));
+        let long = Path::new("/Users/someone-with-a-long-name/Library/Application Support/glint/data/deeper/still/mysql-8.4.13.1");
+        let sock = socket_path(long);
+        assert!(sock.as_os_str().len() < long.as_os_str().len() && sock.ends_with("glint-mysql-8.4.13.1.sock"), "{}", sock.display());
     }
 
     #[test]

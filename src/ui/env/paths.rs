@@ -148,7 +148,7 @@ mod tests {
     #[test]
     fn layout() {
         let paths = EnvPaths::new("D:\\g");
-        assert!(paths.apps(Kind::Php, "8.3.32").ends_with("apps\\php-8.3.32"));
-        assert!(paths.data_ver(Kind::Mysql, "8.4.3").ends_with("data\\mysql-8.4.3"));
+        assert!(paths.apps(Kind::Php, "8.3.32").ends_with(std::path::Path::new("apps").join("php-8.3.32")));
+        assert!(paths.data_ver(Kind::Mysql, "8.4.3").ends_with(std::path::Path::new("data").join("mysql-8.4.3")));
     }
 }

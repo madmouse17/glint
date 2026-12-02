@@ -26,6 +26,9 @@ pub(super) struct SqlJob {
     pub phase: SqlPhase,
 }
 
+/// The FastCGI server of a PHP install: php-cgi pools (Windows) or php-fpm (static Unix builds).
+const PHP_SERVER: &str = if cfg!(windows) { "php-cgi" } else { "php-fpm" };
+
 /// The supervisor key of a service: one per version for databases, one per kind otherwise.
 pub(super) fn svc_key(kind: Kind, ver: &str) -> String {
     let engine = engines::get(kind);
@@ -553,7 +556,7 @@ impl EnvState {
                 return Err(format!("PHP {version} is not installed"));
             }
             let app = self.paths.app_dir(Kind::Php, &version);
-            let cgi = engines::resolve(&app, "php-cgi");
+            let cgi = engines::resolve(&app, PHP_SERVER);
             if !cgi.is_file() {
                 return Err(format!("{} is missing", cgi.display()));
             }
@@ -577,8 +580,7 @@ impl EnvState {
             if self.sup.is_running(&svc.key()) {
                 continue;
             }
-            let mut cmd = Command::new(engines::resolve(&app, "php-cgi"));
-            cmd.current_dir(&app).arg("-b").arg(format!("127.0.0.1:{port}"));
+            let cmd = self.php_command(&svc, &app, port)?;
             started.push(svc.key());
             items.push((svc, cmd, vec![port]));
         }
@@ -599,6 +601,28 @@ impl EnvState {
             }
         }
         Ok(())
+    }
+
+    /// Windows: `php-cgi -b 127.0.0.1:<port>`, one per pool slot. Linux/macOS: one
+    /// `php-fpm --nodaemonize` master per version, with a pool config written on every start.
+    fn php_command(&self, svc: &procs::Svc, app: &std::path::Path, port: u16) -> Result<Command, String> {
+        let mut cmd = Command::new(engines::resolve(app, PHP_SERVER));
+        cmd.current_dir(app);
+        if cfg!(windows) {
+            cmd.arg("-b").arg(format!("127.0.0.1:{port}"));
+            return Ok(cmd);
+        }
+        let procs::Svc::PhpCgi { ver, .. } = svc else { return Ok(cmd) };
+        let conf_dir = self.paths.root.join("conf").join("php").join(ver);
+        let run = self.paths.root.join("run");
+        for dir in [&conf_dir, &run] {
+            fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+        }
+        let conf = conf_dir.join("php-fpm.conf");
+        fs::write(&conf, phpini::fpm_conf(port, &run.join(format!("php-{ver}-fpm.pid"))))
+            .map_err(|e| format!("Could not write {}: {e}", conf.display()))?;
+        cmd.arg("--nodaemonize").arg("--fpm-config").arg(&conf).arg("-c").arg(app.join("php.ini"));
+        Ok(cmd)
     }
 
     pub fn stop_stack(&mut self) {

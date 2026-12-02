@@ -63,7 +63,11 @@ pub fn files_for(kind: Kind, ver: &str, paths: &EnvPaths, hosts: &[String]) -> V
                 spec("php.ini", ini.clone(), Role::Config, php.clone()),
                 spec("Extensions", ini, Role::Extensions, php),
             ];
-            out.extend((0..4).map(|i| spec(format!("php-cgi pool {i} log"), logs.join(format!("php-{ver}-{i}.log")), Role::Log, None)));
+            if cfg!(windows) {
+                out.extend((0..4).map(|i| spec(format!("php-cgi pool {i} log"), logs.join(format!("php-{ver}-{i}.log")), Role::Log, None)));
+            } else {
+                out.push(spec(String::from("php-fpm log"), logs.join(format!("php-{ver}-0.log")), Role::Log, None));
+            }
             out
         }
         Run::Apache => {
@@ -600,6 +604,16 @@ impl EnvState {
                 return;
             }
         };
+        if let Some(dir) = ini.parent().filter(|d| phpini::is_static(d)) {
+            // Static Linux/macOS builds: compiled-in extensions, listed read-only.
+            ui.label(RichText::new("Built into this PHP build; they cannot be switched on or off here.").color(p.muted).size(10.5));
+            egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
+                for name in phpini::builtin_modules(dir) {
+                    ui.add_enabled(false, egui::Checkbox::new(&mut true, format!("{name} (built-in)")));
+                }
+            });
+            return;
+        }
         let mut toggle = None;
         egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
             for (name, enabled) in phpini::extensions(&text) {

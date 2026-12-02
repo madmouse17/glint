@@ -50,8 +50,24 @@ pub fn pinned(kind: Kind) -> Vec<Release> {
     source
         .pins
         .iter()
-        .map(|pin| Release { sha256: pin.sha256.map(str::to_string), ..Release::new(kind, pin.version, pin.url) })
+        .map(|pin| {
+            // A `system:` engine (Apache on Linux/macOS) takes the installed version, so
+            // `apps/apache-<ver>` names what actually runs; the pin's stays when none is found.
+            let version = match pin.url.starts_with("system:") {
+                true => super::platform::system_apache().map_or_else(|| pin.version.to_string(), |a| a.version),
+                false => pin.version.to_string(),
+            };
+            Release { sha256: pin.sha256.map(str::to_string), ..Release::new(kind, &version, pin.url) }
+        })
         .collect()
+}
+
+/// URLs of the extra archives a release needs besides `url` (see `Source::parts`).
+pub fn parts(kind: Kind, version: &str) -> Vec<String> {
+    let Some(source) = engines::get(kind).source() else {
+        return Vec::new();
+    };
+    source.parts.iter().filter_map(|p| expand(p, version, None, None)).collect()
 }
 
 pub fn builtin() -> Vec<Release> {
@@ -505,7 +521,7 @@ pub fn guess_file(name: &str) -> Option<(Kind, String)> {
     for engine in ENGINES {
         for (prefix, ext) in engine.files {
             let Some(rest) = lower.strip_prefix(prefix) else { continue };
-            if !lower.ends_with(ext) {
+            if !ext_matches(&lower, ext) {
                 continue;
             }
             let version: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
@@ -516,6 +532,19 @@ pub fn guess_file(name: &str) -> Option<(Kind, String)> {
         }
     }
     None
+}
+
+/// The table lists the Windows extension; the same engine ships as `.tar.gz`/`.tar.xz`/
+/// `.AppImage` on Linux and macOS, and mkcert as a bare `mkcert-v1.4.4-linux-amd64`.
+fn ext_matches(lower: &str, ext: &str) -> bool {
+    if lower.ends_with(ext) {
+        return true;
+    }
+    match ext {
+        ".zip" => [".tar.gz", ".tgz", ".tar.xz", ".appimage"].iter().any(|e| lower.ends_with(e)),
+        ".exe" => ["-amd64", "-arm64", "-x86_64", "-aarch64"].iter().any(|e| lower.ends_with(e)),
+        _ => false,
+    }
 }
 
 /// Versions become directory names: digits and dots only, starting with a digit.
@@ -832,6 +861,12 @@ mod tests {
         assert_eq!(g("composer.phar"), Some((Kind::Composer, "local".into())));
         assert_eq!(g("mkcert-v1.4.4-windows-amd64.exe"), Some((Kind::Mkcert, "1.4.4".into())));
         assert_eq!(g("hurl-8.1.0-x86_64-pc-windows-msvc.zip"), Some((Kind::Hurl, "8.1.0".into())));
+        assert_eq!(g("php-8.4.23-fpm-linux-x86_64.tar.gz"), Some((Kind::Php, "8.4.23".into())));
+        assert_eq!(g("mysql-8.4.13.1-linux-glibc2.28-x86_64-minimal.tar.xz"), Some((Kind::Mysql, "8.4.13.1".into())));
+        assert_eq!(g("mkcert-v1.4.4-linux-amd64"), Some((Kind::Mkcert, "1.4.4".into())));
+        assert_eq!(g("mkcert-v1.4.4-darwin-arm64"), Some((Kind::Mkcert, "1.4.4".into())));
+        assert_eq!(g("hurl-8.1.0-aarch64-apple-darwin.tar.gz"), Some((Kind::Hurl, "8.1.0".into())));
+        assert_eq!(g("DBX_0.6.76_amd64.AppImage"), Some((Kind::Dbx, "0.6.76".into())));
         assert_eq!(g("mysql-8.4.3-winx64.msi"), None);
         assert_eq!(g("php-..-x.zip"), None);
         assert_eq!(g("notes.zip"), None);

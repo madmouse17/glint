@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::platform::run_hidden;
+use super::platform::{self, spawn_prep};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Svc {
@@ -124,7 +124,7 @@ impl Supervisor {
             .try_clone()
             .map_err(|e| format!("Could not open {}: {e}", log.display()))?;
         let mut cmd = spawn.command();
-        run_hidden(&mut cmd);
+        spawn_prep(&mut cmd);
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::from(out))
@@ -166,21 +166,30 @@ impl Supervisor {
             }
             None => false,
         };
+        let wait = |entry: &mut Entry| match entry.child.as_mut() {
+            Some(child) => wait_child(child, timeout),
+            None => wait_pid(entry.pid, timeout),
+        };
         let exited = if graceful {
-            match entry.child.as_mut() {
-                Some(child) => wait_child(child, timeout),
-                None => wait_pid(entry.pid, timeout),
-            }
-        } else {
+            wait(&mut entry)
+        } else if cfg!(windows) {
+            // Console-less Windows services ignore a plain taskkill: straight to /F.
             kill(entry.pid);
             true
+        } else {
+            // SIGTERM lets httpd, php-fpm and mysqld shut down cleanly; SIGKILL on timeout.
+            platform::kill_tree(entry.pid, false);
+            wait(&mut entry)
         };
         if !exited {
             kill(entry.pid);
-            if let Some(child) = entry.child.as_mut() {
-                let _ = child.wait();
-            }
         }
+        if let Some(child) = entry.child.as_mut() {
+            // Reaps it (no zombie on Unix); bounded in case the kill was refused.
+            let _ = wait_child(child, Duration::from_secs(2));
+        }
+        // Workers that outlived their master (Unix process group); no-op on Windows.
+        platform::kill_group(entry.pid);
         let _ = fs::remove_file(self.logs.join(format!("{key}.pid")));
     }
 
@@ -340,34 +349,13 @@ fn wait_pid(pid: u32, timeout: Duration) -> bool {
     true
 }
 
+/// Forced stop of the whole tree (`taskkill /T /F`, SIGKILL to the process group).
 fn kill(pid: u32) {
-    let mut cmd = Command::new("taskkill");
-    let _ = run_hidden(&mut cmd)
-        .arg("/PID")
-        .arg(pid.to_string())
-        .args(["/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    platform::kill_tree(pid, true);
 }
 
-#[cfg(windows)]
 fn process_alive(pid: u32) -> bool {
-    let mut cmd = Command::new("tasklist");
-    let out = run_hidden(&mut cmd)
-        .arg("/FI")
-        .arg(format!("PID eq {pid}"))
-        .arg("/NH")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    matches!(out, Ok(out) if String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()))
-}
-
-#[cfg(not(windows))]
-fn process_alive(_pid: u32) -> bool {
-    false
+    platform::process_alive(pid)
 }
 
 #[cfg(test)]
@@ -379,9 +367,18 @@ mod tests {
         std::env::temp_dir().join(format!("glint-procs-{tag}-{}", std::process::id()))
     }
 
+    #[cfg(windows)]
     fn dummy() -> Command {
         let mut cmd = Command::new("cmd");
         cmd.args(["/C", "ping", "-n", "30", "127.0.0.1"]);
+        cmd
+    }
+
+    /// A parent with a child, like httpd or php-fpm: stopping must take both.
+    #[cfg(unix)]
+    fn dummy() -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & wait"]);
         cmd
     }
 

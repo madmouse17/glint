@@ -81,9 +81,12 @@ pub struct Source {
     pub trust: Trust,
     pub index: Index,
     pub url: &'static str,
-    /// Fallback URL patterns (archives of older patch releases) and extra parts.
+    /// Fallback URL patterns (archives of older patch releases), tried in order.
     pub mirrors: &'static [&'static str],
     pub pins: &'static [Pin],
+    /// More archives of the same release, unpacked into the same dir (static PHP: the CLI
+    /// next to php-fpm). Same placeholders as `url`.
+    pub parts: &'static [&'static str],
     /// Limits worth telling the user ("community build", "needs libaio", ...).
     pub note: &'static str,
     /// Extra tag for a version: nginx stable/mainline.
@@ -328,7 +331,7 @@ const fn pin(version: &'static str, url: &'static str, sha256: Option<&'static s
 }
 
 const fn src(os: &'static str, arch: &'static str, index: Index, url: &'static str, pins: &'static [Pin]) -> Source {
-    Source { os, arch, trust: Trust::Official, index, url, mirrors: &[], pins, note: "", tagger: None }
+    Source { os, arch, trust: Trust::Official, index, url, mirrors: &[], pins, parts: &[], note: "", tagger: None }
 }
 
 const fn shim(name: &'static str, path: &'static str) -> Shim {
@@ -373,6 +376,77 @@ fn composer_bat(dest: &Path) -> Result<(), String> {
         std::fs::write(dest.join("composer.bat"), "@php \"%~dp0composer.phar\" %*\r\n")
             .map_err(|e| format!("Could not write composer.bat: {e}"))?;
     }
+    Ok(())
+}
+
+/// The Unix Hurl archive keeps the binary in `bin/`; the table's exe is `hurl` at the top.
+fn hurl_layout(dest: &Path) -> Result<(), String> {
+    let top = resolve(dest, "hurl");
+    let nested = resolve(dest, "bin/hurl");
+    if !top.is_file() && nested.is_file() {
+        // Relative, so the link survives moving the data folder.
+        let target = if cfg!(unix) { Path::new("bin").join("hurl") } else { nested };
+        super::platform::link(&target, &top)?;
+    }
+    Ok(())
+}
+
+/// DBX on Linux arrives as an AppImage: unpacked once (`--appimage-extract`, so no FUSE is
+/// needed) behind a `DBX` launcher. On macOS the `.app.tar.gz` gives `DBX.app`; the launcher
+/// runs the bundle's executable. Windows' portable zip already has `DBX.exe`.
+fn dbx_layout(dest: &Path) -> Result<(), String> {
+    use std::fs;
+    let launcher = resolve(dest, "DBX");
+    if launcher.is_file() {
+        return Ok(());
+    }
+    let entries: Vec<PathBuf> = fs::read_dir(dest).map_err(|e| format!("Could not read {}: {e}", dest.display()))?.flatten().map(|e| e.path()).collect();
+    let target = if let Some(image) = entries.iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("appimage"))) {
+        super::platform::make_executable(image);
+        let out = std::process::Command::new(image)
+            .arg("--appimage-extract")
+            .current_dir(dest)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .map_err(|e| format!("Could not run {} --appimage-extract: {e}", image.display()))?;
+        if !out.status.success() || !dest.join("squashfs-root").join("AppRun").exists() {
+            return Err(format!("Could not unpack the DBX AppImage: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        let _ = fs::remove_file(image);
+        String::from("squashfs-root/AppRun")
+    } else if let Some(app) = entries.iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app"))) {
+        let plist = fs::read_to_string(app.join("Contents").join("Info.plist")).unwrap_or_default();
+        let name = bundle_executable(&plist)
+            .or_else(|| fs::read_dir(app.join("Contents").join("MacOS")).ok()?.flatten().next().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .ok_or_else(|| format!("{} has no executable", app.display()))?;
+        format!("{}/Contents/MacOS/{name}", app.file_name().unwrap_or_default().to_string_lossy())
+    } else {
+        return Err(format!("{} holds no DBX program", dest.display()));
+    };
+    fs::write(&launcher, dbx_launcher(&target)).map_err(|e| format!("Could not write {}: {e}", launcher.display()))?;
+    super::platform::make_executable(&launcher);
+    Ok(())
+}
+
+/// `exec`, so the pid glint sees is DBX itself.
+fn dbx_launcher(target: &str) -> String {
+    format!("#!/bin/sh\nexec \"$(dirname \"$0\")/{target}\" \"$@\"\n")
+}
+
+/// `CFBundleExecutable` from an `Info.plist` (XML form).
+fn bundle_executable(plist: &str) -> Option<String> {
+    let after = &plist[plist.find("<key>CFBundleExecutable</key>")? + "<key>CFBundleExecutable</key>".len()..];
+    let start = after.find("<string>")? + "<string>".len();
+    let end = after[start..].find("</string>")?;
+    Some(after[start..start + end].trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Linux MySQL tarballs need libaio/libnuma; links `libaio.so.1t64` when that is all there
+/// is. A missing library is reported again (as an error) by Set up.
+fn sql_layout(dest: &Path) -> Result<(), String> {
+    let _ = super::platform::check_sql_libs(&resolve(dest, "bin/mysqld"));
     Ok(())
 }
 
@@ -491,12 +565,28 @@ static POSTGRES: Simple = Simple {
 
 const GH: &str = "https://github.com";
 
+// Per-OS pieces of the table. Kept out of `ENGINES`: control flow in a static initializer
+// stops the promotion its `&[pin(...)]` arguments rely on.
+#[cfg(windows)]
+const PHP_SHIMS: &[Shim] = &[shim("php", "php"), shim("php-cgi", "php-cgi")];
+#[cfg(not(windows))]
+const PHP_SHIMS: &[Shim] = &[shim("php", "php"), shim("php-fpm", "php-fpm")];
+#[cfg(windows)]
+const PHP_ENV: &[(&str, &str)] = &[];
+#[cfg(not(windows))]
+const PHP_ENV: &[(&str, &str)] = &[("PHPRC", "")];
+const PHP_HINT: &str = if cfg!(windows) { "CLI, php-cgi and php.ini per version" } else { "CLI, php-fpm and php.ini per version" };
+const MKCERT_FILE: &str = if cfg!(windows) { "mkcert.exe" } else { "mkcert" };
+
 pub static ENGINES: &[Engine] = &[
     Engine {
         versioned: true,
         exe: "php",
         files: &[("php-", ".zip")],
-        shims: &[shim("php", "php"), shim("php-cgi", "php-cgi")],
+        // Windows pools php-cgi; Linux/macOS run one php-fpm per version.
+        shims: PHP_SHIMS,
+        // The static Unix CLI has a compiled-in ini path; PHPRC points it at the version's php.ini.
+        env: PHP_ENV,
         ports: &[port(PHP_BASE, "PHP FastCGI base", 9100)],
         run: Run::PhpPool,
         post: Some(super::phpini::prepare),
@@ -521,7 +611,7 @@ pub static ENGINES: &[Engine] = &[
             ),
             // static-php-cli "bulk": php-fpm here, the CLI is the second part.
             Source {
-                mirrors: &["https://dl.static-php.dev/static-php-cli/bulk/php-{v}-cli-linux-x86_64.tar.gz"],
+                parts: &["https://dl.static-php.dev/static-php-cli/bulk/php-{v}-cli-linux-x86_64.tar.gz"],
                 note: "static build: php-fpm + cli, extensions built in, no 7.4",
                 ..src(
                     "linux",
@@ -532,7 +622,7 @@ pub static ENGINES: &[Engine] = &[
                 )
             },
             Source {
-                mirrors: &["https://dl.static-php.dev/static-php-cli/bulk/php-{v}-cli-linux-aarch64.tar.gz"],
+                parts: &["https://dl.static-php.dev/static-php-cli/bulk/php-{v}-cli-linux-aarch64.tar.gz"],
                 note: "static build: php-fpm + cli, extensions built in, no 7.4",
                 ..src(
                     "linux",
@@ -543,7 +633,7 @@ pub static ENGINES: &[Engine] = &[
                 )
             },
             Source {
-                mirrors: &["https://dl.static-php.dev/static-php-cli/bulk/php-{v}-cli-macos-aarch64.tar.gz"],
+                parts: &["https://dl.static-php.dev/static-php-cli/bulk/php-{v}-cli-macos-aarch64.tar.gz"],
                 note: "static build: php-fpm + cli, extensions built in, no 7.4",
                 ..src(
                     "macos",
@@ -554,7 +644,7 @@ pub static ENGINES: &[Engine] = &[
                 )
             },
             Source {
-                mirrors: &["https://dl.static-php.dev/static-php-cli/bulk/php-{v}-cli-macos-x86_64.tar.gz"],
+                parts: &["https://dl.static-php.dev/static-php-cli/bulk/php-{v}-cli-macos-x86_64.tar.gz"],
                 note: "static build: php-fpm + cli, extensions built in, no 7.4",
                 ..src(
                     "macos",
@@ -565,7 +655,7 @@ pub static ENGINES: &[Engine] = &[
                 )
             },
         ],
-        ..tool(Kind::Php, "php", "PHP", "CLI, php-cgi and php.ini per version", Group::Php)
+        ..tool(Kind::Php, "php", "PHP", PHP_HINT, Group::Php)
     },
     Engine {
         exe: "bin/httpd",
@@ -573,21 +663,33 @@ pub static ENGINES: &[Engine] = &[
         shims: &[shim("httpd", "bin/httpd")],
         ports: &[port("apache_http", "Apache HTTP", 8080), port("apache_https", "Apache HTTPS", 8443)],
         run: Run::Apache,
-        sources: &[Source {
-            trust: Trust::Community,
-            note: "Apache Lounge build (the Apache project ships source only)",
-            ..src(
-                "windows",
-                "x86_64",
-                Index::None,
-                "",
-                &[pin(
-                    "2.4.71",
-                    "https://www.apachelounge.com/download/VS18/binaries/httpd-2.4.71-261112-Win64-VS18.zip",
-                    Some("44961a929dff16b767b3adbcea55760a942a00239b2891dc55806be34029e1fc"),
-                )],
-            )
-        }],
+        sources: &[
+            Source {
+                trust: Trust::Community,
+                note: "Apache Lounge build (the Apache project ships source only)",
+                ..src(
+                    "windows",
+                    "x86_64",
+                    Index::None,
+                    "",
+                    &[pin(
+                        "2.4.71",
+                        "https://www.apachelounge.com/download/VS18/binaries/httpd-2.4.71-261112-Win64-VS18.zip",
+                        Some("44961a929dff16b767b3adbcea55760a942a00239b2891dc55806be34029e1fc"),
+                    )],
+                )
+            },
+            // No portable httpd exists for Linux/macOS: glint links the installed one and runs
+            // it as the user with its own config (`catalog::pinned` reads its version).
+            Source {
+                note: "uses the Apache httpd installed on this system (apt/dnf/pacman/zypper/brew); glint runs its own instance",
+                ..src("linux", "any", Index::None, "", &[pin("2.4", "system:apache", None)])
+            },
+            Source {
+                note: "uses the Apache httpd of macOS or Homebrew; glint runs its own instance",
+                ..src("macos", "any", Index::None, "", &[pin("2.4", "system:apache", None)])
+            },
+        ],
         ..tool(Kind::Apache, "apache", "Apache", "Local web server; honours .htaccess", Group::Web)
     },
     Engine {
@@ -596,6 +698,7 @@ pub static ENGINES: &[Engine] = &[
         shims: &[shim("mysql", "bin/mysql"), shim("mysqldump", "bin/mysqldump"), shim("mysqladmin", "bin/mysqladmin")],
         ports: &[port("mysql_port", "MySQL", 3306)],
         run: Run::Sql(&MYSQL),
+        post: Some(sql_layout),
         sources: &[
             Source {
                 mirrors: &["https://cdn.mysql.com/archives/mysql-{mm}/mysql-{v}-winx64.zip"],
@@ -673,7 +776,7 @@ pub static ENGINES: &[Engine] = &[
     Engine {
         versioned: false,
         multi: false,
-        single: "mkcert.exe",
+        single: MKCERT_FILE,
         exe: "mkcert",
         files: &[("mkcert-v", ".exe")],
         shims: &[shim("mkcert", "mkcert")],
@@ -687,7 +790,8 @@ pub static ENGINES: &[Engine] = &[
         ..tool(Kind::Mkcert, "mkcert", "mkcert", "Local HTTPS certificates", Group::Tool)
     },
     Engine {
-        exe: "DBX.exe",
+        exe: "DBX",
+        post: Some(dbx_layout),
         files: &[("dbx_", ".zip")],
         sources: &[
             src(
@@ -741,6 +845,7 @@ pub static ENGINES: &[Engine] = &[
     Engine {
         exe: "hurl",
         files: &[("hurl-", ".zip")],
+        post: Some(hurl_layout),
         shims: &[shim("hurl", "hurl")],
         sources: &[
             src(
@@ -1249,6 +1354,46 @@ mod tests {
         assert!(validate_ports(&named(&[("redis_port", 9931)]), 9100, &php).unwrap_err().contains("PHP 8.3.37"));
         assert!(validate_ports(&named(&[]), 65000, &php).unwrap_err().contains("65535"));
         assert!(validate_ports(&named(&[("memcached_port", 0)]), 9100, &php).is_err());
+    }
+
+    #[test]
+    fn unix_rows() {
+        let php = get(Kind::Php).source_for("linux", "x86_64").unwrap();
+        assert!(php.mirrors.is_empty(), "the CLI is a second part, not a fallback");
+        assert_eq!(php.parts, ["https://dl.static-php.dev/static-php-cli/bulk/php-{v}-cli-linux-x86_64.tar.gz"]);
+        assert!(get(Kind::Php).source_for("macos", "aarch64").unwrap().parts[0].contains("cli-macos-aarch64"));
+        assert!(get(Kind::Php).source_for("windows", "x86_64").unwrap().parts.is_empty());
+        for os in ["linux", "macos"] {
+            for arch in ["x86_64", "aarch64"] {
+                let apache = get(Kind::Apache).source_for(os, arch).unwrap();
+                assert_eq!(apache.pins[0].url, "system:apache", "{os} {arch}");
+            }
+        }
+        assert_eq!(resolve(Path::new("/g/apps/dbx-0.6.76"), get(Kind::Dbx).exe).file_name().unwrap(), super::super::platform::exe("DBX").as_str());
+        assert_eq!(dbx_launcher("squashfs-root/AppRun"), "#!/bin/sh\nexec \"$(dirname \"$0\")/squashfs-root/AppRun\" \"$@\"\n");
+        let plist = "<plist><dict><key>CFBundleName</key><string>DBX</string><key>CFBundleExecutable</key>\n\t<string>dbx-desktop</string></dict></plist>";
+        assert_eq!(bundle_executable(plist).as_deref(), Some("dbx-desktop"));
+        assert_eq!(bundle_executable("<plist/>"), None);
+    }
+
+    #[test]
+    fn dbx_app_bundle_layout() {
+        let dest = std::env::temp_dir().join(format!("glint-dbx-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        let macos = dest.join("DBX.app").join("Contents").join("MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::write(macos.join("dbx"), "").unwrap();
+        std::fs::write(dest.join("DBX.app").join("Contents").join("Info.plist"), "<key>CFBundleExecutable</key><string>dbx</string>").unwrap();
+        if cfg!(windows) {
+            // Windows' zip carries DBX.exe; the hook leaves such a dir alone.
+            std::fs::write(dest.join("DBX.exe"), "").unwrap();
+            dbx_layout(&dest).unwrap();
+            assert!(!dest.join("DBX").exists());
+        } else {
+            dbx_layout(&dest).unwrap();
+            assert!(std::fs::read_to_string(dest.join("DBX")).unwrap().contains("/DBX.app/Contents/MacOS/dbx\""));
+        }
+        let _ = std::fs::remove_dir_all(&dest);
     }
 
     #[test]

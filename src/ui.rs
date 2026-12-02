@@ -1582,62 +1582,24 @@ fn prepend_path(existing: &std::ffi::OsStr, extra: &[PathBuf]) -> std::ffi::OsSt
 }
 
 /// `extra` goes in front of PATH; `envs` are set for the terminal session (`JAVA_HOME`, ...).
+/// Linux and macOS terminals get both through a generated shell script (see `open_terminal`).
 fn spawn_terminal(cwd: &Path, extra: &[PathBuf], envs: &[(&'static str, PathBuf)]) -> Result<(), String> {
-    let path = prepend_path(&std::env::var_os("PATH").unwrap_or_default(), extra);
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("cmd")
-            .env("PATH", &path)
-            .envs(envs.iter().map(|(k, v)| (*k, v.as_os_str())))
-            .arg("/C")
-            .arg("start")
-            .arg("cmd")
-            .arg("/K")
-            .arg("cd")
-            .arg("/d")
-            .arg(cwd)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Could not launch terminal: {e}"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("open")
-            .env("PATH", &path)
-            .envs(envs.iter().map(|(k, v)| (*k, v.as_os_str())))
-            .arg("-a")
-            .arg("Terminal")
-            .arg(cwd)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Could not launch Terminal: {e}"))
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let mut last = String::from("no terminal emulator found");
-        for term in ["x-terminal-emulator", "xfce4-terminal", "gnome-terminal", "konsole", "xterm"] {
-            match Command::new(term).env("PATH", &path)
-            .envs(envs.iter().map(|(k, v)| (*k, v.as_os_str()))).current_dir(cwd).spawn() {
-                Ok(_) => return Ok(()),
-                Err(e) => last = format!("{term}: {e}"),
-            }
-        }
-        Err(format!("Could not launch terminal ({last})"))
-    }
+    env::platform::open_terminal(cwd, extra, envs)
 }
 
-#[cfg(test)]
+/// Windows paths hold `:`; the Unix form is tested in `env::platform`.
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
     #[test]
     fn path_prepend() {
         let existing = std::env::join_paths([PathBuf::from(r"C:\Windows"), PathBuf::from(r"D:\x y")]).unwrap();
-        let out = prepend_path(&existing, &[PathBuf::from(r"D:\g\php-8.3"), PathBuf::from(r"D:\g\composer")]);
+        let out = env::platform::prepend_path(&existing, &[PathBuf::from(r"D:\g\php-8.3"), PathBuf::from(r"D:\g\composer")]);
         let parts: Vec<PathBuf> = std::env::split_paths(&out).collect();
         assert_eq!(parts[0], PathBuf::from(r"D:\g\php-8.3"));
         assert_eq!(parts[1], PathBuf::from(r"D:\g\composer"));
         assert_eq!(parts[3], PathBuf::from(r"D:\x y"));
-        assert_eq!(prepend_path(&existing, &[]), existing);
+        assert_eq!(env::platform::prepend_path(&existing, &[]), existing);
     }
 }

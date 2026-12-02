@@ -17,6 +17,7 @@ use super::osprobe::{self, Proc};
 use super::paths::Kind;
 use super::{hosts, platform, EnvState};
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const VC_REDIST_URL: &str = "https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist";
 
 /// Server binaries glint starts; one from glint's apps dir without a pid file is an orphan.
@@ -86,7 +87,8 @@ impl Level {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fix {
     None,
-    /// Opens an official page in the browser.
+    /// Opens an official page in the browser (only the Windows VC++ check uses it today).
+    #[cfg_attr(not(windows), allow(dead_code))]
     Open(&'static str, String),
     /// Rewrites glint's hosts block (one UAC prompt).
     Hosts,
@@ -343,6 +345,7 @@ fn effective_path() -> (Vec<PathBuf>, usize) {
 }
 
 /// `reg query` text of the VC++ x64 runtime key -> its version when installed.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn vc_version(reg: &str) -> Option<String> {
     let installed = reg.lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["Installed", "REG_DWORD", "0x1"]);
     let version = reg.lines().find_map(|l| {
