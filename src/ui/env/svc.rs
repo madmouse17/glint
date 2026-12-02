@@ -399,11 +399,11 @@ impl EnvState {
         let php = self.active(Kind::Php).ok_or_else(|| String::from("Install PHP first"))?;
         let ctx = self.simple_ctx(kind, &service);
         let ini = self.paths.app_dir(Kind::Php, &php).join("php.ini");
-        let mut text = fs::read_to_string(&ini).map_err(|e| format!("Could not read {}: {e}", ini.display()))?;
+        let (mut text, crlf) = super::detail::load_text(&ini)?;
         for (key, value) in simple.php_ini {
             text = phpini::set_value(&text, key, &ctx.expand(value));
         }
-        super::detail::save_text(&ini, &text, cfg!(windows))?;
+        super::detail::save_text(&ini, &text, crlf)?;
         if !self.restart.contains(&php) {
             self.restart.push(php.clone());
         }
