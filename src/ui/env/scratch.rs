@@ -751,3 +751,172 @@ fn real_roadrunner_shim() {
     println!("RoadRunner {ver}: {} --version -> {text}", shim.display());
     assert!(out.status.success() && text.contains(&ver), "{text} {}", String::from_utf8_lossy(&out.stderr));
 }
+
+fn tree_size(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| match std::fs::symlink_metadata(e.path()) {
+            Ok(m) if m.is_dir() => tree_size(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// The newest Zig, uv and pnpm from their live indexes, downloaded and installed through glint
+/// (sha256 checked) into `%TEMP%\glint-rt\langtools` with APPDATA/LOCALAPPDATA/XDG_* there too,
+/// then used through their shims: `zig cc` builds and runs a C program, uv makes a project and
+/// runs it on a Python it fetches into glint's data, pnpm inits a package. Everything is removed
+/// at the end; the user's own uv/pnpm/zig folders and the Windows Python registry must not change.
+#[test]
+#[ignore]
+fn real_zig_uv_pnpm() {
+    use std::fs;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    let var = |name: &str| PathBuf::from(std::env::var_os(name).unwrap_or_default());
+    let home = var(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    let mut user_dirs = vec![home.join(".cache").join("uv"), home.join(".cache").join("zig"), home.join(".local").join("share").join("uv"), home.join(".local").join("share").join("pnpm"), home.join(".local").join("bin")];
+    if cfg!(windows) {
+        let (local, roaming) = (var("LOCALAPPDATA"), var("APPDATA"));
+        user_dirs.extend(["uv", "pnpm", "pnpm-cache", "pnpm-state", "zig"].map(|d| local.join(d)));
+        user_dirs.push(roaming.join("uv"));
+    }
+    let snapshot = |dirs: &[PathBuf]| dirs.iter().map(|d| (d.clone(), fs::metadata(d).ok().and_then(|m| m.modified().ok()))).collect::<Vec<_>>();
+    let user_before = snapshot(&user_dirs);
+    let registry = || cfg!(windows) && Command::new("reg").args(["query", r"HKCU\Software\Python\Astral"]).output().is_ok_and(|o| o.status.success());
+    let reg_before = registry();
+
+    let root = std::env::temp_dir().join("glint-rt").join("langtools");
+    let _ = fs::remove_dir_all(&root);
+    let config = root.join("config");
+    fs::create_dir_all(&config).unwrap();
+    for name in ["APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"] {
+        std::env::set_var(name, &config);
+    }
+    // Only the shims may point these tools somewhere.
+    for (name, _) in std::env::vars() {
+        if name.starts_with("UV_") || name.starts_with("PNPM_") || name.starts_with("ZIG_") || name.to_ascii_lowercase().starts_with("npm_config_") {
+            std::env::remove_var(name);
+        }
+    }
+    let mut settings = Settings::default();
+    settings.env_root = root.join("data").display().to_string();
+    settings.env_autostart = false;
+    let mut env = EnvState::load(&settings);
+    let data = env.paths.root.clone();
+    assert!(data.starts_with(&root));
+
+    for kind in [Kind::Zig, Kind::Uv, Kind::Pnpm] {
+        let live = catalog::fetch_index(kind).unwrap();
+        let rel = catalog::merged(catalog::pinned(kind), live).into_iter().find(|r| r.tags.iter().any(|t| t == "latest")).unwrap();
+        let expected = rel.sha256.clone().unwrap_or_else(|| panic!("{} {} has no sha256", kind.label(), rel.version));
+        let started = std::time::Instant::now();
+        env.start_install(rel.clone()).unwrap();
+        wait(&mut env, kind.label(), 900, |e| e.job.is_none());
+        assert!(env.last_error.is_none(), "{:?}", env.last_error);
+        assert_eq!(env.active(kind).as_deref(), Some(rel.version.as_str()));
+        let file = env.paths.downloads().join(&rel.file);
+        let actual = super::platform::sha256(&file).unwrap();
+        assert!(actual.eq_ignore_ascii_case(&expected));
+        println!(
+            "{} {}: {} ({}), sha256 {actual} matches the index; installed in {:?} to {} ({})",
+            kind.label(),
+            rel.version,
+            rel.url,
+            super::fetch::human_size(fs::metadata(&file).unwrap().len()),
+            started.elapsed(),
+            env.paths.app_dir(kind, &rel.version).display(),
+            super::fetch::human_size(tree_size(&env.paths.app_dir(kind, &rel.version))),
+        );
+    }
+    env.write_shims().unwrap();
+    let shim = |name: &str| env.shim_dir().join(if cfg!(windows) { format!("{name}.cmd") } else { name.to_string() });
+    let run = |dir: &Path, name: &str, args: &[&str], extra: &[(&str, &str)]| -> String {
+        let out = Command::new(shim(name)).args(args).envs(extra.iter().copied()).current_dir(dir).stdin(Stdio::null()).output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).trim().to_string();
+        println!("$ {name} {} -> {text}", args.join(" "));
+        assert!(out.status.success(), "{name} {args:?} failed: {text}");
+        text
+    };
+    let under = |text: &str, dir: &Path| {
+        let p = PathBuf::from(text.lines().last().unwrap_or("").trim());
+        assert!(p.starts_with(dir), "{} is not under {}", p.display(), dir.display());
+    };
+    let work = root.join("work");
+
+    // Zig: version, then a C program through `zig cc`.
+    let zig_ver = env.active(Kind::Zig).unwrap();
+    let dir = work.join("zig");
+    fs::create_dir_all(&dir).unwrap();
+    assert_eq!(run(&dir, "zig", &["version"], &[]), zig_ver);
+    fs::write(dir.join("hello.c"), "#include <stdio.h>\nint main(void) { printf(\"hello from zig cc\\n\"); return 0; }\n").unwrap();
+    let exe = dir.join(if cfg!(windows) { "hello.exe" } else { "hello" });
+    run(&dir, "zig", &["cc", "hello.c", "-o", &exe.to_string_lossy()], &[]);
+    let out = Command::new(&exe).output().unwrap();
+    println!("$ {} -> {}", exe.display(), String::from_utf8_lossy(&out.stdout).trim());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello from zig cc");
+    let zig_env = run(&dir, "zig", &["env"], &[]);
+    let cache = data.join("data").join("zig").to_string_lossy().replace('\\', "\\\\");
+    assert!(zig_env.contains(&cache), "zig's global cache is glint's: {zig_env}");
+
+    // uv: a project run on a uv-managed Python, which uv fetches into glint's data.
+    let uv_ver = env.active(Kind::Uv).unwrap();
+    let dir = work.join("uv");
+    fs::create_dir_all(&dir).unwrap();
+    assert!(run(&dir, "uv", &["--version"], &[]).starts_with(&format!("uv {uv_ver}")));
+    let managed = [("UV_MANAGED_PYTHON", "1")];
+    run(&dir, "uv", &["init", "hello-uv", "--vcs", "none", "--no-workspace"], &managed);
+    let project = dir.join("hello-uv");
+    fs::write(project.join("hello.py"), "import sys\nprint(f\"hello from uv on Python {sys.version_info.major}.{sys.version_info.minor}\")\n").unwrap();
+    assert!(run(&project, "uv", &["run", "hello.py"], &managed).contains("hello from uv on Python 3."));
+    let uv_data = data.join("data").join("uv");
+    under(&run(&project, "uv", &["run", "python", "-c", "import sys; print(sys.base_prefix)"], &managed), &uv_data.join("python"));
+    under(&run(&dir, "uv", &["cache", "dir"], &[]), &uv_data.join("cache"));
+    under(&run(&dir, "uv", &["python", "dir"], &[]), &uv_data.join("python"));
+    under(&run(&dir, "uv", &["python", "dir", "--bin"], &[]), &uv_data.join("bin"));
+    under(&run(&dir, "uv", &["tool", "dir"], &[]), &uv_data.join("tools"));
+    under(&run(&dir, "uv", &["tool", "dir", "--bin"], &[]), &uv_data.join("bin"));
+    run(&dir, "uv", &["python", "list", "--only-installed"], &[]);
+
+    // pnpm: version and `pnpm init`; its store lives under PNPM_HOME in glint's data.
+    let pnpm_ver = env.active(Kind::Pnpm).unwrap();
+    let dir = work.join("pnpm");
+    fs::create_dir_all(&dir).unwrap();
+    assert_eq!(run(&dir, "pnpm", &["--version"], &[]), pnpm_ver);
+    run(&dir, "pnpm", &["init"], &[]);
+    let manifest = fs::read_to_string(dir.join("package.json")).unwrap();
+    println!("package.json:\n{manifest}");
+    assert!(manifest.contains("\"name\": \"pnpm\""), "{manifest}");
+    under(&run(&dir, "pnpm", &["store", "path"], &[]), &data.join("data").join("pnpm"));
+    assert!(shim("pnpx").is_file());
+
+    let size = |p: &Path| super::fetch::human_size(tree_size(p));
+    println!(
+        "sizes: downloads {}, apps {}, data/zig {}, data/uv {} (python {}, cache {}), data/pnpm {}, work {}, whole scratch root {}",
+        size(&env.paths.downloads()),
+        size(&data.join("apps")),
+        size(&data.join("data").join("zig")),
+        size(&uv_data),
+        size(&uv_data.join("python")),
+        size(&uv_data.join("cache")),
+        size(&data.join("data").join("pnpm")),
+        size(&work),
+        size(&root),
+    );
+    let total = tree_size(&root);
+    for (kind, ver) in [(Kind::Zig, zig_ver), (Kind::Uv, uv_ver), (Kind::Pnpm, pnpm_ver)] {
+        super::fetch::uninstall(&env.paths, kind, &ver).unwrap();
+    }
+    env.refresh();
+    assert!([Kind::Zig, Kind::Uv, Kind::Pnpm].iter().all(|k| env.versions(*k).is_empty()));
+    drop(env);
+    fs::remove_dir_all(&root).unwrap();
+    assert!(!root.exists());
+    println!("removed {} ({})", root.display(), super::fetch::human_size(total));
+    assert_eq!(snapshot(&user_dirs), user_before, "the user's own uv/pnpm/zig folders changed");
+    assert_eq!(registry(), reg_before, r"HKCU\Software\Python\Astral changed");
+    println!("user folders unchanged ({} checked); HKCU\\Software\\Python\\Astral present before/after: {reg_before}", user_dirs.len());
+}

@@ -347,6 +347,28 @@ pub fn go_dl(text: &str, kind: Kind, os: &str, arch: &str) -> Vec<Release> {
     out
 }
 
+/// `https://ziglang.org/download/index.json`: `{"<version>": {"<target>": {"tarball", "shasum"}}}`.
+/// `master` (a nightly) is no version and is dropped.
+pub fn zig_index(text: &str, kind: Kind, target: &str) -> Vec<Release> {
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (version, item) in &root {
+        let build = item.get(target);
+        let Some(url) = build.and_then(|b| b.get("tarball")).and_then(Value::as_str).filter(|u| u.starts_with("https://")) else {
+            continue;
+        };
+        if !valid_version(version) {
+            continue;
+        }
+        let mut rel = Release::new(kind, version, url);
+        rel.sha256 = build.and_then(|b| b.get("shasum")).and_then(Value::as_str).map(str::to_string);
+        out.push(rel);
+    }
+    out
+}
+
 /// A JSON object with an array of version strings under `key`; pre-releases are dropped.
 pub fn json_list(text: &str, kind: Kind, key: &str) -> Vec<Release> {
     let Some(source) = engines::get(kind).source() else {
@@ -506,6 +528,7 @@ pub fn fetch_index(kind: Kind) -> Result<Vec<Release>, String> {
             list
         }
         Index::Rust => super::rust::index(&get("https://static.rust-lang.org/manifests.txt")?),
+        Index::Zig { target } => zig_index(&get("https://ziglang.org/download/index.json")?, kind, target),
     };
     if list.is_empty() {
         return Err(format!("The {} index lists no build for this machine", engine.label));
@@ -793,6 +816,104 @@ mod tests {
         assert_eq!(list.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(), ["1.4.5", "1.4.4"]);
         assert_eq!(list[0].url, "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-windows-x64.zip");
         assert_eq!(tag_version("{v}_mingw_libressl", "1.6.8_mingw_libressl").as_deref(), Some("1.6.8"));
+    }
+
+    /// Trimmed from the live `ziglang.org/download/index.json` (2026-12-02).
+    #[test]
+    fn parses_zig_index() {
+        let index = r#"{
+            "master": {"version": "0.18.0-dev.1373+7d78b5fb5", "x86_64-windows": {"tarball": "https://ziglang.org/builds/zig-x86_64-windows-0.18.0-dev.1373+7d78b5fb5.zip", "shasum": "b5e52f0f154157d546ff111f9256571d9c206313ce9eaceae0be87d9eeebcf31", "size": "103277651"}},
+            "0.17.1": {"date": "2026-11-02",
+                "x86_64-windows": {"tarball": "https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip", "shasum": "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e", "size": "100343666"},
+                "aarch64-linux": {"tarball": "https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz", "shasum": "a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795", "size": "52977364"},
+                "aarch64-macos": {"tarball": "https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz", "shasum": "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d", "size": "54001240"}},
+            "0.13.0": {"date": "2024-06-07",
+                "x86_64-windows": {"tarball": "https://ziglang.org/download/0.13.0/zig-windows-x86_64-0.13.0.zip", "shasum": "d859994725ef9402381e557c60bb57497215682e355204d754ee3df75ee3c158", "size": "79163968"}}
+        }"#;
+        let list = zig_index(index, Kind::Zig, "x86_64-windows");
+        let got: Vec<(&str, &str, &str, Option<&str>)> = list.iter().map(|r| (r.version.as_str(), r.url.as_str(), r.file.as_str(), r.sha256.as_deref())).collect();
+        assert_eq!(
+            got,
+            [
+                ("0.13.0", "https://ziglang.org/download/0.13.0/zig-windows-x86_64-0.13.0.zip", "zig-windows-x86_64-0.13.0.zip", Some("d859994725ef9402381e557c60bb57497215682e355204d754ee3df75ee3c158")),
+                ("0.17.1", "https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip", "zig-x86_64-windows-0.17.1.zip", Some("b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e")),
+            ]
+        );
+        let mac = zig_index(index, Kind::Zig, "aarch64-macos");
+        assert_eq!((mac.len(), mac[0].file.as_str()), (1, "zig-aarch64-macos-0.17.1.tar.xz"));
+        assert!(zig_index(index, Kind::Zig, "x86_64-linux").is_empty());
+        assert!(zig_index("[]", Kind::Zig, "x86_64-windows").is_empty());
+        // The table's pattern matches what the index lists for every current target.
+        for (os, arch, target) in [("windows", "x86_64", "x86_64-windows"), ("linux", "aarch64", "aarch64-linux"), ("macos", "aarch64", "aarch64-macos")] {
+            let source = engines::get(Kind::Zig).source_for(os, arch).unwrap();
+            assert!(matches!(source.index, Index::Zig { target: t } if t == target), "{os} {arch}");
+            let listed = zig_index(index, Kind::Zig, target).into_iter().find(|r| r.version == "0.17.1").unwrap();
+            assert_eq!(expand(source.url, "0.17.1", None, None).as_deref(), Some(listed.url.as_str()), "{os} {arch}");
+        }
+    }
+
+    /// The uv and pnpm assets of this machine, picked from trimmed live GitHub API answers
+    /// (2026-12-02) with their real digests; `.sha256` side files, pnpm 10's bare binaries and
+    /// `pnpr@` tags never match.
+    #[test]
+    fn picks_uv_and_pnpm_assets() {
+        let asset = |name: &str, digest: &str| format!(r#"{{"name":"{name}","browser_download_url":"https://dl/{name}","digest":"sha256:{digest}"}}"#);
+        let uv_assets = [
+            ("uv-x86_64-pc-windows-msvc.zip", "12c4aa5774d2924cbc8b9b7a6b351951f9dfc5d7f11995742ed558434114bd1d"),
+            ("uv-x86_64-pc-windows-msvc.zip.sha256", "f64c14a4fc791e50d0b11186b0b9e8d743c35ceeed3943f5dacd43c7c20f928f"),
+            ("uv-x86_64-unknown-linux-gnu.tar.gz", "0bc2e0afabc7791518b20545e54bc5dec8c401b4063ce4b5060133a73210f8ee"),
+            ("uv-x86_64-unknown-linux-musl.tar.gz", "00"),
+            ("uv-aarch64-unknown-linux-gnu.tar.gz", "33566e9a9736a658745e843cae59e9d749c46b370ec1a96394a1bbae4cfc64bc"),
+            ("uv-x86_64-apple-darwin.tar.gz", "ed4e96c5b2c69dc1d3f0866ad5e3b659eeb6bd3e0f2dcf60b7c7d8fa39e77e72"),
+            ("uv-aarch64-apple-darwin.tar.gz", "d905e1a64548255c3ed1235fc933e5f7d0d5b7351d2b458c715d47577fe1412c"),
+        ];
+        let pnpm12 = [
+            ("pnpm-win32-x64.zip", "a69c7aad32dd39eef8f1dbb0cc06d81d12e58cd77ba9aae8f2f45ebd8895bd7d"),
+            ("pnpm-linux-x64.tar.gz", "1b27412c9d86763b5722a6e563c34f894e9ddcfa8f613d8778a476633b4e4402"),
+            ("pnpm-linux-x64-musl.tar.gz", "69a290bc5f10574bac61086b969c902f73d979c6a1d81070600ba95408cabbe8"),
+            ("pnpm-linux-arm64.tar.gz", "321767eb7939c3d09577fed77d1c0c1b0802b690000f301382ea0b9297e01c2e"),
+            ("pnpm-darwin-x64.tar.gz", "8d224eb669a321628a167a4dc0dcacbf25d3aea446b67683f8340aa7858e8805"),
+            ("pnpm-darwin-arm64.tar.gz", "3b71a8a0cf3f1bdb8d65c2d06bf54575201ee4a62b7ec568e874af5c31022760"),
+        ];
+        // 11.x has no Intel Mac build.
+        let pnpm11 = [
+            ("pnpm-win32-x64.zip", "28abb473cc61e792fc1491c3211d42cba077e066ece41cb1ce49dff2022aecdf"),
+            ("pnpm-linux-x64.tar.gz", "e12858b72d12a92aa1a221dc5e698bcace14cbad6e04853e8e561fc382f1ad7e"),
+            ("pnpm-linux-arm64.tar.gz", "2412eb5738ebde48330a2bd063822052cf75d039619c330e64561156aa72fe2e"),
+            ("pnpm-darwin-arm64.tar.gz", "f324470804cc78c5ca1d75befdd7167845df1fa6832e7d4fbaaf6296882f218e"),
+        ];
+        let pnpm10 = [("pnpm-win-x64.exe", "e0af8d34dd5319f7e9a6c9838779e7e85caf9cfdedf99a7a4106aa1fdcf16d5c"), ("pnpm-linux-x64", "3ec79240658f0ee4e8977f21ee2c598c7a8b8d06b86dc564f2ec6cb099fd8ac2")];
+        let list = |assets: &[(&str, &str)]| assets.iter().map(|(n, d)| asset(n, d)).collect::<Vec<_>>().join(",");
+        let release = |tag: &str, pre: bool, assets: &[(&str, &str)]| format!(r#"{{"tag_name":"{tag}","prerelease":{pre},"assets":[{}]}}"#, list(assets));
+        let uv = format!("[{}]", release("0.13.12", false, &uv_assets));
+        let pnpm = format!(
+            "[{},{},{},{}]",
+            release("v12.26.0", false, &pnpm12),
+            release("pnpr@0.1.0-alpha.22", true, &[("pnpr-win32-x64.zip", "11")]),
+            release("v11.29.0", false, &pnpm11),
+            release("v10.34.9", false, &pnpm10)
+        );
+        let digest = |assets: &[(&str, &str)], file: &str| assets.iter().find(|(n, _)| *n == file).map(|(_, d)| d.to_string());
+        let machine = (std::env::consts::OS, std::env::consts::ARCH);
+        let (uv_file, pnpm_file) = match machine {
+            ("windows", "x86_64") => ("uv-x86_64-pc-windows-msvc.zip", "pnpm-win32-x64.zip"),
+            ("linux", "x86_64") => ("uv-x86_64-unknown-linux-gnu.tar.gz", "pnpm-linux-x64.tar.gz"),
+            ("linux", "aarch64") => ("uv-aarch64-unknown-linux-gnu.tar.gz", "pnpm-linux-arm64.tar.gz"),
+            ("macos", "x86_64") => ("uv-x86_64-apple-darwin.tar.gz", "pnpm-darwin-x64.tar.gz"),
+            ("macos", "aarch64") => ("uv-aarch64-apple-darwin.tar.gz", "pnpm-darwin-arm64.tar.gz"),
+            _ => return,
+        };
+        let got = github_releases(&uv, Kind::Uv);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!((got[0].version.as_str(), got[0].file.as_str(), got[0].url.clone()), ("0.13.12", uv_file, format!("https://dl/{uv_file}")));
+        assert_eq!(got[0].sha256, digest(&uv_assets, uv_file));
+        let got = github_releases(&pnpm, Kind::Pnpm);
+        let versions: Vec<&str> = got.iter().map(|r| r.version.as_str()).collect();
+        assert_eq!(versions, if machine == ("macos", "x86_64") { vec!["12.26.0"] } else { vec!["12.26.0", "11.29.0"] });
+        assert_eq!((got[0].file.as_str(), got[0].sha256.clone()), (pnpm_file, digest(&pnpm12, pnpm_file)));
+        if let Some(old) = got.get(1) {
+            assert_eq!(old.sha256, digest(&pnpm11, pnpm_file));
+        }
     }
 
     #[test]

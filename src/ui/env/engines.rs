@@ -73,6 +73,8 @@ pub enum Index {
     Temurin { os: &'static str, arch: &'static str },
     /// `https://static.rust-lang.org/manifests.txt`: rustup toolchains (channels and releases).
     Rust,
+    /// `https://ziglang.org/download/index.json`: tarball and sha256 of `target` per release.
+    Zig { target: &'static str },
 }
 
 /// One (os, arch) build of an engine. `url` placeholders: `{v}` version, `{mm}` major.minor,
@@ -229,8 +231,8 @@ pub struct Engine {
     /// Shown in the catalogue row when the engine cannot be run as a service yet.
     pub note: &'static str,
     /// Environment variables that point into the active install dir: (name, path inside
-    /// it, empty = the dir itself, `{root}/x` = shared under the env root). Shims and the
-    /// glint Terminal set them.
+    /// it, empty = the dir itself, `{root}/x` = shared under the env root, `=x` = the value x).
+    /// Shims and the glint Terminal set them.
     pub env: &'static [(&'static str, &'static str)],
 }
 
@@ -927,6 +929,45 @@ pub static ENGINES: &[Engine] = &[
         ],
         ..tool(Kind::Hurl, "hurl", "Hurl", "HTTP requests from .hurl files (API Client page)", Group::Tool)
     },
+    // Before Node: an installed standalone pnpm owns the `pnpm` shim over corepack's.
+    Engine {
+        series_parts: 1,
+        exe: "pnpm",
+        files: &[("pnpm-", ".zip")],
+        shims: &[shim("pnpm", "pnpm"), Shim { name: "pnpx", path: "pnpm", via: None, args: &["dlx"] }],
+        // Global packages and the content-addressable store (`$PNPM_HOME/store`).
+        env: &[("PNPM_HOME", "{root}/data/pnpm")],
+        sources: &[
+            src("windows", "x86_64", Index::Github { repo: "pnpm/pnpm", tag: "v{v}" }, "https://github.com/pnpm/pnpm/releases/download/v{v}/pnpm-win32-x64.zip", &[pin("12.26.0", "https://github.com/pnpm/pnpm/releases/download/v12.26.0/pnpm-win32-x64.zip", Some("a69c7aad32dd39eef8f1dbb0cc06d81d12e58cd77ba9aae8f2f45ebd8895bd7d"))]),
+            src("linux", "x86_64", Index::Github { repo: "pnpm/pnpm", tag: "v{v}" }, "https://github.com/pnpm/pnpm/releases/download/v{v}/pnpm-linux-x64.tar.gz", &[pin("12.26.0", "https://github.com/pnpm/pnpm/releases/download/v12.26.0/pnpm-linux-x64.tar.gz", Some("1b27412c9d86763b5722a6e563c34f894e9ddcfa8f613d8778a476633b4e4402"))]),
+            src("linux", "aarch64", Index::Github { repo: "pnpm/pnpm", tag: "v{v}" }, "https://github.com/pnpm/pnpm/releases/download/v{v}/pnpm-linux-arm64.tar.gz", &[pin("12.26.0", "https://github.com/pnpm/pnpm/releases/download/v12.26.0/pnpm-linux-arm64.tar.gz", Some("321767eb7939c3d09577fed77d1c0c1b0802b690000f301382ea0b9297e01c2e"))]),
+            src("macos", "x86_64", Index::Github { repo: "pnpm/pnpm", tag: "v{v}" }, "https://github.com/pnpm/pnpm/releases/download/v{v}/pnpm-darwin-x64.tar.gz", &[pin("12.26.0", "https://github.com/pnpm/pnpm/releases/download/v12.26.0/pnpm-darwin-x64.tar.gz", Some("8d224eb669a321628a167a4dc0dcacbf25d3aea446b67683f8340aa7858e8805"))]),
+            src("macos", "aarch64", Index::Github { repo: "pnpm/pnpm", tag: "v{v}" }, "https://github.com/pnpm/pnpm/releases/download/v{v}/pnpm-darwin-arm64.tar.gz", &[pin("12.26.0", "https://github.com/pnpm/pnpm/releases/download/v12.26.0/pnpm-darwin-arm64.tar.gz", Some("3b71a8a0cf3f1bdb8d65c2d06bf54575201ee4a62b7ec568e874af5c31022760"))]),
+        ],
+        ..tool(Kind::Pnpm, "pnpm", "pnpm", "Node package manager, standalone (11.x and later); package scripts still need Node.js", Group::Tool)
+    },
+    Engine {
+        exe: "uv",
+        files: &[("uv-", ".zip")],
+        shims: &[shim("uv", "uv"), shim("uvx", "uvx")],
+        // uv's Pythons, cache, tools and their launchers stay in glint's data, out of the registry.
+        env: &[
+            ("UV_CACHE_DIR", "{root}/data/uv/cache"),
+            ("UV_PYTHON_INSTALL_DIR", "{root}/data/uv/python"),
+            ("UV_PYTHON_BIN_DIR", "{root}/data/uv/bin"),
+            ("UV_TOOL_DIR", "{root}/data/uv/tools"),
+            ("UV_TOOL_BIN_DIR", "{root}/data/uv/bin"),
+            ("UV_PYTHON_INSTALL_REGISTRY", "=0"),
+        ],
+        sources: &[
+            src("windows", "x86_64", Index::Github { repo: "astral-sh/uv", tag: "{v}" }, "https://github.com/astral-sh/uv/releases/download/{v}/uv-x86_64-pc-windows-msvc.zip", &[pin("0.13.12", "https://github.com/astral-sh/uv/releases/download/0.13.12/uv-x86_64-pc-windows-msvc.zip", Some("12c4aa5774d2924cbc8b9b7a6b351951f9dfc5d7f11995742ed558434114bd1d"))]),
+            src("linux", "x86_64", Index::Github { repo: "astral-sh/uv", tag: "{v}" }, "https://github.com/astral-sh/uv/releases/download/{v}/uv-x86_64-unknown-linux-gnu.tar.gz", &[pin("0.13.12", "https://github.com/astral-sh/uv/releases/download/0.13.12/uv-x86_64-unknown-linux-gnu.tar.gz", Some("0bc2e0afabc7791518b20545e54bc5dec8c401b4063ce4b5060133a73210f8ee"))]),
+            src("linux", "aarch64", Index::Github { repo: "astral-sh/uv", tag: "{v}" }, "https://github.com/astral-sh/uv/releases/download/{v}/uv-aarch64-unknown-linux-gnu.tar.gz", &[pin("0.13.12", "https://github.com/astral-sh/uv/releases/download/0.13.12/uv-aarch64-unknown-linux-gnu.tar.gz", Some("33566e9a9736a658745e843cae59e9d749c46b370ec1a96394a1bbae4cfc64bc"))]),
+            src("macos", "x86_64", Index::Github { repo: "astral-sh/uv", tag: "{v}" }, "https://github.com/astral-sh/uv/releases/download/{v}/uv-x86_64-apple-darwin.tar.gz", &[pin("0.13.12", "https://github.com/astral-sh/uv/releases/download/0.13.12/uv-x86_64-apple-darwin.tar.gz", Some("ed4e96c5b2c69dc1d3f0866ad5e3b659eeb6bd3e0f2dcf60b7c7d8fa39e77e72"))]),
+            src("macos", "aarch64", Index::Github { repo: "astral-sh/uv", tag: "{v}" }, "https://github.com/astral-sh/uv/releases/download/{v}/uv-aarch64-apple-darwin.tar.gz", &[pin("0.13.12", "https://github.com/astral-sh/uv/releases/download/0.13.12/uv-aarch64-apple-darwin.tar.gz", Some("d905e1a64548255c3ed1235fc933e5f7d0d5b7351d2b458c715d47577fe1412c"))]),
+        ],
+        ..tool(Kind::Uv, "uv", "uv", "Python packages, projects and Python versions (Astral); its Pythons and cache stay in glint's data", Group::Tool)
+    },
     Engine {
         exe: "nginx",
         files: &[("nginx-", ".zip")],
@@ -1222,6 +1263,21 @@ pub static ENGINES: &[Engine] = &[
         ..tool(Kind::Go, "go", "Go", "Go toolchain", Group::Runtime)
     },
     Engine {
+        exe: "zig",
+        files: &[("zig-", ".zip")],
+        shims: &[shim("zig", "zig")],
+        env: &[("ZIG_GLOBAL_CACHE_DIR", "{root}/data/zig")],
+        // URLs and sha256 come from the index; the pattern (names since 0.14.1) serves typed versions.
+        sources: &[
+            src("windows", "x86_64", Index::Zig { target: "x86_64-windows" }, "https://ziglang.org/download/{v}/zig-x86_64-windows-{v}.zip", &[pin("0.17.1", "https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip", Some("b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e"))]),
+            src("linux", "x86_64", Index::Zig { target: "x86_64-linux" }, "https://ziglang.org/download/{v}/zig-x86_64-linux-{v}.tar.xz", &[pin("0.17.1", "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz", Some("3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"))]),
+            src("linux", "aarch64", Index::Zig { target: "aarch64-linux" }, "https://ziglang.org/download/{v}/zig-aarch64-linux-{v}.tar.xz", &[pin("0.17.1", "https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz", Some("a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795"))]),
+            src("macos", "x86_64", Index::Zig { target: "x86_64-macos" }, "https://ziglang.org/download/{v}/zig-x86_64-macos-{v}.tar.xz", &[pin("0.17.1", "https://ziglang.org/download/0.17.1/zig-x86_64-macos-0.17.1.tar.xz", Some("9af07b20319fbd0c92ee46ad23e81d6a782b1aaea2cfb8dcbff35f1d2c7ddbb7"))]),
+            src("macos", "aarch64", Index::Zig { target: "aarch64-macos" }, "https://ziglang.org/download/{v}/zig-aarch64-macos-{v}.tar.xz", &[pin("0.17.1", "https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz", Some("75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"))]),
+        ],
+        ..tool(Kind::Zig, "zig", "Zig", "Zig compiler; zig cc builds C and C++ too", Group::Runtime)
+    },
+    Engine {
         single: "cloudflared.exe",
         exe: "cloudflared",
         shims: &[shim("cloudflared", "cloudflared")],
@@ -1501,8 +1557,15 @@ mod tests {
         defaults.sort_unstable();
         defaults.dedup();
         assert_eq!(defaults.len(), n, "default ports do not collide");
-        // `dart` is declared twice on purpose: the standalone SDK (first in the table) owns it.
-        let mut names: Vec<&str> = ENGINES.iter().filter(|e| e.kind != Kind::Flutter).flat_map(|e| e.shims.iter().map(|s| s.name)).collect();
+        // `dart` and `pnpm` are declared twice on purpose: the standalone one (first in the
+        // table) owns it over Flutter's and corepack's.
+        let mut names: Vec<&str> = ENGINES
+            .iter()
+            .filter(|e| e.kind != Kind::Flutter)
+            .flat_map(|e| e.shims.iter().filter(move |s| !(e.kind == Kind::Node && s.name == "pnpm")).map(|s| s.name))
+            .collect();
+        let first = |name: &str| ENGINES.iter().position(|e| e.shims.iter().any(|s| s.name == name));
+        assert_eq!(first("pnpm"), ENGINES.iter().position(|e| e.kind == Kind::Pnpm));
         let n = names.len();
         names.sort_unstable();
         names.dedup();
@@ -1620,5 +1683,39 @@ mod tests {
         assert!(exe.ends_with("npm.cmd"));
         let exe = resolve(Path::new("D:/g/apps/mysql-8.4.3"), "bin/mysql");
         assert_eq!(exe.extension().and_then(|e| e.to_str()).unwrap_or(""), std::env::consts::EXE_SUFFIX.trim_start_matches('.'));
+    }
+
+    /// Zig, uv and pnpm: the upstream asset for every (os, arch), a pinned sha256, and env that
+    /// keeps their caches, Pythons and stores under the env root.
+    #[test]
+    fn zig_uv_pnpm_rows() {
+        let table: [(Kind, [&str; 5]); 3] = [
+            (Kind::Zig, ["zig-x86_64-windows-{v}.zip", "zig-x86_64-linux-{v}.tar.xz", "zig-aarch64-linux-{v}.tar.xz", "zig-x86_64-macos-{v}.tar.xz", "zig-aarch64-macos-{v}.tar.xz"]),
+            (Kind::Uv, ["uv-x86_64-pc-windows-msvc.zip", "uv-x86_64-unknown-linux-gnu.tar.gz", "uv-aarch64-unknown-linux-gnu.tar.gz", "uv-x86_64-apple-darwin.tar.gz", "uv-aarch64-apple-darwin.tar.gz"]),
+            (Kind::Pnpm, ["pnpm-win32-x64.zip", "pnpm-linux-x64.tar.gz", "pnpm-linux-arm64.tar.gz", "pnpm-darwin-x64.tar.gz", "pnpm-darwin-arm64.tar.gz"]),
+        ];
+        let machines = [("windows", "x86_64"), ("linux", "x86_64"), ("linux", "aarch64"), ("macos", "x86_64"), ("macos", "aarch64")];
+        for (kind, assets) in table {
+            let engine = get(kind);
+            for ((os, arch), asset) in machines.iter().zip(assets) {
+                let source = engine.source_for(os, arch).unwrap_or_else(|| panic!("{kind:?} {os} {arch}"));
+                assert!(source.url.ends_with(asset), "{kind:?} {os} {arch}: {}", source.url);
+                let pin = &source.pins[0];
+                assert!(pin.url.ends_with(&asset.replace("{v}", pin.version)) && pin.url.contains(pin.version), "{kind:?} {os} {arch}: {}", pin.url);
+                assert_eq!(pin.sha256.map(str::len), Some(64), "{kind:?} {os} {arch}");
+            }
+            assert!(engine.source_for("windows", "aarch64").is_none());
+        }
+        assert_eq!((get(Kind::Zig).group, get(Kind::Uv).group, get(Kind::Pnpm).group), (Group::Runtime, Group::Tool, Group::Tool));
+        let root = Path::new("D:/g");
+        let dir = root.join("apps").join("uv-0.13.12");
+        let env = super::super::shims::env_of(Kind::Uv, &dir);
+        let value = |name: &str| env.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()).unwrap();
+        assert!(["UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "UV_PYTHON_BIN_DIR", "UV_TOOL_DIR", "UV_TOOL_BIN_DIR"].iter().all(|n| value(n).starts_with(root.join("data").join("uv"))), "{env:?}");
+        assert_eq!(value("UV_PYTHON_INSTALL_REGISTRY"), PathBuf::from("0"));
+        let pnpm = super::super::shims::env_of(Kind::Pnpm, &root.join("apps").join("pnpm-12.26.0"));
+        assert_eq!(pnpm, [("PNPM_HOME", root.join("data").join("pnpm"))]);
+        let pnpx = get(Kind::Pnpm).shims.iter().find(|s| s.name == "pnpx").unwrap();
+        assert_eq!((pnpx.path, pnpx.args), ("pnpm", &["dlx"][..]));
     }
 }

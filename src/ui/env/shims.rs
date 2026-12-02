@@ -28,6 +28,7 @@ pub fn env_of(kind: Kind, dir: &Path) -> Vec<(&'static str, PathBuf)> {
             // `{root}/x` is shared by every version: install dirs are always `<root>/apps/<dir>`.
             let path = match rel.strip_prefix("{root}/") {
                 Some(shared) => dir.ancestors().nth(2).unwrap_or(dir).join(shared.replace('/', std::path::MAIN_SEPARATOR_STR)),
+                None if rel.starts_with('=') => PathBuf::from(&rel[1..]),
                 None if rel.is_empty() => dir.to_path_buf(),
                 None => dir.join(rel),
             };
