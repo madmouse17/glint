@@ -9,6 +9,7 @@ mod projects;
 mod services;
 mod theme;
 mod update;
+mod usage;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -132,6 +133,7 @@ struct App {
     dbx_slot: Option<egui::Rect>,
     backdrop: backdrop::Backdrop,
     updater: update::Updater,
+    meter: usage::Meter,
 }
 
 /// `_start` (`--ui <dir>`) is still accepted; nothing in the GUI uses it since the Files page went away.
@@ -191,6 +193,7 @@ impl App {
             dbx_slot: None,
             backdrop: backdrop::Backdrop::default(),
             updater,
+            meter: usage::Meter::default(),
         }
     }
 
@@ -816,6 +819,11 @@ impl App {
             stat_card(ui, width, Icon::Server, "Services", &format!("{up} / {managed}"), "listening locally", &p);
             stat_card(ui, width, Icon::Database, "DBX", dbx, "database desktop app", &p);
         });
+        self.meter.poll(ui.ctx(), self.env.service_pids());
+        if !self.meter.rows.is_empty() {
+            ui.add_space(12.0);
+            usage_card(ui, &self.meter.rows, &p);
+        }
         ui.add_space(8.0);
         let mut open_url: Option<String> = None;
         card(ui, &p, |ui| {
@@ -1580,6 +1588,36 @@ fn quick_row(ui: &mut Ui, label: &str, path: &Path, icon: Icon, p: &Palette) -> 
         1.2,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// One chip per running service: name, CPU % of the machine, memory of its process tree.
+fn usage_card(ui: &mut Ui, rows: &[usage::Usage], p: &Palette) {
+    let cpu: f32 = rows.iter().filter_map(|r| r.cpu).sum();
+    let rss: u64 = rows.iter().map(|r| r.rss).sum();
+    let pct = |c: Option<f32>| c.map_or(String::from("…"), |c| format!("{c:.1}%"));
+    card(ui, p, |ui| {
+        ui.set_width(ui.available_width());
+        card_title(ui, "Resources", &format!("glint stack: {} CPU, {}", pct(Some(cpu)), usage::bytes(rss)), p);
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            for row in rows {
+                Frame::new()
+                    .fill(p.hover)
+                    .stroke(Stroke::new(2.0, p.ink))
+                    .corner_radius(10)
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&row.name).color(p.text).font(theme::bold(12.0)));
+                            ui.label(RichText::new(format!("{} · {}", pct(row.cpu), usage::bytes(row.rss))).color(p.muted).size(11.0));
+                        });
+                    });
+            }
+        })
+        .response
+        .on_hover_text("CPU is a share of the whole machine; memory counts each service with its child processes.");
+    });
 }
 
 fn kv(ui: &mut Ui, label: &str, value: &str, p: &Palette) {

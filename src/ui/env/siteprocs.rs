@@ -173,7 +173,6 @@ impl SiteProcs {
         self.running.contains_key(key)
     }
 
-    #[cfg(test)]
     pub fn pid(&self, key: &str) -> Option<u32> {
         self.running.get(key).map(|l| l.pid)
     }

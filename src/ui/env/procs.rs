@@ -290,6 +290,17 @@ impl Supervisor {
     }
 }
 
+impl super::EnvState {
+    /// (key, root pid) of every supervised service and site process (Dashboard usage meter).
+    pub fn service_pids(&self) -> Vec<(String, u32)> {
+        let mut out: Vec<(String, u32)> = self.sup.running.iter().map(|(k, e)| (k.clone(), e.pid)).collect();
+        out.sort();
+        let sites = &self.site_procs;
+        out.extend(sites.defs.iter().filter_map(|d| Some((d.host.clone(), sites.pid(&d.key())?))));
+        out
+    }
+}
+
 impl Drop for Supervisor {
     fn drop(&mut self) {
         let keys: Vec<String> = self.running.keys().cloned().collect();
