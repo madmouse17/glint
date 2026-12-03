@@ -131,6 +131,8 @@ managed block of the hosts file (changing it asks for admin rights).
 - Mail per site through Mailpit, a Laravel Octane helper, and sharing a site through a
   cloudflared quick tunnel.
 - The **Logs** page reads the Laravel and CodeIgniter logs of every site plus glint's own.
+- The **Mail** page shows the Mailpit inbox: search, read (text, HTML source, headers, raw),
+  save attachments, mark read and delete. HTML mail opens rendered in Mailpit's web UI.
 
 ### Databases
 

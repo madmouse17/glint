@@ -2,6 +2,22 @@
 
 All notable changes to glint. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.10.0 - 2026-12-03
+
+### Added
+- **Mail page**: the Mailpit inbox inside glint. A list with sender,
+  subject, snippet, time, unread and attachment markers, Mailpit search
+  and load more; a message with its headers, text, HTML source, all
+  headers and raw source, attachments to save, Open in Mailpit and Delete.
+  Mark all read and Delete all in the toolbar. New mail shows up within a
+  few seconds while the page is open. HTML mail is shown as source; Open
+  in Mailpit shows it rendered.
+- Mailpit installs on Linux (x64, arm64) and macOS (Apple Silicon, Intel).
+
+### Changed
+- Releases build both macOS zips on one runner, so a release waits for
+  one macOS machine instead of two.
+
 ## 0.9.0 - 2026-12-02
 
 ### Added
