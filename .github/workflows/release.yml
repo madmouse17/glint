@@ -21,19 +21,22 @@ env:
 
 jobs:
   build:
-    name: ${{ matrix.asset }}
+    name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: true
       matrix:
+        # builds: space-separated `<rust target>=<asset>` pairs built on that runner.
         include:
-          - { asset: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc, bin: glint.exe, run: true }
+          - { name: windows-x64, os: windows-latest, builds: x86_64-pc-windows-msvc=windows-x64 }
           # 22.04 for an older glibc (2.35), so the binary also runs on older distros.
-          - { asset: linux-x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, bin: glint, run: true }
-          - { asset: linux-arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, bin: glint, run: true }
-          - { asset: macos-arm64, os: macos-latest, target: aarch64-apple-darwin, bin: glint, run: true }
-          # Cross-built on Apple Silicon: Xcode links both architectures, no Intel runner needed.
-          - { asset: macos-x64, os: macos-latest, target: x86_64-apple-darwin, bin: glint, run: false }
+          - { name: linux-x64, os: ubuntu-22.04, builds: x86_64-unknown-linux-gnu=linux-x64 }
+          - { name: linux-arm64, os: ubuntu-22.04-arm, builds: aarch64-unknown-linux-gnu=linux-arm64 }
+          # Both macOS zips on one Apple Silicon runner (Intel is cross-built): macOS runners
+          # are often scarce, and one job per release halves the wait for one.
+          - { name: macos, os: macos-latest, builds: aarch64-apple-darwin=macos-arm64 x86_64-apple-darwin=macos-x64 }
+    env:
+      BUILDS: ${{ matrix.builds }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,25 +69,35 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
-          rustup toolchain install stable --profile minimal --no-self-update --target ${{ matrix.target }}
+          rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
+          for pair in $BUILDS; do rustup target add "${pair%%=*}"; done
           rustc --version
 
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
-
-      - name: Smoke test
-        if: matrix.run
         shell: bash
-        run: ./target/${{ matrix.target }}/release/${{ matrix.bin }} --help
+        run: for pair in $BUILDS; do cargo build --release --locked --target "${pair%%=*}"; done
+
+      # Only what this runner can run: a cross-built binary is not started.
+      - name: Smoke test
+        shell: bash
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          for pair in $BUILDS; do
+            target="${pair%%=*}"
+            if [ "$target" = "$host" ]; then
+              ./target/$target/release/glint --help
+            fi
+          done
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $name = "glint-$env:VERSION-${{ matrix.asset }}.zip"
+          $target, $asset = $env:BUILDS.Split('=')
+          $name = "glint-$env:VERSION-$asset.zip"
           New-Item -ItemType Directory -Force stage, dist | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/glint.exe stage/glint.exe
+          Copy-Item target/$target/release/glint.exe stage/glint.exe
           Copy-Item assets/fonts/OFL.txt stage/OFL-Nunito.txt
           Copy-Item CHANGELOG.md stage/CHANGELOG.md
           Copy-Item LICENSE stage/LICENSE.txt
@@ -98,26 +111,30 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          name="glint-$VERSION-${{ matrix.asset }}.zip"
-          mkdir -p stage dist
-          cp target/${{ matrix.target }}/release/glint stage/glint
-          chmod 755 stage/glint
-          cp assets/fonts/OFL.txt stage/OFL-Nunito.txt
-          cp CHANGELOG.md stage/CHANGELOG.md
-          cp LICENSE stage/LICENSE.txt
-          (cd stage && zip -X -q "../dist/$name" glint OFL-Nunito.txt CHANGELOG.md LICENSE.txt)
-          zipinfo "dist/$name"
-          zipinfo "dist/$name" glint | grep -q '^-rwxr-xr-x' || { echo "::error::glint lost its executable bit"; exit 1; }
-          if command -v sha256sum >/dev/null; then
-            (cd dist && sha256sum -b "$name" > "$name.sha256")
-          else
-            (cd dist && shasum -a 256 -b "$name" > "$name.sha256")
-          fi
-          cat "dist/$name.sha256"
+          mkdir -p dist
+          for pair in $BUILDS; do
+            target="${pair%%=*}"
+            name="glint-$VERSION-${pair#*=}.zip"
+            rm -rf stage && mkdir stage
+            cp "target/$target/release/glint" stage/glint
+            chmod 755 stage/glint
+            cp assets/fonts/OFL.txt stage/OFL-Nunito.txt
+            cp CHANGELOG.md stage/CHANGELOG.md
+            cp LICENSE stage/LICENSE.txt
+            (cd stage && zip -X -q "../dist/$name" glint OFL-Nunito.txt CHANGELOG.md LICENSE.txt)
+            zipinfo "dist/$name"
+            zipinfo "dist/$name" glint | grep -q '^-rwxr-xr-x' || { echo "::error::glint lost its executable bit"; exit 1; }
+            if command -v sha256sum >/dev/null; then
+              (cd dist && sha256sum -b "$name" > "$name.sha256")
+            else
+              (cd dist && shasum -a 256 -b "$name" > "$name.sha256")
+            fi
+            cat "dist/$name.sha256"
+          done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: asset-${{ matrix.asset }}
+          name: asset-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
           retention-days: 7
