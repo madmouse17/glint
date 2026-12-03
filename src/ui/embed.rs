@@ -627,9 +627,9 @@ mod sys {
 
     #[repr(C)]
     #[derive(Default, PartialEq, Eq)]
-    struct Rect {
-        l: i32,
-        t: i32,
+    pub(super) struct Rect {
+        pub(super) l: i32,
+        pub(super) t: i32,
         r: i32,
         b: i32,
     }
@@ -689,6 +689,7 @@ mod sys {
         fn GetForegroundWindow() -> isize;
         fn GetClientRect(h: isize, r: *mut Rect) -> i32;
         fn SetWindowRgn(h: isize, rgn: isize, redraw: i32) -> i32;
+        fn GetDpiForWindow(h: isize) -> u32;
         fn MonitorFromRect(r: *const Rect, flags: u32) -> isize;
         fn RegisterClassW(class: *const WndClass) -> u16;
         fn CreateWindowExW(ex: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: isize, menu: isize, instance: isize, param: *mut core::ffi::c_void) -> isize;
@@ -860,7 +861,7 @@ mod sys {
     }
 
     /// DBX's client rect and window rect, both in `host` client coordinates.
-    fn rects(host: Win, win: Win) -> (Rect, Rect) {
+    pub(super) fn rects(host: Win, win: Win) -> (Rect, Rect) {
         let (mut client, mut outer) = (Rect::default(), Rect::default());
         unsafe {
             GetClientRect(win, &mut client);
@@ -887,6 +888,13 @@ mod sys {
         unsafe {
             SetWindowPos(win, 0, x - l, y - t, w + l + r, h + t + b, SWP_NOZORDER | SWP_NOACTIVATE);
             let region = CreateRectRgn(l, t, l + w, t + h);
+            // DBX draws its own minimize/maximize/close (three 46 x 40 px buttons, flush with its
+            // top-right corner); inside glint they only fight the page, so they are cut off.
+            let scale = GetDpiForWindow(win).max(96) as f32 / 96.0;
+            let (cw, ch) = ((138.0 * scale).round() as i32, (40.0 * scale).round() as i32);
+            let controls = CreateRectRgn(l + w - cw, t, l + w, t + ch);
+            CombineRgn(region, region, controls, 4 /* RGN_DIFF */);
+            DeleteObject(controls);
             for &[hx, hy, hw, hh] in holes {
                 let (hx, hy) = (hx - x + l, hy - y + t);
                 let hole = CreateRectRgn(hx, hy, hx + hw, hy + hh);
@@ -1559,6 +1567,52 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DBX's own minimize/maximize/close (top right) are cut out of its region; the rest of its
+    /// window, including the toolbar left of them and everything below, stays. Two hidden
+    /// windows stand in for glint and DBX; nothing is shown.
+    #[cfg(windows)]
+    #[test]
+    fn dbx_window_controls_are_cut_off() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: isize, menu: isize, inst: isize, param: *mut core::ffi::c_void) -> isize;
+            fn DestroyWindow(h: isize) -> i32;
+            fn GetWindowRgn(h: isize, rgn: isize) -> i32;
+            fn GetDpiForWindow(h: isize) -> u32;
+        }
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn CreateRectRgn(l: i32, t: i32, r: i32, b: i32) -> isize;
+            fn PtInRegion(rgn: isize, x: i32, y: i32) -> i32;
+            fn DeleteObject(o: isize) -> i32;
+        }
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let make = || unsafe { CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0x00CF_0000, 0, 0, 900, 700, 0, 0, 0, std::ptr::null_mut()) };
+        let (host, dbx) = (make(), make());
+        assert!(host != 0 && dbx != 0);
+        assert!(sys::attach(host, dbx).is_some());
+        let (w, h) = (800, 600);
+        sys::place(host, dbx, [0, 0, w, h], &[]);
+        let scale = unsafe { GetDpiForWindow(dbx) }.max(96) as f32 / 96.0;
+        let (cw, ch) = ((138.0 * scale).round() as i32, (40.0 * scale).round() as i32);
+        let (c, o) = sys::rects(host, dbx);
+        let (l, t) = (c.l - o.l, c.t - o.t);
+        let inside = unsafe {
+            let rgn = CreateRectRgn(0, 0, 0, 0);
+            assert!(GetWindowRgn(dbx, rgn) != 0, "a region is set");
+            let at = |x: i32, y: i32| PtInRegion(rgn, l + x, t + y) != 0;
+            let r = [at(w - 5, 5), at(w - cw + 2, ch - 2), at(w - cw - 3, 5), at(w - 5, ch + 3), at(w / 2, h / 2), at(5, 5)];
+            DeleteObject(rgn);
+            r
+        };
+        unsafe {
+            DestroyWindow(dbx);
+            DestroyWindow(host);
+        }
+        println!("scale {scale}: controls {cw} x {ch}; [close, min corner, left of them, below, middle, top left] = {inside:?}");
+        assert_eq!(inside, [false, false, true, true, true, true]);
+    }
 
     #[test]
     fn record_round_trips() {

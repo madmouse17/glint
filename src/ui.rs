@@ -607,6 +607,10 @@ impl App {
                         }
                         ui.add_space(8.0);
                         status_pill(ui, &p);
+                        if self.page == Page::Database && dbx_gui_path(&self.settings.dbx_path, &self.env).is_some() {
+                            ui.add_space(14.0);
+                            self.dbx_controls(ui);
+                        }
                     });
                 });
             });
@@ -616,10 +620,13 @@ impl App {
     fn body(&mut self, ui: &mut Ui) {
         let p = self.palette;
         if self.page == Page::Database {
-            // No scroll area: the page is one fixed rect that DBX's window fills.
+            // No scroll area or margins: DBX's window fills the whole page; its controls are in
+            // the top bar.
+            let dbx = dbx_gui_path(&self.settings.dbx_path, &self.env).is_some();
+            let m = if dbx { 0 } else { 22 };
             Frame::new()
                 .fill(p.bg)
-                .inner_margin(Margin { left: 22, right: 22, top: 14, bottom: 18 })
+                .inner_margin(Margin { left: m, right: m, top: if dbx { 0 } else { 14 }, bottom: if dbx { 0 } else { 18 } })
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     self.database(ui);
@@ -1187,67 +1194,75 @@ impl App {
         });
     }
 
-    /// A slim toolbar over the rect that DBX's window fills (or a note where it cannot).
+    /// DBX's state and buttons, in the top bar (right to left) while the Database page is up.
+    fn dbx_controls(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        let state = self.dbx.state(self.settings.dbx_embed);
+        self.dbx_buttons(ui, state);
+        ui.add_space(6.0);
+        let (text, fill) = match state {
+            embed::State::Idle => ("Not running", p.idle_fill),
+            embed::State::Starting => ("Starting", p.warning_fill),
+            embed::State::Embedded => ("Embedded", p.success_fill),
+            embed::State::OwnWindow => ("Own window", p.accent),
+            embed::State::Orphaned => ("No window", p.danger_fill),
+        };
+        badge(ui, text, fill, &p);
+    }
+
+    fn dbx_buttons(&mut self, ui: &mut Ui, state: embed::State) {
+        let p = self.palette;
+        let embed = self.settings.dbx_embed;
+        let unsupported = embed::unsupported();
+        if state == embed::State::Orphaned {
+            if self.dbx.orphan().is_some_and(|(_, ours)| ours)
+                && primary_button(ui, "Restart DBX", Icon::Refresh, &p)
+                    .on_hover_text("Stop the DBX left without a window and start it again")
+                    .clicked()
+            {
+                match self.dbx.stop_orphan() {
+                    Ok(()) => self.open_dbx(ui.ctx()),
+                    Err(e) => self.notify(ui.ctx(), e),
+                }
+            }
+            return;
+        }
+        if state == embed::State::Idle {
+            if primary_button(ui, "Launch DBX", Icon::Database, &p).clicked() {
+                self.open_dbx(ui.ctx());
+            }
+            return;
+        }
+        if ghost_button(ui, "Close DBX", Icon::Close, &p).clicked() {
+            self.dbx.close();
+        }
+        if ghost_button(ui, "Relaunch", Icon::Refresh, &p).on_hover_text("Stop DBX and start it again").clicked() {
+            self.dbx.kill();
+            self.open_dbx(ui.ctx());
+        }
+        if embed && unsupported.is_none() {
+            if self.dbx.detached() {
+                if ghost_button(ui, "Reattach", Icon::Download, &p).on_hover_text("Show DBX inside this page").clicked() {
+                    self.dbx.set_detached(false);
+                }
+            } else if ghost_button(ui, "Open in own window", Icon::External, &p)
+                .on_hover_text("Detach DBX from glint")
+                .clicked()
+            {
+                self.dbx.set_detached(true);
+            }
+        }
+    }
+
+    /// The rect that DBX's window fills, or a note where it cannot.
     fn dbx_host(&mut self, ui: &mut Ui) {
         let p = self.palette;
         let embed = self.settings.dbx_embed;
         let state = self.dbx.state(embed);
         let unsupported = embed::unsupported();
-        ui.horizontal(|ui| {
-            let (text, fill) = match state {
-                embed::State::Idle => ("Not running", p.idle_fill),
-                embed::State::Starting => ("Starting", p.warning_fill),
-                embed::State::Embedded => ("Embedded", p.success_fill),
-                embed::State::OwnWindow => ("Own window", p.accent),
-                embed::State::Orphaned => ("No window", p.danger_fill),
-            };
-            ui.label(RichText::new("DBX").color(p.text).font(theme::bold(15.0)));
-            badge(ui, text, fill, &p);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if state == embed::State::Orphaned {
-                    if self.dbx.orphan().is_some_and(|(_, ours)| ours)
-                        && primary_button(ui, "Restart DBX", Icon::Refresh, &p)
-                            .on_hover_text("Stop the DBX left without a window and start it again")
-                            .clicked()
-                    {
-                        match self.dbx.stop_orphan() {
-                            Ok(()) => self.open_dbx(ui.ctx()),
-                            Err(e) => self.notify(ui.ctx(), e),
-                        }
-                    }
-                    return;
-                }
-                if state == embed::State::Idle {
-                    if primary_button(ui, "Launch DBX", Icon::Database, &p).clicked() {
-                        self.open_dbx(ui.ctx());
-                    }
-                    return;
-                }
-                if ghost_button(ui, "Close DBX", Icon::Close, &p).clicked() {
-                    self.dbx.close();
-                }
-                if ghost_button(ui, "Relaunch", Icon::Refresh, &p).on_hover_text("Stop DBX and start it again").clicked() {
-                    self.dbx.kill();
-                    self.open_dbx(ui.ctx());
-                }
-                if embed && unsupported.is_none() {
-                    if self.dbx.detached() {
-                        if ghost_button(ui, "Reattach", Icon::Download, &p).on_hover_text("Show DBX inside this page").clicked() {
-                            self.dbx.set_detached(false);
-                        }
-                    } else if ghost_button(ui, "Open in own window", Icon::External, &p)
-                        .on_hover_text("Detach DBX from glint")
-                        .clicked()
-                    {
-                        self.dbx.set_detached(true);
-                    }
-                }
-            });
-        });
-        ui.add_space(10.0);
         let rect = ui.available_rect_before_wrap();
         ui.allocate_rect(rect, Sense::hover());
-        ui.painter().rect_filled(rect, CornerRadius::same(10), p.card);
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, p.card);
         let note = match state {
             embed::State::Idle => self.dbx_error.clone().unwrap_or_else(|| String::from("DBX is not running")),
             embed::State::Starting => String::from("Starting DBX..."),
