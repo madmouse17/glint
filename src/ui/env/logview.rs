@@ -277,7 +277,7 @@ fn entry_keys(entries: &[Entry]) -> Vec<String> {
 
 /// Height left in the visible page below the cursor (the page itself scrolls).
 /// A square button with only an icon; `tip` says what it does.
-fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, p: &Palette) -> egui::Response {
+pub(super) fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, p: &Palette) -> egui::Response {
     let size = egui::vec2(30.0, 30.0);
     let (slot, response) = ui.allocate_exact_size(size + egui::Vec2::splat(theme::DEPTH), egui::Sense::click());
     let hovered = response.hovered();
@@ -286,7 +286,7 @@ fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, p: &Palette) -> egui::Respons
     response.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn rest_height(ui: &Ui) -> f32 {
+pub(super) fn rest_height(ui: &Ui) -> f32 {
     (ui.clip_rect().bottom() - ui.cursor().top() - 40.0).max(240.0)
 }
 

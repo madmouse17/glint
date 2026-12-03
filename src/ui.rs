@@ -40,12 +40,13 @@ enum Page {
     Environment,
     Sites,
     Logs,
+    Mail,
     Settings,
     Doctor,
 }
 
 impl Page {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Dashboard,
         Self::Database,
         Self::Terminal,
@@ -53,6 +54,7 @@ impl Page {
         Self::Environment,
         Self::Sites,
         Self::Logs,
+        Self::Mail,
         Self::Ai,
         Self::Api,
         Self::Settings,
@@ -70,6 +72,7 @@ impl Page {
             Self::Environment => "Environment",
             Self::Sites => "Sites",
             Self::Logs => "Logs",
+            Self::Mail => "Mail",
             Self::Settings => "Settings",
             Self::Doctor => "Doctor",
         }
@@ -86,6 +89,7 @@ impl Page {
             Self::Environment => "Download and run PHP, Apache and MySQL",
             Self::Sites => "Local *.test sites and their PHP versions",
             Self::Logs => "Laravel and CodeIgniter logs of every site, plus glint's own",
+            Self::Mail => "Mailpit's inbox: the mail your sites send",
             Self::Settings => "Appearance, behaviour and integrations",
             Self::Doctor => "Ports, runtime, hosts, PATH and processes checked in one place",
         }
@@ -102,6 +106,7 @@ impl Page {
             Self::Environment => Icon::Server,
             Self::Sites => Icon::Link,
             Self::Logs => Icon::FileText,
+            Self::Mail => Icon::Send,
             Self::Settings => Icon::Settings,
             Self::Doctor => Icon::Wrench,
         }
@@ -112,7 +117,7 @@ impl Page {
             Self::Dashboard => "GENERAL",
             Self::Database | Self::Terminal | Self::Services => "WORKSPACE",
             Self::Ai | Self::Api => "TOOLING",
-            Self::Environment | Self::Sites | Self::Logs => "STACK",
+            Self::Environment | Self::Sites | Self::Logs | Self::Mail => "STACK",
             Self::Settings | Self::Doctor => "SYSTEM",
         }
     }
@@ -642,6 +647,7 @@ impl App {
                                 Page::Environment => self.env.show_environment(ui, &p, &mut self.settings),
                                 Page::Sites => self.env.show_sites(ui, &p),
                                 Page::Logs => self.env.show_logs(ui, &p),
+                                Page::Mail => self.env.show_mail(ui, &p),
                                 Page::Settings => self.settings_page(ui),
                                 Page::Doctor => self.env.show_doctor(ui, &p),
                             }

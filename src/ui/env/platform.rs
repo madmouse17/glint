@@ -959,14 +959,17 @@ pub fn trust_ca(mkcert: &Path, caroot: &Path) -> Result<(), String> {
 
 // ---- file dialogs -----------------------------------------------------------------------------
 
-/// Which dialog: a file with extension filters, or a folder.
+/// Which dialog: a file with extension filters, a folder, or a file to save.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pick<'a> {
     File { title: &'a str, label: &'a str, exts: &'a [&'a str] },
     Folder { title: &'a str },
+    /// `start` is the suggested file name.
+    Save { title: &'a str },
 }
 
-/// The dialog command for zenity / kdialog / osascript (macOS); `start` preselects a folder.
+/// The dialog command for zenity / kdialog / osascript (macOS); `start` preselects a folder
+/// (the file name for `Save`).
 pub fn dialog_argv(tool: &str, pick: Pick, start: &str) -> Vec<String> {
     let patterns = |exts: &[&str]| exts.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(" ");
     match (tool, pick) {
@@ -993,6 +996,8 @@ pub fn dialog_argv(tool: &str, pick: Pick, start: &str) -> Vec<String> {
             if start.is_empty() { String::from(".") } else { start.to_string() },
             format!("{}|{label}", patterns(exts)),
         ],
+        ("zenity", Pick::Save { title }) => vec![String::from("zenity"), String::from("--file-selection"), String::from("--save"), format!("--title={title}"), format!("--filename={start}")],
+        ("kdialog", Pick::Save { title }) => vec![String::from("kdialog"), format!("--title={title}"), String::from("--getsavefilename"), start.to_string()],
         ("kdialog", Pick::Folder { title }) => vec![
             String::from("kdialog"),
             format!("--title={title}"),
@@ -1003,8 +1008,9 @@ pub fn dialog_argv(tool: &str, pick: Pick, start: &str) -> Vec<String> {
             let mut script = match pick {
                 Pick::File { title, .. } => format!("POSIX path of (choose file with prompt {}", applescript_quote(title)),
                 Pick::Folder { title } => format!("POSIX path of (choose folder with prompt {}", applescript_quote(title)),
+                Pick::Save { title } => format!("POSIX path of (choose file name with prompt {} default name {}", applescript_quote(title), applescript_quote(start)),
             };
-            if !start.is_empty() {
+            if !start.is_empty() && !matches!(pick, Pick::Save { .. }) {
                 script.push_str(&format!(" default location (POSIX file {})", applescript_quote(start)));
             }
             script.push(')');
@@ -1046,6 +1052,12 @@ pub fn pick(what: Pick, start: &str) -> Result<Option<PathBuf>, String> {
                 "$d = New-Object System.Windows.Forms.FolderBrowserDialog; \
                  $d.Description = '{}'; $d.SelectedPath = $env:GLINT_PICK_START; \
                  if ($d.ShowDialog($o) -eq 'OK') {{ $d.SelectedPath }}",
+                title.replace('\'', "''")
+            ),
+            Pick::Save { title } => format!(
+                "$d = New-Object System.Windows.Forms.SaveFileDialog; \
+                 $d.Title = '{}'; $d.FileName = $env:GLINT_PICK_START; \
+                 if ($d.ShowDialog($o) -eq 'OK') {{ $d.FileName }}",
                 title.replace('\'', "''")
             ),
         };
@@ -1251,5 +1263,9 @@ mod tests {
         let mac = dialog_argv("osascript", Pick::Folder { title: "Site folder" }, "/Users/a \"b\"");
         assert_eq!(mac[2], "POSIX path of (choose folder with prompt \"Site folder\" default location (POSIX file \"/Users/a \\\"b\\\"\"))");
         assert_eq!(dialog_argv("osascript", file, "")[2], "POSIX path of (choose file with prompt \"Install engine from file\")");
+        let save = Pick::Save { title: "Save attachment" };
+        assert_eq!(dialog_argv("zenity", save, "a b.pdf")[2..], ["--save", "--title=Save attachment", "--filename=a b.pdf"]);
+        assert_eq!(dialog_argv("kdialog", save, "a.pdf")[2..], ["--getsavefilename", "a.pdf"]);
+        assert_eq!(dialog_argv("osascript", save, "a.pdf")[2], "POSIX path of (choose file name with prompt \"Save attachment\" default name \"a.pdf\")");
     }
 }

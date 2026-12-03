@@ -1118,13 +1118,43 @@ pub static ENGINES: &[Engine] = &[
         shims: &[shim("mailpit", "mailpit")],
         ports: &[port("mailpit_smtp", "Mailpit SMTP", 1025), port("mailpit_ui", "Mailpit inbox", 8025)],
         run: Run::Simple(&MAILPIT),
-        sources: &[src(
-            "windows",
-            "x86_64",
-            Index::Github { repo: "axllent/mailpit", tag: "v{v}" },
-            "https://github.com/axllent/mailpit/releases/download/v{v}/mailpit-windows-amd64.zip",
-            &[pin("1.34.1", "https://github.com/axllent/mailpit/releases/download/v1.34.1/mailpit-windows-amd64.zip", None)],
-        )],
+        sources: &[
+            src(
+                "windows",
+                "x86_64",
+                Index::Github { repo: "axllent/mailpit", tag: "v{v}" },
+                "https://github.com/axllent/mailpit/releases/download/v{v}/mailpit-windows-amd64.zip",
+                &[pin("1.34.1", "https://github.com/axllent/mailpit/releases/download/v1.34.1/mailpit-windows-amd64.zip", None)],
+            ),
+            src(
+                "linux",
+                "x86_64",
+                Index::Github { repo: "axllent/mailpit", tag: "v{v}" },
+                "https://github.com/axllent/mailpit/releases/download/v{v}/mailpit-linux-amd64.tar.gz",
+                &[pin("1.34.1", "https://github.com/axllent/mailpit/releases/download/v1.34.1/mailpit-linux-amd64.tar.gz", None)],
+            ),
+            src(
+                "linux",
+                "aarch64",
+                Index::Github { repo: "axllent/mailpit", tag: "v{v}" },
+                "https://github.com/axllent/mailpit/releases/download/v{v}/mailpit-linux-arm64.tar.gz",
+                &[pin("1.34.1", "https://github.com/axllent/mailpit/releases/download/v1.34.1/mailpit-linux-arm64.tar.gz", None)],
+            ),
+            src(
+                "macos",
+                "x86_64",
+                Index::Github { repo: "axllent/mailpit", tag: "v{v}" },
+                "https://github.com/axllent/mailpit/releases/download/v{v}/mailpit-darwin-amd64.tar.gz",
+                &[pin("1.34.1", "https://github.com/axllent/mailpit/releases/download/v1.34.1/mailpit-darwin-amd64.tar.gz", None)],
+            ),
+            src(
+                "macos",
+                "aarch64",
+                Index::Github { repo: "axllent/mailpit", tag: "v{v}" },
+                "https://github.com/axllent/mailpit/releases/download/v{v}/mailpit-darwin-arm64.tar.gz",
+                &[pin("1.34.1", "https://github.com/axllent/mailpit/releases/download/v1.34.1/mailpit-darwin-arm64.tar.gz", None)],
+            ),
+        ],
         ..tool(Kind::Mailpit, "mailpit", "Mailpit", "Catches outgoing mail in a local inbox", Group::Mail)
     },
     Engine {

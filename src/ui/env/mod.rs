@@ -15,6 +15,7 @@ pub mod import;
 #[cfg(test)]
 mod links;
 mod logview;
+mod mail;
 mod mcp;
 pub mod mysql;
 mod newproj;
@@ -266,6 +267,8 @@ pub struct EnvState {
     dbtools: dbtools::DbTools,
     site_procs: siteprocs::SiteProcs,
     logs_view: logview::LogView,
+    /// The Mail page: Mailpit's inbox.
+    mail_view: mail::MailView,
     /// Proxy targets that refuse connections ("upstream down" in the site list).
     upstreams: sites::UpstreamProbe,
     /// Octane install commands of the site form, with their output.
@@ -371,6 +374,7 @@ impl EnvState {
             dbtools: dbtools::DbTools::default(),
             site_procs: siteprocs::SiteProcs::load(),
             logs_view: logview::LogView::new(),
+            mail_view: mail::MailView::new(),
             upstreams: sites::UpstreamProbe::default(),
             octane_task: None,
             site_tool: None,
