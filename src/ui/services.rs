@@ -9,7 +9,8 @@ use eframe::egui::{self, Align, Layout, RichText, TextEdit, Ui};
 use super::config::{config_dir, escape, home_dir, unescape};
 use super::icons::Icon;
 use super::theme::{Glass, Palette};
-use super::{action_button, badge, card, card_title, empty_hint, ghost_button, open_path, primary_button};
+use super::env::platform::{Pick, PickJob};
+use super::{action_button, badge, browse, card, card_title, empty_hint, ghost_button, open_path, primary_button};
 
 const KINDS: [&str; 6] = ["custom", "web", "database", "cache", "queue", "worker"];
 
@@ -52,6 +53,7 @@ pub struct ServiceManager {
     last_tick: Option<Instant>,
     pub last_error: Option<String>,
     path: PathBuf,
+    cwd_pick: PickJob,
 }
 
 impl ServiceManager {
@@ -70,6 +72,7 @@ impl ServiceManager {
                 last_tick: None,
                 last_error: warning.clone(),
                 path,
+                cwd_pick: PickJob::default(),
             },
             warning,
         )
@@ -528,9 +531,12 @@ impl ServiceManager {
                 ui.add(
                     TextEdit::singleline(&mut self.draft.cwd)
                         .hint_text("/home/you/project")
-                        .desired_width(ui.available_width() - 38.0),
+                        .desired_width(ui.available_width() - 140.0),
                 );
-                if action_button(ui, "", Icon::Folder, false, p, true)
+                if let Err(e) = browse(ui, p, &mut self.cwd_pick, Pick::Folder { title: "Working directory" }, &mut self.draft.cwd) {
+                    self.last_error = Some(e);
+                }
+                if action_button(ui, "", Icon::Home, false, p, true)
                     .on_hover_text("Use home directory")
                     .clicked()
                 {

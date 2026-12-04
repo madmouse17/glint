@@ -197,6 +197,8 @@ enum SiteAction {
     Add,
     Edit(usize),
     Delete(usize),
+    AskDelete(String),
+    CancelDelete,
     Open(usize),
     Terminal(usize),
     Export(usize),
@@ -245,6 +247,8 @@ pub struct EnvState {
     /// One draft per `engines::ports()` entry, in that order.
     port_draft: Vec<u16>,
     ports_restart: bool,
+    /// The site whose Delete waits for "Delete site" or "Cancel".
+    confirm_site: Option<String>,
     pick_rx: Option<Receiver<Result<Option<PathBuf>, String>>>,
     file_form: Option<FileForm>,
     on_path: Option<bool>,
@@ -356,6 +360,7 @@ impl EnvState {
             ca_rx: None,
             port_draft,
             ports_restart: false,
+            confirm_site: None,
             pick_rx: None,
             file_form: None,
             on_path: None,
@@ -452,23 +457,32 @@ impl EnvState {
     }
 
     /// `host:port` of a site on the web server that serves it.
+    /// `host`, or `host:port` when the web server is not on port 80.
     fn site_http(&self, site: &sites::Site) -> String {
-        format!("{}:{}", site.host, self.web_ports(site.web).0)
+        match self.web_ports(site.web).0 {
+            80 => site.host.clone(),
+            port => format!("{}:{port}", site.host),
+        }
+    }
+
+    /// The URL a site opens at: https when it has a cert; 80 and 443 are left out.
+    fn site_url(&self, site: &sites::Site) -> String {
+        let https = self.web_ports(site.web).1;
+        if site.ssl && self.cert_for(&site.host).is_some() {
+            match https {
+                443 => format!("https://{}", site.host),
+                port => format!("https://{}:{port}", site.host),
+            }
+        } else {
+            format!("http://{}", self.site_http(site))
+        }
     }
 
     /// Sites for the API Client page: host, folder, and base URL (https when the site has a cert).
     pub fn hurl_sites(&self) -> Vec<(String, PathBuf, String)> {
         self.sites
             .iter()
-            .map(|s| {
-                let (http, https) = self.web_ports(s.web);
-                let url = if s.ssl && self.cert_for(&s.host).is_some() {
-                    format!("https://{}:{https}", s.host)
-                } else {
-                    format!("http://{}:{http}", s.host)
-                };
-                (s.host.clone(), s.root.clone(), url)
-            })
+            .map(|s| (s.host.clone(), s.root.clone(), self.site_url(s)))
             .collect()
     }
 
@@ -1291,8 +1305,18 @@ impl EnvState {
                         badge(ui, "shared", p.success_fill, &p).on_hover_text(url);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ghost_button(ui, "Delete", Icon::Trash, &p).clicked() {
-                            action = Some(SiteAction::Delete(idx));
+                        if self.confirm_site.as_deref() == Some(site.host.as_str()) {
+                            if ghost_button(ui, "Cancel", Icon::Close, &p).clicked() {
+                                action = Some(SiteAction::CancelDelete);
+                            }
+                            if action_button(ui, "Delete site", Icon::Trash, true, &p, true)
+                                .on_hover_text("Removes the site from glint and its hosts line; the project folder stays")
+                                .clicked()
+                            {
+                                action = Some(SiteAction::Delete(idx));
+                            }
+                        } else if ghost_button(ui, "Delete", Icon::Trash, &p).clicked() {
+                            action = Some(SiteAction::AskDelete(site.host.clone()));
                         }
                         if ghost_button(ui, "Edit", Icon::Settings, &p).clicked() {
                             action = Some(SiteAction::Edit(idx));
@@ -1435,7 +1459,9 @@ impl EnvState {
                         if form.proxy.on {
                             proxy_rows(ui, &p, &mut form.proxy);
                         } else if form.web == Web::Frankenphp {
-                            form.fw.row(ui, &p);
+                            if let Some(e) = form.fw.row(ui, &p) {
+                                form.error = Some(e);
+                            }
                             ui.label(RichText::new("PHP").color(p.muted).size(11.0));
                             ui.label(RichText::new(&fp_label).color(p.text).size(11.5))
                                 .on_hover_text("FrankenPHP runs its own PHP; the site's terminal and processes use it too (php, composer)");
@@ -1458,7 +1484,9 @@ impl EnvState {
                             });
                             ui.end_row();
                         } else {
-                            form.fw.row(ui, &p);
+                            if let Some(e) = form.fw.row(ui, &p) {
+                                form.error = Some(e);
+                            }
 
                             ui.label(RichText::new("PHP").color(p.muted).size(11.0));
                             let selected = if form.php.is_empty() {
@@ -1577,7 +1605,10 @@ impl EnvState {
                     });
                 }
             }
+            Some(SiteAction::AskDelete(host)) => self.confirm_site = Some(host),
+            Some(SiteAction::CancelDelete) => self.confirm_site = None,
             Some(SiteAction::Delete(idx)) => {
+                self.confirm_site = None;
                 if let Some(error) = &self.sites_error {
                     self.last_error = Some(format!("{error} (fix or delete the file first)"));
                 } else if idx < self.sites.len() {
@@ -1609,7 +1640,7 @@ impl EnvState {
             }
             Some(SiteAction::Open(idx)) => {
                 if let Some(site) = self.sites.get(idx) {
-                    let _ = open_path(&PathBuf::from(format!("http://{}/", self.site_http(site))));
+                    let _ = open_path(&PathBuf::from(format!("{}/", self.site_url(site))));
                 }
             }
             Some(SiteAction::Export(idx)) => match project::export(self, idx) {
@@ -2950,6 +2981,11 @@ mod tests {
         }
         println!("sites page with the Nginx form: {} shapes; site URL {}", frames(&mut env, &mut settings, true), env.site_http(&env.sites[env.sites.len() - 1]));
         assert!(env.site_http(&env.sites[env.sites.len() - 1]).ends_with(":8088"));
+        // On port 80 the address has no port, as on Laragon.
+        env.ports.insert("nginx_http", 80);
+        let shop = env.sites.len() - 1;
+        assert_eq!((env.site_http(&env.sites[shop]), env.site_url(&env.sites[shop])), (String::from("shop.test"), String::from("http://shop.test")));
+        env.ports.insert("nginx_http", 8088);
         let hosts = vec![String::from("shop.test")];
         env.detail = Some(detail::Detail::new(Kind::Nginx, String::from("1.30.8"), &env.paths, &hosts));
         println!("detail view of Nginx: {} shapes", frames(&mut env, &mut settings, false));

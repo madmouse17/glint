@@ -225,7 +225,7 @@ impl EnvState {
             ui.horizontal(|ui| {
                 ui.add_space(4.0);
                 muted(ui, &p, "Jump to");
-                for name in ["Installed", "Ports", "Command line", "Catalogue"] {
+                for name in ["Installed", "Command line", "Catalogue"] {
                     let link = egui::Label::new(RichText::new(name).color(p.accent_text).font(bold(11.5)).underline()).sense(egui::Sense::click());
                     if ui.add(link).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         self.jump = Some(name);
@@ -328,8 +328,6 @@ impl EnvState {
                 self.jump = None;
             }
             ui.add_space(12.0);
-            self.anchor(ui, "Ports");
-            self.ports_card(ui, &p, settings);
             self.anchor(ui, "Command line");
             self.path_card(ui, &p);
             ui.add_space(12.0);
@@ -516,12 +514,62 @@ impl EnvState {
         }
     }
 
-    pub(super) fn ports_card(&mut self, ui: &mut Ui, p: &Palette, settings: &mut Settings) {
-        let current = self.current_ports();
+    /// The Ports page: every installed service's ports, and the ports other programs hold.
+    pub fn show_ports(&mut self, ui: &mut Ui, p: &Palette, settings: &mut Settings) {
         let shown: Vec<bool> = engines::ports().map(|(engine, _)| self.is_installed(engine.kind)).collect();
         if !shown.contains(&true) {
+            card(ui, p, |ui| {
+                ui.set_width(ui.available_width());
+                empty_hint(ui, Icon::Globe, "No services installed", "Install Apache, MySQL or another service in Environment; its ports show here.", p);
+            });
             return;
         }
+        self.ports_card(ui, p, settings, &shown);
+        self.port_conflicts(ui, p);
+    }
+
+    /// Doctor's port rows: what holds a glint port, found in the background.
+    fn port_conflicts(&mut self, ui: &mut Ui, p: &Palette) {
+        if !self.doctor_ran() {
+            self.run_doctor();
+        }
+        self.poll_doctor(ui.ctx());
+        let busy = self.doctor_busy();
+        let mut rerun = false;
+        card(ui, p, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| card_title(ui, "In use", "Programs outside glint that hold one of these ports", p));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    rerun = ghost_button(ui, if busy { "Checking…" } else { "Check again" }, Icon::Refresh, p).clicked() && !busy;
+                });
+            });
+            ui.add_space(8.0);
+            let rows: Vec<_> = self.doctor.checks.iter().filter(|c| c.title.starts_with("Port") || c.title.ends_with("ports free or used by glint")).collect();
+            for c in rows {
+                let fill = match c.level {
+                    super::doctor::Level::Pass => p.success_fill,
+                    super::doctor::Level::Warn => p.warning_fill,
+                    super::doctor::Level::Fail => p.danger_fill,
+                    super::doctor::Level::Info => p.idle_fill,
+                };
+                ui.horizontal_wrapped(|ui| {
+                    badge(ui, if c.level == super::doctor::Level::Pass { "OK" } else { "Busy" }, fill, p);
+                    ui.label(RichText::new(&c.title).color(p.text).size(11.5));
+                });
+                if c.level != super::doctor::Level::Pass {
+                    muted(ui, p, "Stop that program, or give glint's service another port above.");
+                }
+                ui.add_space(4.0);
+            }
+        });
+        if rerun {
+            self.run_doctor_again();
+        }
+    }
+
+    fn ports_card(&mut self, ui: &mut Ui, p: &Palette, settings: &mut Settings, shown: &[bool]) {
+        let current = self.current_ports();
         card(ui, p, |ui| {
             ui.set_width(ui.available_width());
             card_title(ui, "Ports", "Listening on 127.0.0.1 only; every port must differ from all others", p);
@@ -544,6 +592,21 @@ impl EnvState {
                     }
                 }
             });
+            // Apache on 80/443 gives addresses without a port (http://site.test), like Laragon.
+            let http = engines::ports().position(|(_, port)| port.key == "apache_http");
+            let https = engines::ports().position(|(_, port)| port.key == "apache_https");
+            if let (Some(h), Some(s)) = (http, https) {
+                if shown[h] && (self.port_draft[h], self.port_draft[s]) != (80, 443) {
+                    ui.add_space(6.0);
+                    if ghost_button(ui, "Apache on 80 and 443", Icon::Globe, p)
+                        .on_hover_text("Sites open without a port in the address (http://site.test). On Linux, ports below 1024 need extra permission.")
+                        .clicked()
+                    {
+                        self.port_draft[h] = 80;
+                        self.port_draft[s] = 443;
+                    }
+                }
+            }
             if self.port_draft != current {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -557,6 +620,10 @@ impl EnvState {
                         self.port_draft = current;
                     }
                 });
+            }
+            if let Some(e) = &self.last_error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(e).color(p.danger).size(11.0));
             }
             if self.ports_restart {
                 ui.add_space(6.0);

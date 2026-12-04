@@ -24,6 +24,7 @@ use eframe::egui::{
 
 use ai::{AiAction, AiState};
 use config::{canonical_dir, config_path, user_name, Settings};
+use env::platform::{Pick, PickJob};
 use icons::Icon;
 use projects::Projects;
 use services::ServiceManager;
@@ -38,6 +39,7 @@ enum Page {
     Ai,
     Api,
     Environment,
+    Ports,
     Sites,
     Logs,
     Mail,
@@ -46,12 +48,13 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Dashboard,
         Self::Database,
         Self::Terminal,
         Self::Services,
         Self::Environment,
+        Self::Ports,
         Self::Sites,
         Self::Logs,
         Self::Mail,
@@ -70,6 +73,7 @@ impl Page {
             Self::Ai => "AI & MCP",
             Self::Api => "API Client",
             Self::Environment => "Environment",
+            Self::Ports => "Ports",
             Self::Sites => "Sites",
             Self::Logs => "Logs",
             Self::Mail => "Mail",
@@ -87,6 +91,7 @@ impl Page {
             Self::Ai => "Coding clients and MCP configuration inventory",
             Self::Api => "Run .hurl request files with Hurl",
             Self::Environment => "Download and run PHP, Apache and MySQL",
+            Self::Ports => "The ports glint's services listen on, and who else holds them",
             Self::Sites => "Local *.test sites and their PHP versions",
             Self::Logs => "Laravel and CodeIgniter logs of every site, plus glint's own",
             Self::Mail => "Mailpit's inbox: the mail your sites send",
@@ -104,6 +109,7 @@ impl Page {
             Self::Ai => Icon::Cpu,
             Self::Api => Icon::Send,
             Self::Environment => Icon::Server,
+            Self::Ports => Icon::Globe,
             Self::Sites => Icon::Link,
             Self::Logs => Icon::FileText,
             Self::Mail => Icon::Send,
@@ -117,7 +123,7 @@ impl Page {
             Self::Dashboard => "GENERAL",
             Self::Database | Self::Terminal | Self::Services => "WORKSPACE",
             Self::Ai | Self::Api => "TOOLING",
-            Self::Environment | Self::Sites | Self::Logs | Self::Mail => "STACK",
+            Self::Environment | Self::Ports | Self::Sites | Self::Logs | Self::Mail => "STACK",
             Self::Settings | Self::Doctor => "SYSTEM",
         }
     }
@@ -155,6 +161,9 @@ struct App {
     hide_at: Option<f64>,
     /// Launched at login: hide (tray) or minimize after the first frame.
     start_cmd: Option<egui::ViewportCommand>,
+    /// Settings' Browse dialogs: start directory, DBX executable.
+    start_pick: PickJob,
+    dbx_pick: PickJob,
 }
 
 /// `_start` (`--ui <dir>`) is still accepted; nothing in the GUI uses it since the Files page went away.
@@ -254,6 +263,8 @@ impl App {
             quitting: false,
             hide_at: None,
             start_cmd,
+            start_pick: Default::default(),
+            dbx_pick: Default::default(),
         }
     }
 
@@ -652,6 +663,7 @@ impl App {
                                 Page::Ai => self.ai_page(ui),
                                 Page::Api => self.api_page(ui),
                                 Page::Environment => self.env.show_environment(ui, &p, &mut self.settings),
+                                Page::Ports => self.env.show_ports(ui, &p, &mut self.settings),
                                 Page::Sites => self.env.show_sites(ui, &p),
                                 Page::Logs => self.env.show_logs(ui, &p),
                                 Page::Mail => self.env.show_mail(ui, &p),
@@ -1347,6 +1359,7 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut Ui) {
         let p = self.palette;
+        let mut pick_error = None;
         let dropped = ui.input(|i| {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|path| backdrop::is_image(path))
         });
@@ -1473,15 +1486,21 @@ impl App {
                     setting_label(ui, "Start directory", "Validated on save", &p);
                     ui.vertical(|ui| {
                         let mut text = self.settings.start_dir.display().to_string();
-                        let edit = ui.add(
-                            TextEdit::singleline(&mut text)
-                                .desired_width(340.0)
-                                .font(FontId::monospace(11.5))
-                                .hint_text("/home/user"),
-                        );
-                        if edit.changed() {
-                            self.settings.start_dir = PathBuf::from(text);
-                        }
+                        ui.horizontal(|ui| {
+                            let edit = ui.add(
+                                TextEdit::singleline(&mut text)
+                                    .desired_width((ui.available_width() - 110.0).clamp(160.0, 340.0))
+                                    .font(FontId::monospace(11.5))
+                                    .hint_text("/home/user"),
+                            );
+                            let picked = browse(ui, &p, &mut self.start_pick, Pick::Folder { title: "Start directory" }, &mut text);
+                            if edit.changed() || picked == Ok(true) {
+                                self.settings.start_dir = PathBuf::from(&text);
+                            }
+                            if let Err(e) = picked {
+                                pick_error = Some(e);
+                            }
+                        });
                         if canonical_dir(&self.settings.start_dir).is_none() {
                             ui.label(RichText::new("Directory does not exist").color(p.warning).size(10.0));
                         }
@@ -1538,15 +1557,23 @@ impl App {
                     setting_label(ui, "Path", "Empty means glint's active DBX from the Environment page", &p);
                     ui.vertical(|ui| {
                         let mut path = self.settings.dbx_path.clone();
-                        let edit = ui.add(
-                            TextEdit::singleline(&mut path)
-                                .desired_width(340.0)
-                                .font(FontId::monospace(11.5))
-                                .hint_text("empty = glint's DBX"),
-                        );
-                        if edit.changed() {
-                            self.settings.dbx_path = path;
-                        }
+                        ui.horizontal(|ui| {
+                            let edit = ui.add(
+                                TextEdit::singleline(&mut path)
+                                    .desired_width((ui.available_width() - 110.0).clamp(160.0, 340.0))
+                                    .font(FontId::monospace(11.5))
+                                    .hint_text("empty = glint's DBX"),
+                            );
+                            // Linux and macOS programs have no extension to filter on.
+                            let exts: &'static [&'static str] = if cfg!(windows) { &["exe"] } else { &[] };
+                            let picked = browse(ui, &p, &mut self.dbx_pick, Pick::File { title: "DBX executable", label: "Programs", exts }, &mut path);
+                            if edit.changed() || picked == Ok(true) {
+                                self.settings.dbx_path = path.clone();
+                            }
+                            if let Err(e) = picked {
+                                pick_error = Some(e);
+                            }
+                        });
                         ui.label(
                             RichText::new(match dbx_gui_path(&self.settings.dbx_path, &self.env) {
                                 Some(b) => format!("Resolved: {}", b.display()),
@@ -1593,6 +1620,9 @@ impl App {
             );
         });
         ui.add_space(14.0);
+        if let Some(e) = pick_error {
+            self.notify(ui.ctx(), e);
+        }
         match self.updater.show(ui, &p) {
             Some(update::UpdateAction::OpenUrl(url)) => {
                 if let Err(e) = open_path(Path::new(&url)) {
@@ -1693,6 +1723,22 @@ fn primary_button(ui: &mut Ui, label: &str, icon: Icon, p: &Palette) -> egui::Re
 
 fn ghost_button(ui: &mut Ui, label: &str, icon: Icon, p: &Palette) -> egui::Response {
     action_button(ui, label, icon, false, p, true)
+}
+
+/// "Browse" beside a path field: the dialog opens at the field's folder on a worker thread and
+/// its pick replaces the text; a cancel leaves it. `Ok(true)` on the frame the field changed.
+fn browse(ui: &mut Ui, p: &Palette, job: &mut PickJob, what: Pick<'static>, field: &mut String) -> Result<bool, String> {
+    if action_button(ui, "Browse", Icon::Folder, false, p, !job.busy()).clicked() {
+        job.open(ui.ctx(), what, field);
+    }
+    match job.take() {
+        Some(Ok(path)) => {
+            *field = path.display().to_string();
+            Ok(true)
+        }
+        Some(Err(e)) => Err(e),
+        None => Ok(false),
+    }
 }
 
 fn segment(ui: &mut Ui, label: &str, icon: Icon, selected: bool, p: &Palette) -> egui::Response {

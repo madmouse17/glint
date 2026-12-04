@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, RichText, Ui};
 
-use super::super::badge;
+use super::super::{badge, browse};
+use super::platform::{Pick, PickJob};
 use super::super::theme::Palette;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,6 +263,7 @@ pub struct RootPick {
     folder: String,
     pub detected: Option<Framework>,
     pub docroot: String,
+    pick: PickJob,
 }
 
 impl RootPick {
@@ -269,7 +271,7 @@ impl RootPick {
     pub fn for_site(root: &Path) -> (String, Self) {
         let project = project_dir(root);
         let folder = project.display().to_string();
-        let pick = Self { folder: folder.clone(), detected: detect(&project), docroot: root.display().to_string() };
+        let pick = Self { folder: folder.clone(), detected: detect(&project), docroot: root.display().to_string(), pick: PickJob::default() };
         (folder, pick)
     }
 
@@ -300,9 +302,11 @@ impl RootPick {
         }
     }
 
-    /// Two grid cells: label, then the editable root with the framework pill.
-    pub fn row(&mut self, ui: &mut Ui, p: &Palette) {
+    /// Two grid cells: label, then the editable root with the framework pill; a failed
+    /// folder dialog gives its error.
+    pub fn row(&mut self, ui: &mut Ui, p: &Palette) -> Option<String> {
         ui.label(RichText::new("Document root").color(p.muted).size(11.0));
+        let mut error = None;
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.docroot)
@@ -310,12 +314,14 @@ impl RootPick {
                     .hint_text("same as the folder")
                     .desired_width(320.0),
             );
+            error = browse(ui, p, &mut self.pick, Pick::Folder { title: "Document root" }, &mut self.docroot).err();
             match self.detected {
                 Some(fw) => badge(ui, fw.label(), p.accent, p).on_hover_text("Detected from the files in the folder"),
                 None => badge(ui, "Unknown", p.idle_fill, p).on_hover_text("No framework marker found; the folder is served as is"),
             };
         });
         ui.end_row();
+        error
     }
 }
 

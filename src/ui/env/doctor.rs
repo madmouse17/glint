@@ -226,7 +226,7 @@ pub fn port_checks(ports: &[(String, u16, bool)], listeners: &[(u16, u32)], proc
         let owners: Vec<u32> = listeners.iter().filter(|(p, _)| p == port).map(|(_, pid)| *pid).collect();
         if owners.is_empty() {
             if super::super::services::port_open(*port) {
-                out.push(check(Level::Warn, format!("Port {port} ({label}) is in use"), "Something listens there, but the OS does not say which process (another user's process?).", Fix::Note(format!("Stop the program on port {port}, or change the {label} port in Environment > Ports."))));
+                out.push(check(Level::Warn, format!("Port {port} ({label}) is in use"), "Something listens there, but the OS does not say which process (another user's process?).", Fix::Note(format!("Stop the program on port {port}, or change the {label} port on the Ports page."))));
             } else {
                 fine.push(format!("{port} free"));
             }
@@ -251,7 +251,7 @@ pub fn port_checks(ports: &[(String, u16, bool)], listeners: &[(u16, u32)], proc
             if *installed { Level::Fail } else { Level::Warn },
             format!("Port {port} ({label}) is used by {}", who.join(", ")),
             if *installed { "glint cannot start this service while that program holds the port." } else { "Not installed in glint yet; it will clash once it is." },
-            Fix::Note(format!("Stop that program (e.g. quit Laragon/XAMPP), or change the {label} port in Environment > Ports, then press Re-run.")),
+            Fix::Note(format!("Stop that program (e.g. quit Laragon/XAMPP), or change the {label} port on the Ports page, then press Re-run.")),
         ));
     }
     if !fine.is_empty() {
@@ -600,7 +600,34 @@ impl EnvState {
         }
     }
 
-    fn run_doctor(&mut self) {
+    pub(super) fn doctor_ran(&self) -> bool {
+        self.doctor.ran
+    }
+
+    pub(super) fn doctor_busy(&self) -> bool {
+        self.doctor.rx.is_some()
+    }
+
+    pub(super) fn run_doctor_again(&mut self) {
+        self.doctor.message = None;
+        self.run_doctor();
+    }
+
+    /// Takes the background run's result when it is there.
+    pub(super) fn poll_doctor(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.doctor.rx {
+            match rx.try_recv() {
+                Ok(checks) => {
+                    self.doctor.checks = checks;
+                    self.doctor.rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.doctor.rx = None,
+                Err(TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(200)),
+            }
+        }
+    }
+
+    pub(super) fn run_doctor(&mut self) {
         if self.doctor.rx.is_some() {
             return;
         }
@@ -634,16 +661,7 @@ impl EnvState {
         if !self.doctor.ran {
             self.run_doctor();
         }
-        if let Some(rx) = &self.doctor.rx {
-            match rx.try_recv() {
-                Ok(checks) => {
-                    self.doctor.checks = checks;
-                    self.doctor.rx = None;
-                }
-                Err(TryRecvError::Disconnected) => self.doctor.rx = None,
-                Err(TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(200)),
-            }
-        }
+        self.poll_doctor(ui.ctx());
         let busy = self.doctor.rx.is_some();
         let mut fix: Option<Fix> = None;
         let mut rerun = false;

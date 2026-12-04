@@ -22,10 +22,10 @@ use eframe::egui::{self, RichText, Ui};
 
 use super::super::icons::Icon;
 use super::super::theme::{Glass, Palette};
-use super::super::{action_button, card, card_title, ghost_button, open_path};
+use super::super::{action_button, browse, card, card_title, ghost_button, open_path};
 use super::engines::{self, Run};
 use super::paths::Kind;
-use super::platform::run_hidden;
+use super::platform::{run_hidden, Pick, PickJob};
 use super::svc::svc_key;
 use super::EnvState;
 
@@ -673,31 +673,12 @@ pub struct DbTools {
     snap_name: String,
     snaps: Vec<Snap>,
     job: Option<Job>,
-    pick_rx: Option<Receiver<Result<Option<PathBuf>, String>>>,
+    pick: PickJob,
     message: Option<(bool, String)>,
 }
 
-/// Open-file dialog for dumps (Windows; elsewhere the path is typed).
-fn pick_dump() -> Result<Option<PathBuf>, String> {
-    #[cfg(windows)]
-    {
-        let script = "Add-Type -AssemblyName System.Windows.Forms; [Console]::OutputEncoding = [Text.Encoding]::UTF8; \
-            $o = New-Object System.Windows.Forms.Form -Property @{TopMost = $true}; \
-            $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Import database dump'; \
-            $d.Filter = 'SQL dumps (*.sql;*.sql.gz;*.gz;*.zip;*.dump)|*.sql;*.sql.gz;*.gz;*.zip;*.dump|All files (*.*)|*.*'; \
-            if ($d.ShowDialog($o) -eq 'OK') { $d.FileName }";
-        let out = run_hidden(Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script]))
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("Could not open the dialog: {e}"))?;
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        Ok((!path.is_empty()).then(|| PathBuf::from(path)))
-    }
-    #[cfg(not(windows))]
-    {
-        Err(String::from("No file dialog on this OS yet: type the dump's path"))
-    }
-}
+/// The import dialog: SQL dumps, gzip and zip archives, pg_dump custom files.
+const DUMP: Pick<'static> = Pick::File { title: "Import database dump", label: "SQL dumps", exts: &["sql", "sql.gz", "gz", "zip", "dump"] };
 
 /// Engines with a Databases card.
 pub fn has_tools(kind: Kind) -> bool {
@@ -794,22 +775,8 @@ impl EnvState {
                 }
             }
         }
-        if t.job.is_some() || t.list_rx.is_some() || t.pick_rx.is_some() {
+        if t.job.is_some() || t.list_rx.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(200));
-        }
-        if let Some(rx) = &t.pick_rx {
-            match rx.try_recv() {
-                Ok(Ok(Some(path))) => {
-                    t.import_path = path.display().to_string();
-                    t.pick_rx = None;
-                }
-                Ok(Ok(None)) | Err(TryRecvError::Disconnected) => t.pick_rx = None,
-                Ok(Err(e)) => {
-                    t.message = Some((false, e));
-                    t.pick_rx = None;
-                }
-                Err(TryRecvError::Empty) => {}
-            }
         }
         if refresh {
             if let Some(conn) = conn {
@@ -1011,12 +978,8 @@ impl EnvState {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut t.import_path).margin(egui::Margin::symmetric(8, 5)).desired_width(320.0).hint_text(if conn.pg { "dump.sql, .sql.gz, .zip or pg_dump .dump" } else { "dump.sql, dump.sql.gz or dump.zip" }));
-                if t.pick_rx.is_none() && ghost_button(ui, "Browse", Icon::Folder, p).clicked() {
-                    let (tx, rx) = mpsc::channel();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(pick_dump());
-                    });
-                    t.pick_rx = Some(rx);
+                if let Err(e) = browse(ui, p, &mut t.pick, DUMP, &mut t.import_path) {
+                    t.message = Some((false, e));
                 }
                 if action_button(ui, "Import", Icon::Download, false, p, !busy && !t.import_path.trim().is_empty()).clicked() {
                     let (c, file, db) = (conn.clone(), PathBuf::from(t.import_path.trim()), db.clone());

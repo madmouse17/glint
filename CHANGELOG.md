@@ -2,6 +2,34 @@
 
 All notable changes to glint. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.11.0 - 2026-12-04
+
+### Added
+- **Ports page** in the sidebar (Stack): every installed service's ports,
+  a one-click "Apache on 80 and 443", and an "In use" list of programs
+  outside glint that hold one of those ports (from Doctor). The Ports card
+  left the Environment page; a failed save shows its error in place.
+- **Browse buttons** beside path fields: site document root, the Laragon
+  folder in Import, Settings start directory and DBX executable, and a
+  service's working directory. Dialogs open at the field's folder, run off
+  the UI thread and leave the field alone when cancelled. Database import
+  now picks a dump on Linux and macOS too.
+- README: acknowledgements of the projects glint builds on and installs.
+
+### Changed
+- On Windows, new installs put Apache on ports 80 and 443, as Laragon
+  does; elsewhere it stays on 8080 and 8443. Existing settings are kept.
+- Site addresses leave out ports 80 and 443 (`http://site.test`), and
+  Open uses https when the site has a certificate.
+- The Database page is DBX alone: DBX fills the whole page, its state and
+  buttons sit in glint's top bar, and on Windows DBX's own minimize,
+  maximize and close are cut off.
+
+### Fixed
+- Deleting a site asks first ("Delete site" or "Cancel"). Before, it was
+  removed at once and the Windows prompt for the hosts file that followed
+  could not undo it.
+
 ## 0.10.0 - 2026-12-03
 
 ### Added

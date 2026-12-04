@@ -9,7 +9,8 @@ use eframe::egui::{self, RichText, Ui};
 
 use super::super::icons::Icon;
 use super::super::theme::Palette;
-use super::super::{action_button, badge, card, card_title, ghost_button};
+use super::super::{action_button, badge, browse, card, card_title, ghost_button};
+use super::platform::{Pick, PickJob};
 use super::fetch::JobMsg;
 use super::import::db::{self, DbSource};
 use super::import::{self, flyenv, herd, laragon, Found};
@@ -49,6 +50,7 @@ struct DbRow {
 pub(super) struct Wizard {
     step: Step,
     laragon_dir: String,
+    dir_pick: PickJob,
     found: Vec<Found>,
     source: Option<Found>,
     rows: Vec<Row>,
@@ -76,6 +78,7 @@ impl Wizard {
         let mut w = Self {
             step: Step::Detect,
             laragon_dir: String::new(),
+            dir_pick: PickJob::default(),
             found: Vec::new(),
             source: None,
             rows: Vec::new(),
@@ -326,8 +329,13 @@ impl EnvState {
             });
         }
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add(egui::TextEdit::singleline(&mut w.laragon_dir).hint_text(r"Laragon folder, e.g. E:\laragon").desired_width(260.0));
+            match browse(ui, p, &mut w.dir_pick, Pick::Folder { title: "Laragon folder" }, &mut w.laragon_dir) {
+                Ok(true) => w.detect(),
+                Ok(false) => {}
+                Err(e) => w.error = Some(e),
+            }
             if ghost_button(ui, "Detect again", Icon::Refresh, p).clicked() {
                 w.detect();
             }
@@ -818,6 +826,48 @@ mod tests {
         );
         let _ = fs::remove_file(env.sites_path());
         let _ = fs::remove_dir_all(base);
+    }
+
+    /// The Browse buttons keep the site form and the import wizard inside the page width.
+    #[test]
+    #[ignore]
+    fn real_path_fields_fit_width() {
+        let (mut env, settings) = super::super::scratch::env("browse-ui", &[], &[]);
+        let ctx = egui::Context::default();
+        super::super::super::theme::install_fonts(&ctx);
+        super::super::super::theme::apply(&ctx, &settings);
+        let p = Palette::from_settings(&settings);
+        env.begin_add_site();
+        env.form.as_mut().unwrap().root = std::env::temp_dir().display().to_string();
+        env.wizard = Some(Wizard::new());
+        for w in [700.0f32, 800.0, 1000.0] {
+            let (mut right, mut browse, mut over) = (0.0f32, 0, Vec::new());
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, 1400.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        env.show_wizard(ui, &p);
+                        env.show_sites(ui, &p);
+                    });
+                });
+                out.textures_delta.clear();
+                right = out.shapes.iter().map(|s| s.shape.visual_bounding_rect().right()).filter(|x| x.is_finite()).fold(0.0, f32::max);
+                browse = out.shapes.iter().filter(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.job.text == "Browse")).count();
+                over = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::epaint::Shape::Text(t) if s.shape.visual_bounding_rect().right() > w + 0.5 => Some(t.galley.job.text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+            }
+            println!("width {w}: rightmost shape at {right}, {browse} Browse buttons");
+            // Laragon folder, site folder, document root.
+            assert_eq!(browse, 3, "width {w}");
+            // A full-width card's hard shadow sticks out DEPTH past it (the page margin covers it).
+            assert!(right <= w + super::super::super::theme::DEPTH + 0.5, "width {w}: content reaches {right}; text past the edge: {over:?}");
+        }
     }
 }
 

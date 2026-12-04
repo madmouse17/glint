@@ -259,6 +259,66 @@ and arm64, and macOS Apple Silicon and Intel; tagged versions are released by
 [`release.yml`](.github/workflows/release.yml), and every engine download link is checked
 weekly by [`links.yml`](.github/workflows/links.yml).
 
+## Acknowledgements
+
+glint stands on the work of many projects. It is not affiliated with or endorsed by any of
+them. Engines are **not bundled**: glint downloads them on request from the sources below,
+and each stays under its own license.
+
+### Built with
+
+| Project | By | Used for |
+|---|---|---|
+| [egui / eframe](https://github.com/emilk/egui) | Emil Ernerfeldt and contributors | The whole user interface |
+| [tray-icon](https://github.com/tauri-apps/tray-icon) | The Tauri Programme | Tray icon (with [ksni](https://github.com/iovxw/ksni) on Linux) |
+| [serde_json](https://github.com/serde-rs/json) | David Tolnay and contributors | JSON (CLI, MCP, version indexes) |
+| [image](https://github.com/image-rs/image) | The image-rs developers | Logo and background images |
+| [zbus](https://github.com/dbus2/zbus) | The zbus developers | Finding a tray host on Linux |
+| [Nunito](https://github.com/googlefonts/nunito) | Vernon Adams, Cyreal and Jacques Le Bailly | Interface font (SIL OFL) |
+
+### Engines and tools glint can install
+
+| Project | By | Downloaded from |
+|---|---|---|
+| [Apache HTTP Server](https://httpd.apache.org) | The Apache Software Foundation | Windows builds by [Apache Lounge](https://www.apachelounge.com) |
+| [Nginx](https://nginx.org) | F5 / NGINX | nginx.org |
+| [FrankenPHP](https://frankenphp.dev) | Kévin Dunglas and The PHP Foundation | GitHub releases |
+| [Caddy](https://caddyserver.com) | Matt Holt and the Caddy team | GitHub releases |
+| [PHP](https://www.php.net) | The PHP Group | [windows.php.net](https://windows.php.net); Linux and macOS builds by [static-php-cli](https://github.com/crazywhalecc/static-php-cli) |
+| [Composer](https://getcomposer.org) | Nils Adermann, Jordi Boggiano and contributors | getcomposer.org |
+| [Xdebug](https://xdebug.org) | Derick Rethans | xdebug.org |
+| [RoadRunner](https://roadrunner.dev) | Spiral Scout | GitHub releases |
+| [MySQL](https://www.mysql.com) | Oracle | cdn.mysql.com |
+| [MariaDB](https://mariadb.org) | MariaDB Foundation | archive.mariadb.org |
+| [PostgreSQL](https://www.postgresql.org) | The PostgreSQL Global Development Group | Windows binaries by [EDB](https://www.enterprisedb.com) |
+| [MongoDB](https://www.mongodb.com) | MongoDB, Inc. | fastdl.mongodb.org |
+| [Redis](https://redis.io) | Redis Ltd. | Windows builds by [redis-windows](https://github.com/redis-windows/redis-windows) |
+| [Memcached](https://memcached.org) | The Memcached developers | Windows builds by [memcached-windows](https://github.com/jefyt/memcached-windows) |
+| [Mailpit](https://mailpit.axllent.org) | Ralph Slooten | GitHub releases |
+| [mkcert](https://github.com/FiloSottile/mkcert) | Filippo Valsorda | GitHub releases |
+| [cloudflared](https://github.com/cloudflare/cloudflared) | Cloudflare | GitHub releases |
+| [Adminer](https://www.adminer.org) | Jakub Vrána | GitHub releases |
+| [DBX](https://github.com/t8y2/dbx) | t8y2 and contributors | GitHub releases |
+| [Hurl](https://hurl.dev) | Orange | GitHub releases |
+| [Node.js](https://nodejs.org) | OpenJS Foundation | nodejs.org |
+| [pnpm](https://pnpm.io) | Zoltan Kochan and contributors | GitHub releases |
+| [Bun](https://bun.sh) | Oven | GitHub releases |
+| [Deno](https://deno.com) | Deno Land | GitHub releases |
+| [Python](https://www.python.org) | Python Software Foundation | The official NuGet packages |
+| [uv](https://github.com/astral-sh/uv) | Astral | GitHub releases |
+| [Go](https://go.dev) | Google and the Go authors | go.dev |
+| [Rust / rustup](https://www.rust-lang.org) | The Rust Foundation and the Rust project | static.rust-lang.org |
+| [Zig](https://ziglang.org) | Zig Software Foundation | ziglang.org |
+| [Java (Eclipse Temurin)](https://adoptium.net) | Eclipse Adoptium | GitHub releases |
+| [Dart](https://dart.dev) and [Flutter](https://flutter.dev) | Google and the Flutter and Dart authors | Google storage |
+| [Android SDK tools](https://developer.android.com/tools) | Google | dl.google.com |
+
+### Inspiration
+
+glint's idea comes from [Laragon](https://laragon.org) (Leo Khoa), [FlyEnv](https://github.com/xpf0000/FlyEnv)
+(xpf0000) and [Laravel Herd](https://herd.laravel.com) (Beyond Code), and it can import their
+sites and databases.
+
 ## License
 
 glint is free software under the GNU General Public License, version 3 or any later version

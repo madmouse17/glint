@@ -971,7 +971,8 @@ pub enum Pick<'a> {
 /// The dialog command for zenity / kdialog / osascript (macOS); `start` preselects a folder
 /// (the file name for `Save`).
 pub fn dialog_argv(tool: &str, pick: Pick, start: &str) -> Vec<String> {
-    let patterns = |exts: &[&str]| exts.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(" ");
+    // No extensions (a program on Linux): any file.
+    let patterns = |exts: &[&str]| if exts.is_empty() { String::from("*") } else { exts.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(" ") };
     match (tool, pick) {
         ("zenity", Pick::File { title, label, exts }) => {
             let mut argv = vec![String::from("zenity"), String::from("--file-selection"), format!("--title={title}")];
@@ -1031,6 +1032,70 @@ pub fn pick_folder(start: &str) -> Result<Option<PathBuf>, String> {
     pick(Pick::Folder { title: "Site folder" }, start)
 }
 
+/// A dialog on a worker thread: `pick` blocks until the dialog closes, which on the UI thread
+/// would freeze egui.
+#[derive(Default)]
+pub struct PickJob(Option<std::sync::mpsc::Receiver<Result<Option<PathBuf>, String>>>);
+
+/// A cloned form gets no dialog of its own.
+impl Clone for PickJob {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for PickJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.busy() { "PickJob(open)" } else { "PickJob" })
+    }
+}
+
+impl PickJob {
+    pub fn busy(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Opens `what` at the folder of the path in `field`.
+    pub fn open(&mut self, ctx: &eframe::egui::Context, what: Pick<'static>, field: &str) {
+        let start = start_dir(field);
+        self.run(ctx, move || pick(what, &start));
+    }
+
+    /// Runs `dialog` on a thread and repaints when it returns; ignored while one is open.
+    pub fn run(&mut self, ctx: &eframe::egui::Context, dialog: impl FnOnce() -> Result<Option<PathBuf>, String> + Send + 'static) {
+        if self.busy() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(dialog());
+            ctx.request_repaint();
+        });
+        self.0 = Some(rx);
+    }
+
+    /// The picked path once the dialog closed; `None` while it is open or after a cancel.
+    pub fn take(&mut self) -> Option<Result<PathBuf, String>> {
+        let got = self.0.as_ref()?.try_recv();
+        if got == Err(std::sync::mpsc::TryRecvError::Empty) {
+            return None;
+        }
+        self.0 = None;
+        got.ok()?.transpose()
+    }
+}
+
+/// Where a dialog for `field` starts: the folder itself, else its parent (a file, or a folder
+/// not made yet).
+pub fn start_dir(field: &str) -> String {
+    let path = Path::new(field.trim());
+    if path.as_os_str().is_empty() || path.is_dir() {
+        return field.trim().to_string();
+    }
+    path.parent().map(|d| d.display().to_string()).unwrap_or_default()
+}
+
 /// Any open-file or folder dialog without extra crates: WinForms through PowerShell,
 /// zenity or kdialog on Linux (neither installed: an error, the text field still works),
 /// `osascript` on macOS.
@@ -1042,6 +1107,7 @@ pub fn pick(what: Pick, start: &str) -> Result<Option<PathBuf>, String> {
                 let pats = exts.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";");
                 format!(
                     "$d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '{}'; \
+                     $d.InitialDirectory = $env:GLINT_PICK_START; \
                      $d.Filter = '{} ({pats})|{pats}|All files (*.*)|*.*'; \
                      if ($d.ShowDialog($o) -eq 'OK') {{ $d.FileName }}",
                     title.replace('\'', "''"),
@@ -1267,5 +1333,60 @@ mod tests {
         assert_eq!(dialog_argv("zenity", save, "a b.pdf")[2..], ["--save", "--title=Save attachment", "--filename=a b.pdf"]);
         assert_eq!(dialog_argv("kdialog", save, "a.pdf")[2..], ["--getsavefilename", "a.pdf"]);
         assert_eq!(dialog_argv("osascript", save, "a.pdf")[2], "POSIX path of (choose file name with prompt \"Save attachment\" default name \"a.pdf\")");
+        // A program without an extension (DBX on Linux): any file.
+        let program = Pick::File { title: "DBX executable", label: "Programs", exts: &[] };
+        assert_eq!(dialog_argv("zenity", program, "/opt")[3..], ["--filename=/opt/", "--file-filter=Programs | *", "--file-filter=All files | *"]);
+        assert_eq!(dialog_argv("kdialog", program, "/opt")[3..], ["/opt", "*|Programs"]);
+        let dump = Pick::File { title: "Import database dump", label: "SQL dumps", exts: &["sql", "sql.gz", "zip"] };
+        assert_eq!(dialog_argv("zenity", dump, "")[3], "--file-filter=SQL dumps | *.sql *.sql.gz *.zip");
+    }
+
+    /// A dialog starts in the field's folder, or the parent of a file or of a folder not made yet.
+    #[test]
+    fn dialog_start_folder() {
+        // Without temp_dir's trailing separator.
+        let dir: PathBuf = std::env::temp_dir().components().collect();
+        let shown = dir.display().to_string();
+        assert_eq!(start_dir(&format!(" {shown} ")), shown);
+        assert_eq!(start_dir(&dir.join("dump.sql").display().to_string()), shown);
+        assert_eq!(start_dir(&dir.join("glint-not-made-yet").display().to_string()), shown);
+        assert_eq!(start_dir(""), "");
+    }
+
+    /// Browse plumbing with a fake dialog (no window opens): a pick replaces the field, a cancel
+    /// or an error leaves it, and a second dialog is ignored while one is open.
+    #[test]
+    fn browse_fills_the_field() {
+        let ctx = eframe::egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = crate::ui::theme::Palette::from_settings(&crate::ui::config::Settings::default());
+        let what = Pick::Folder { title: "test" };
+        let frames = |job: &mut PickJob, field: &mut String| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let mut got = Ok(false);
+                ctx.run_ui(Default::default(), |ui| got = crate::ui::browse(ui, &p, job, what, field)).textures_delta.clear();
+                if got != Ok(false) || !job.busy() {
+                    return got;
+                }
+                assert!(std::time::Instant::now() < deadline, "the fake dialog never returned");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let mut job = PickJob::default();
+        let mut field = String::from("old");
+        job.run(&ctx, || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            Ok(Some(PathBuf::from("first")))
+        });
+        job.run(&ctx, || Ok(Some(PathBuf::from("second"))));
+        assert_eq!(frames(&mut job, &mut field), Ok(true));
+        assert_eq!(field, "first");
+        job.run(&ctx, || Ok(None));
+        assert_eq!(frames(&mut job, &mut field), Ok(false));
+        job.run(&ctx, || Err(String::from("no dialog")));
+        assert_eq!(frames(&mut job, &mut field), Err(String::from("no dialog")));
+        assert_eq!(field, "first");
+        assert!(!job.busy());
     }
 }

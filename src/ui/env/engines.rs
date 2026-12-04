@@ -306,6 +306,13 @@ pub fn port_default(key: &str) -> u16 {
 
 pub const PHP_BASE: &str = "php_port_base";
 
+/// Apache's default ports. Windows lets anyone listen on 80/443, so sites open as
+/// http://site.test, as on Laragon; elsewhere ports below 1024 need root.
+#[cfg(windows)]
+pub const APACHE_PORTS: (u16, u16) = (80, 443);
+#[cfg(not(windows))]
+pub const APACHE_PORTS: (u16, u16) = (8080, 8443);
+
 /// Every port is 1-65535, distinct, and outside the four-port FastCGI pool of each PHP version.
 /// `named` holds (label, port) of all ports except the FastCGI base.
 pub fn validate_ports(named: &[(String, u16)], base: u16, php: &[String]) -> Result<(), String> {
@@ -690,7 +697,7 @@ pub static ENGINES: &[Engine] = &[
         exe: "bin/httpd",
         files: &[("httpd-", ".zip")],
         shims: &[shim("httpd", "bin/httpd")],
-        ports: &[port("apache_http", "Apache HTTP", 8080), port("apache_https", "Apache HTTPS", 8443)],
+        ports: &[port("apache_http", "Apache HTTP", APACHE_PORTS.0), port("apache_https", "Apache HTTPS", APACHE_PORTS.1)],
         run: Run::Apache,
         sources: &[
             Source {
@@ -1612,8 +1619,9 @@ mod tests {
         };
         let php = vec![String::from("8.3.37")];
         assert!(validate_ports(&named(&[]), 9100, &php).is_ok());
-        let err = validate_ports(&named(&[("nginx_http", 8080)]), 9100, &php).unwrap_err();
-        assert!(err.contains("Nginx HTTP") && err.contains("Apache HTTP") && err.contains("8080"), "{err}");
+        let apache = APACHE_PORTS.0;
+        let err = validate_ports(&named(&[("nginx_http", apache)]), 9100, &php).unwrap_err();
+        assert!(err.contains("Nginx HTTP") && err.contains("Apache HTTP") && err.contains(&apache.to_string()), "{err}");
         let err = validate_ports(&named(&[("mariadb_port", 3306)]), 9100, &php).unwrap_err();
         assert!(err.contains("MariaDB") && err.contains("MySQL"), "{err}");
         let err = validate_ports(&named(&[("mailpit_ui", 6379)]), 9100, &php).unwrap_err();
@@ -1624,7 +1632,7 @@ mod tests {
         assert_eq!((port_default("frankenphp_http"), port_default("frankenphp_https")), (8090, 8453));
         let err = validate_ports(&named(&[("frankenphp_http", 8088)]), 9100, &php).unwrap_err();
         assert!(err.contains("FrankenPHP HTTP") && err.contains("Nginx HTTP"), "{err}");
-        let err = validate_ports(&named(&[("frankenphp_https", 8443)]), 9100, &php).unwrap_err();
+        let err = validate_ports(&named(&[("frankenphp_https", APACHE_PORTS.1)]), 9100, &php).unwrap_err();
         assert!(err.contains("FrankenPHP HTTPS") && err.contains("Apache HTTPS"), "{err}");
         assert!(validate_ports(&named(&[("frankenphp_http", 9930)]), 9100, &php).unwrap_err().contains("PHP 8.3.37"));
     }

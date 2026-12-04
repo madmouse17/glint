@@ -61,8 +61,8 @@ impl Default for Settings {
             dbx_embed: true,
             dbx_close_with_glint: false,
             env_root: String::new(),
-            apache_http: 8080,
-            apache_https: 8443,
+            apache_http: super::env::port_default("apache_http"),
+            apache_https: super::env::port_default("apache_https"),
             mysql_port: 3306,
             php_port_base: 9100,
             env_autostart: false,
@@ -445,8 +445,7 @@ mod tests {
         assert_eq!(parsed.mysql_port, 3306);
         assert_eq!(parsed.php_port_base, 9100);
         assert_eq!(parsed.env_root, "");
-        assert_eq!(parsed.apache_http, 8080);
-        assert_eq!(parsed.apache_https, 8443);
+        assert_eq!((parsed.apache_http, parsed.apache_https), (settings.apache_http, settings.apache_https));
         assert!(parsed.env_autostart);
         assert!(parsed.sidebar_collapsed);
         assert_eq!(parsed.update, settings.update);
