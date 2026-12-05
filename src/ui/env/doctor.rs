@@ -183,7 +183,7 @@ pub struct Input {
     pub rust: bool,
 }
 
-fn under(path: &Path, dir: &Path) -> bool {
+pub(super) fn under(path: &Path, dir: &Path) -> bool {
     let norm = |p: &Path| {
         let s = p.to_string_lossy().replace('\\', "/");
         if cfg!(windows) {
@@ -196,7 +196,7 @@ fn under(path: &Path, dir: &Path) -> bool {
     path.starts_with(&format!("{}/", dir.trim_end_matches('/')))
 }
 
-fn stem(name: &str) -> String {
+pub(super) fn stem(name: &str) -> String {
     name.to_lowercase().trim_end_matches(".exe").to_string()
 }
 
@@ -216,6 +216,16 @@ fn pid_files(dirs: &[PathBuf], procs: &[Proc]) -> Vec<(PathBuf, u32, bool)> {
         }
     }
     out
+}
+
+/// PIDs of the `*.pid` files whose process is alive.
+pub(super) fn live_pids(dirs: &[PathBuf], procs: &[Proc]) -> Vec<u32> {
+    pid_files(dirs, procs).into_iter().filter(|(_, _, alive)| *alive).map(|(_, pid, _)| pid).collect()
+}
+
+/// glint's own processes: one a live pid file names (or its child), or one run from `apps`.
+pub(super) fn ours<'a>(live: &'a [u32], apps: &'a Path, procs: &'a [Proc]) -> impl Fn(u32) -> bool + 'a {
+    move |pid| osprobe::descends_from(pid, live, procs) || procs.iter().any(|p| p.pid == pid && p.exe.as_ref().is_some_and(|e| under(e, apps)))
 }
 
 /// Port rows: one per port someone else holds, one summary for the rest.
@@ -520,9 +530,7 @@ pub fn run(input: Input) -> Vec<Check> {
     let procs = osprobe::processes();
     let pids = pid_files(&input.pid_dirs, &procs);
     let live: Vec<u32> = pids.iter().filter(|(_, _, alive)| *alive).map(|(_, pid, _)| *pid).collect();
-    let apps = input.apps.clone();
-    let ours = |pid: u32| osprobe::descends_from(pid, &live, &procs) || procs.iter().any(|p| p.pid == pid && p.exe.as_ref().is_some_and(|e| under(e, &apps)));
-    out.extend(port_checks(&input.ports, &listeners, &procs, &ours));
+    out.extend(port_checks(&input.ports, &listeners, &procs, &ours(&live, &input.apps, &procs)));
     out.extend(platform_checks(&input.root));
     match hosts::system_content() {
         Ok(content) => out.push(hosts_check(&content, &input.hosts)),

@@ -573,6 +573,22 @@ impl EnvState {
         card(ui, p, |ui| {
             ui.set_width(ui.available_width());
             card_title(ui, "Ports", "Listening on 127.0.0.1 only; every port must differ from all others", p);
+            // Where the eye lands: nothing changes until Save ports, and nothing saves on its own.
+            if self.port_draft != current {
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    badge(ui, "Unsaved changes", p.warning_fill, p);
+                    if action_button(ui, "Save ports", Icon::Check, true, p, true).clicked() {
+                        match self.save_ports(settings) {
+                            Ok(()) => self.last_error = None,
+                            Err(e) => self.last_error = Some(e),
+                        }
+                    }
+                    if ghost_button(ui, "Revert", Icon::Close, p).clicked() {
+                        self.port_draft = current.clone();
+                    }
+                });
+            }
             ui.add_space(8.0);
             let pairs = (ui.available_width() / 200.0).floor().max(1.0) as usize;
             egui::Grid::new("env-ports").num_columns(pairs * 2).spacing([10.0, 8.0]).show(ui, |ui| {
@@ -581,10 +597,18 @@ impl EnvState {
                     if !shown[i] {
                         continue;
                     }
-                    ui.label(RichText::new(port.label).color(p.muted).size(11.0));
+                    let changed = self.port_draft[i] != current[i];
+                    ui.label(RichText::new(port.label).color(if changed { p.text } else { p.muted }).size(11.0));
                     ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut self.port_draft[i]).range(1..=65535));
-                        ui.add_space(14.0);
+                        if changed {
+                            ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(2.0, p.accent);
+                        }
+                        let field = ui.add(egui::DragValue::new(&mut self.port_draft[i]).range(1..=65535));
+                        let (dot, _) = ui.allocate_exact_size(egui::vec2(14.0, 8.0), egui::Sense::hover());
+                        if changed {
+                            ui.painter().circle_filled(dot.center(), 3.5, p.accent);
+                            field.on_hover_text(format!("Saved: {}", current[i]));
+                        }
                     });
                     in_row += 1;
                     if in_row % pairs == 0 {
@@ -606,20 +630,6 @@ impl EnvState {
                         self.port_draft[s] = 443;
                     }
                 }
-            }
-            if self.port_draft != current {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if action_button(ui, "Save ports", Icon::Check, false, p, true).clicked() {
-                        match self.save_ports(settings) {
-                            Ok(()) => self.last_error = None,
-                            Err(e) => self.last_error = Some(e),
-                        }
-                    }
-                    if ghost_button(ui, "Revert", Icon::Close, p).clicked() {
-                        self.port_draft = current;
-                    }
-                });
             }
             if let Some(e) = &self.last_error {
                 ui.add_space(6.0);

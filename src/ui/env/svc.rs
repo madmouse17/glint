@@ -99,12 +99,19 @@ impl EnvState {
 
     /// The "Start" button of one installed version.
     pub(super) fn start_engine(&mut self, kind: Kind, ver: &str) -> Result<(), String> {
-        match engines::get(kind).run {
+        let result = match engines::get(kind).run {
             Run::Sql(_) => self.start_sql(kind, ver),
             Run::Simple(_) => self.start_simple(kind, ver),
             Run::Apache | Run::Nginx | Run::Frankenphp | Run::PhpPool => self.start_web(),
             Run::None => Ok(()),
-        }
+        };
+        self.recheck_after_start(result.is_ok());
+        result
+    }
+
+    /// Who holds the ports: now after a failed start, else once the new server had time to die.
+    fn recheck_after_start(&mut self, ok: bool) {
+        self.recheck_ports(if ok { Duration::from_secs(3) } else { Duration::ZERO });
     }
 
     pub(super) fn stop_engine(&mut self, kind: Kind, ver: &str) {
@@ -580,6 +587,7 @@ impl EnvState {
                 errors.push(e);
             }
         }
+        self.recheck_after_start(errors.is_empty());
         if errors.is_empty() {
             Ok(())
         } else {

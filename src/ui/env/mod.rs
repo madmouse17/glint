@@ -1,4 +1,5 @@
 mod apache;
+mod blockers;
 mod catalog;
 pub mod cli;
 mod dbtools;
@@ -286,6 +287,36 @@ pub struct EnvState {
     /// Last `cli::sync_external` run, and the config.conf / sites.tsv mtimes it saw.
     ext_at: std::time::Instant,
     ext_stamp: cli::Stamps,
+    /// Programs outside glint holding its ports, and a running "Stop <stack>".
+    blockers: blockers::Blockers,
+    /// Errors and results the app shows as its toast.
+    toasts: Toasts,
+}
+
+/// The app toast's feed: a new `last_error` once, and never the same text twice in a row.
+#[derive(Default)]
+struct Toasts {
+    seen_error: Option<String>,
+    last: Option<String>,
+    pending: Option<String>,
+}
+
+impl Toasts {
+    fn push(&mut self, text: String) {
+        if self.last.as_ref() != Some(&text) {
+            self.last = Some(text.clone());
+            self.pending = Some(text);
+        }
+    }
+
+    fn watch(&mut self, error: Option<&str>) {
+        if self.seen_error.as_deref() != error {
+            self.seen_error = error.map(String::from);
+            if let Some(e) = error {
+                self.push(e.to_string());
+            }
+        }
+    }
 }
 
 impl EnvState {
@@ -387,10 +418,13 @@ impl EnvState {
             new_project: None,
             ext_at: std::time::Instant::now(),
             ext_stamp: cli::stamps(),
+            blockers: blockers::Blockers::default(),
+            toasts: Toasts::default(),
         };
         if !gui {
             return state;
         }
+        state.recheck_ports(Duration::ZERO);
         state.check_ca();
         state.path_job(None);
         if let Err(e) = state.write_shims() {
@@ -666,6 +700,12 @@ impl EnvState {
         self.last_error.as_deref()
     }
 
+    /// The next text for the app's toast: a new error, a Stop result, an HTTPS hint.
+    pub fn take_toast(&mut self) -> Option<String> {
+        self.toasts.watch(self.last_error.as_deref());
+        self.toasts.pending.take()
+    }
+
     /// Reads the version list of `kind` from its source when the cache is missing or older
     /// than a day (`force`: now). Called only when a picker is open.
     fn ensure_index(&mut self, kind: Kind, force: bool) {
@@ -869,6 +909,7 @@ impl EnvState {
             }
         }
         self.ports_restart = running;
+        self.recheck_ports(Duration::ZERO);
         Ok(())
     }
 
@@ -1026,6 +1067,7 @@ impl EnvState {
         self.sup.tick();
         self.site_procs_tick(ctx);
         self.tunnels_tick(ctx);
+        self.blockers_tick(ctx);
         if self.stack_running() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
@@ -1205,6 +1247,40 @@ impl EnvState {
         }
     }
 
+    /// "glint's CA is not trusted" with Install CA (Sites page; Dashboard while a site has SSL).
+    pub fn ca_banner(&mut self, ui: &mut Ui, p: &Palette) {
+        if !self.mkcert_ready() || self.ca_trusted != Some(false) {
+            return;
+        }
+        p.banner(p.warning_fill)
+            .show_glass(ui, p, |ui| {
+                ui.horizontal(|ui| {
+                    let label = ui.label(
+                        RichText::new("glint's local CA is not trusted yet; HTTPS sites will show a browser warning.")
+                            .color(p.text)
+                            .size(11.0),
+                    );
+                    if let Some(note) = ssl::trust_note(&self.paths) {
+                        label.on_hover_text(note);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.ca_rx.is_none()
+                            && action_button(ui, "Install CA", Icon::Check, false, p, true).clicked()
+                        {
+                            // mkcert -install makes Windows show its own confirmation dialog.
+                            let (mkcert, paths) = (self.mkcert_exe(), self.paths.clone());
+                            let (tx, rx) = mpsc::channel();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(ssl::install_ca(&mkcert, &paths).map(|_| ssl::ca_installed(&paths)));
+                            });
+                            self.ca_rx = Some(rx);
+                        }
+                    });
+                });
+            });
+        ui.add_space(8.0);
+    }
+
     pub fn show_sites(&mut self, ui: &mut Ui, p: &Palette) {
         let p = *p;
         if let Some(error) = self.sites_error.clone() {
@@ -1229,36 +1305,7 @@ impl EnvState {
             ui.add_space(8.0);
         }
 
-        if self.mkcert_ready() && self.ca_trusted == Some(false) {
-            p.banner(p.warning_fill)
-                .show_glass(ui, &p, |ui| {
-                    ui.horizontal(|ui| {
-                        let label = ui.label(
-                            RichText::new("glint's local CA is not trusted yet; HTTPS sites will show a browser warning.")
-                                .color(p.text)
-                                .size(11.0),
-                        );
-                        if let Some(note) = ssl::trust_note(&self.paths) {
-                            label.on_hover_text(note);
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if self.ca_rx.is_none()
-                                && action_button(ui, "Install CA", Icon::Check, false, &p, true).clicked()
-                            {
-                                // mkcert -install makes Windows show its own confirmation dialog.
-                                let (mkcert, paths) = (self.mkcert_exe(), self.paths.clone());
-                                let (tx, rx) = mpsc::channel();
-                                std::thread::spawn(move || {
-                                    let _ = tx.send(ssl::install_ca(&mkcert, &paths).map(|_| ssl::ca_installed(&paths)));
-                                });
-                                self.ca_rx = Some(rx);
-                            }
-                        });
-                    });
-                });
-            ui.add_space(8.0);
-        }
-
+        self.ca_banner(ui, &p);
         self.show_error(ui, &p);
         self.show_notice(ui, &p);
         let mut action = None;
@@ -1932,6 +1979,10 @@ impl EnvState {
             Ok(()) => {
                 self.form = None;
                 self.last_error = None;
+                // Saving made its certificate; an untrusted CA means a browser warning.
+                if self.sites[index].ssl && self.ca_trusted == Some(false) {
+                    self.toasts.push(format!("Browsers will warn on https://{} until you click Install CA (top of the Sites page)", self.sites[index].host));
+                }
             }
             Err(e) => {
                 // sites.tsv already holds this site; retrying must update, not duplicate.
@@ -2240,6 +2291,24 @@ mod tests {
         assert!(validate_ports(&named(8080, 8443, 9931), 9100, &php).unwrap_err().contains("PHP 8.3.37"));
         assert!(validate_ports(&named(8080, 8443, 3306), 65000, &php).unwrap_err().contains("65535"));
         assert!(validate_ports(&named(0, 8443, 3306), 9100, &php).is_err());
+    }
+
+    /// A new error is toasted once; the same text never twice in a row.
+    #[test]
+    fn toast_feed() {
+        let mut t = super::Toasts::default();
+        t.watch(Some("port 80 busy"));
+        assert_eq!(t.pending.take().as_deref(), Some("port 80 busy"));
+        t.watch(Some("port 80 busy"));
+        assert_eq!(t.pending.take(), None, "the error is still there, not new");
+        t.watch(None);
+        t.watch(Some("port 80 busy"));
+        assert_eq!(t.pending.take(), None, "set again, but the last toast said the same");
+        t.push(String::from("Laragon stopped"));
+        t.watch(Some("MySQL failed"));
+        assert_eq!(t.pending.take().as_deref(), Some("MySQL failed"), "the newest wins");
+        t.watch(Some("port 80 busy"));
+        assert_eq!(t.pending.take().as_deref(), Some("port 80 busy"), "after another toast it shows again");
     }
 
     #[test]

@@ -655,6 +655,9 @@ impl App {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             self.env.instance_banner(ui, &p);
+                            if self.env.blocker_banner(ui, &p, self.page == Page::Dashboard) {
+                                self.page = Page::Ports;
+                            }
                             match self.page {
                                 Page::Dashboard => self.dashboard(ui),
                                 Page::Database => self.database(ui),
@@ -715,7 +718,9 @@ impl App {
                 p.card_frame()
                     .inner_margin(Margin::symmetric(14, 10))
                     .show_glass(ui, &p, |ui| {
-                        ui.label(RichText::new(text).color(p.text).font(theme::bold(12.5)));
+                        // Errors can be long: wrap instead of running off the window.
+                        ui.set_max_width(460.0);
+                        ui.add(egui::Label::new(RichText::new(text).color(p.text).font(theme::bold(12.5))).wrap());
                     });
             });
     }
@@ -744,6 +749,9 @@ impl eframe::App for App {
         self.hurl.tick(&ctx);
         self.updater.tick(&ctx);
         if let Some(text) = self.updater.take_toast() {
+            self.notify(&ctx, text);
+        }
+        if let Some(text) = self.env.take_toast() {
             self.notify(&ctx, text);
         }
         if self.updater.settings_changed() {
@@ -920,6 +928,10 @@ impl App {
         let sites = self.env.hurl_sites();
         let engines = self.env.installed_count();
         let mut go: Option<Page> = None;
+        self.env.sites_banner(ui, &p);
+        if self.env.any_ssl_site() {
+            self.env.ca_banner(ui, &p);
+        }
         p.card_frame()
             .inner_margin(20)
             .show_glass(ui, &p, |ui| {

@@ -315,6 +315,8 @@ pub struct MailView {
     tab: Tab,
     list_hidden: bool,
     confirm_all: bool,
+    /// The open message's Delete waits for "Delete message" or "Cancel".
+    confirm_one: bool,
     /// (ok, text) of the last action.
     note: Option<(bool, String)>,
 }
@@ -336,6 +338,7 @@ impl MailView {
             tab: Tab::Text,
             list_hidden: false,
             confirm_all: false,
+            confirm_one: false,
             note: None,
         }
     }
@@ -391,6 +394,7 @@ impl MailView {
         self.sel = Some(id.clone());
         self.msg = None;
         self.note = None;
+        self.confirm_one = false;
         self.spawn(ctx, move || Reply::Open(open(port, &id)));
     }
 
@@ -592,8 +596,23 @@ impl MailView {
                     self.note = Some((false, e));
                 }
             }
-            delete_it = ghost_button(ui, "Delete", Icon::Trash, p).clicked();
+            if !self.confirm_one && ghost_button(ui, "Delete", Icon::Trash, p).clicked() {
+                self.confirm_one = true;
+            }
         });
+        if self.confirm_one {
+            ui.horizontal_wrapped(|ui| {
+                badge(ui, "Confirm", p.danger_fill, p);
+                ui.label(RichText::new("Delete this message from Mailpit? It is gone for good.").color(p.text).size(11.0));
+                if action_button(ui, "Delete message", Icon::Trash, true, p, true).clicked() {
+                    self.confirm_one = false;
+                    delete_it = true;
+                }
+                if ghost_button(ui, "Cancel", Icon::Close, p).clicked() {
+                    self.confirm_one = false;
+                }
+            });
+        }
         if !msg.attachments.is_empty() {
             ui.add_space(4.0);
             for part in &msg.attachments {
@@ -780,7 +799,14 @@ mod tests {
             assert!(text.contains("hi there") && text.contains("Al <a@x.test>") && text.contains("1 unread"), "{text}");
             assert_eq!(text.contains("Pesanan #12"), !hidden, "{text}");
             assert!(text.contains("Save as…") && text.contains(if tab == Tab::Raw { "X-Long" } else { "pesanan Anda" }), "{text}");
+            assert!(text.contains("Delete") && !text.contains("Delete message"), "{text}");
         }
+        // Delete asks first: the confirm row replaces the button and fits too.
+        view.confirm_one = true;
+        let (right, text) = render(&mut view, 800.0, 3);
+        assert!(right <= 800.5, "confirm row reaches {right}");
+        assert!(text.contains("Delete message") && text.contains("gone for good") && text.contains("Cancel"), "{text}");
+        assert!(view.sel.is_some() && view.confirm_one, "showing the question deletes nothing");
         assert!(view.rx.try_recv().is_err(), "nothing was requested");
     }
 

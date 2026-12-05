@@ -178,9 +178,16 @@ pub fn pid_alive(pid: u32) -> bool {
 
 /// Stops a process and its children (`npm` starts `node`, `cmd` starts the program).
 pub fn kill_tree(pid: u32) {
+    kill(pid, true);
+}
+
+/// Stops a process; with `tree: false` its children keep running.
+pub fn kill(pid: u32, tree: bool) {
     #[cfg(windows)]
     {
-        let _ = run_hidden(Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]))
+        let pid = pid.to_string();
+        let args: &[&str] = if tree { &["/PID", &pid, "/T", "/F"] } else { &["/PID", &pid, "/F"] };
+        let _ = run_hidden(Command::new("taskkill").args(args))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -189,7 +196,8 @@ pub fn kill_tree(pid: u32) {
     #[cfg(not(windows))]
     {
         // Site processes start in their own process group (pgid = pid): signal the group.
-        for target in [format!("-{pid}"), pid.to_string()] {
+        let targets = if tree { vec![format!("-{pid}"), pid.to_string()] } else { vec![pid.to_string()] };
+        for target in targets {
             let _ = Command::new("kill").args(["-TERM", "--", &target]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
         }
     }

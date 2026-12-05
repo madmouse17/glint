@@ -2,6 +2,35 @@
 
 All notable changes to glint. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.12.0 - 2026-12-05
+
+### Added
+- **Port blockers, on every page**: when another program listens on a
+  port a glint service needs, a banner names it ("Ports 80, 443 (Apache)
+  and 3306 (MySQL) are held by Laragon (httpd.exe, mysqld.exe)") with
+  Change ports and, for a known stack, **Stop Laragon**. Checked in the
+  background at start, after Start, after saving ports and every 10 s
+  while shown.
+- **Stop a known stack** (Laragon, XAMPP, WampServer, FlyEnv, Laravel
+  Herd, MAMP) in one click: its control panel first, then MySQL/MariaDB
+  shut down cleanly with the stack's own `mysqladmin` (ended only if it
+  is still up after 20 s), then its other servers. Its terminal, editor
+  and HeidiSQL are left alone. Nothing is stopped without the click.
+- **Dashboard says why sites can't be opened** ("Apache and PHP 8.3 are
+  not running") with Start, or names the program holding their ports.
+- After an https site is saved while glint's CA is not trusted, a note
+  says browsers will warn until Install CA; the Install CA banner also
+  shows on the Dashboard.
+
+### Changed
+- Errors also show as a notification, so one from the top of a long page
+  is not missed; notifications wrap long text.
+- Ports page: unsaved changes show at the top with Save ports and
+  Revert, and the changed fields are marked.
+
+### Fixed
+- Mail: Delete of one message asks first.
+
 ## 0.11.0 - 2026-12-04
 
 ### Added
