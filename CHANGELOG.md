@@ -2,6 +2,13 @@
 
 All notable changes to glint. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.12.1 - 2026-12-07
+
+### Fixed
+- **Double-clicking `glint.exe` on Windows opens the window.** It used to
+  print an `ls` listing into a console that closed at once, so it only
+  flashed. Run from a terminal, glint still behaves like `ls`.
+
 ## 0.12.0 - 2026-12-05
 
 ### Added

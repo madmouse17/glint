@@ -53,6 +53,29 @@ struct Entry {
 
 /// `glint env ...` is the stack CLI; only that exact first word. `glint ./env` and
 /// `glint -- env` still list a file named `env`.
+/// True when this process is the only one on its console: Windows made the console for it,
+/// as for a double-click, rather than it being run from a terminal. Frees that console.
+#[cfg(all(windows, feature = "gui"))]
+fn launched_from_explorer() -> bool {
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    let mut pids = [0u32; 2];
+    // SAFETY: the buffer holds the 2 entries passed as its length.
+    let alone = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), 2) } == 1;
+    if alone {
+        // SAFETY: no handles to the console are held yet.
+        unsafe { FreeConsole() };
+    }
+    alone
+}
+
+#[cfg(all(not(windows), feature = "gui"))]
+fn launched_from_explorer() -> bool {
+    false
+}
+
 fn is_env_command(first: Option<&std::ffi::OsStr>) -> bool {
     first == Some(std::ffi::OsStr::new("env"))
 }
@@ -79,7 +102,14 @@ fn main() -> ExitCode {
     #[cfg(feature = "gui")]
     {
         let mut args = env::args_os().skip(1);
-        match args.next().as_deref() {
+        let first = args.next();
+        // Double-clicked in Explorer: no console of its own to print a listing into, so open
+        // the window (and drop the console Windows opened for it) instead of flashing an `ls`.
+        let first = match first {
+            None if launched_from_explorer() => Some(OsString::from("--ui")),
+            other => other,
+        };
+        match first.as_deref() {
             Some(flag) if flag == std::ffi::OsStr::new("--apply-hosts") => {
                 return match args.next() {
                     Some(file) => {

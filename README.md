@@ -98,7 +98,7 @@ glint --ui
    project) and press **Start**.
 3. Visit `http://<folder>.test`.
 
-Without `--ui` glint behaves like `ls`, so a shortcut or desktop entry should pass `--ui`.
+On Windows, double-clicking `glint.exe` opens the window. Run from a terminal without `--ui`, glint behaves like `ls`, so a shortcut or desktop entry on Linux and macOS should pass `--ui`.
 
 ## Features
 
