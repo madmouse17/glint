@@ -49,7 +49,7 @@ use std::time::Duration;
 
 use eframe::egui::{self, RichText, Ui};
 
-pub use doctor::ask_to_show;
+pub use doctor::{ask_to_show, Instance};
 pub use paths::{EnvPaths, Kind};
 
 use super::config::Settings;

@@ -2,6 +2,26 @@
 
 All notable changes to glint. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.12.2 - 2026-12-07
+
+### Added
+- **glint installs itself**, per user and without administrator rights.
+  Started from an unzipped download, it opens a setup window: **Install**
+  (Windows: `%LOCALAPPDATA%\Programs\glint` with a Start menu entry and
+  an optional Desktop shortcut; Linux: `~/.local/bin/glint` with an app
+  menu entry; macOS: `~/Applications/glint.app`), or **Update** an
+  installed copy, then the installed glint starts. A running glint must be
+  quit first; a start-at-login entry moves to the installed copy. **Run
+  without installing** still opens glint from where it is.
+- **Uninstall** in Settings > Tray and login: removes the installed copy,
+  its shortcuts and its login entry. Sites, engines, databases and
+  settings stay.
+- `glint --version`.
+
+### Fixed
+- A Start menu shortcut or the login entry no longer leaves an empty
+  console window open beside glint on Windows.
+
 ## 0.12.1 - 2026-12-07
 
 ### Fixed

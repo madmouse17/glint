@@ -35,6 +35,10 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
+<p align="center">
+  <img src="docs/screenshots/glint.png" alt="glint window: sidebar with Dashboard, Database, Services, Environment, Sites and more" width="900">
+</p>
+
 ---
 
 glint is a local development stack manager in the spirit of Laragon and FlyEnv. It is a
@@ -70,6 +74,21 @@ you can write to (glint updates itself in place).
 
 Each zip has a `.sha256` next to it and holds `glint` (`glint.exe`), `CHANGELOG.md`,
 `LICENSE.txt` and `OFL-Nunito.txt`.
+
+Then start it: double-click `glint.exe` on Windows, or run `./glint --ui` on Linux and macOS.
+Started from the unzipped folder, glint opens a small setup window first. **Install** copies
+it for your user only, no administrator rights needed, and starts the installed copy:
+
+| System | Installed to | Entry |
+|---|---|---|
+| Windows | `%LOCALAPPDATA%\Programs\glint\glint.exe` | Start menu, optional Desktop shortcut |
+| Linux | `~/.local/bin/glint` | App menu (`~/.local/share/applications/glint.desktop`) |
+| macOS | `~/Applications/glint.app` | Applications in your home folder, Spotlight |
+
+When glint is already installed, the same window offers **Update** instead (quit the running
+glint first: tray icon > Quit). **Run without installing** opens glint from where it is.
+**Settings > Tray and login > Uninstall** removes the installed copy, its shortcuts and its
+login entry; sites, engines, databases and settings stay.
 
 > [!NOTE]
 > The binaries are not code-signed yet.

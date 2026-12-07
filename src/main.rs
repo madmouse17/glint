@@ -51,8 +51,6 @@ struct Entry {
     is_dir: bool,
 }
 
-/// `glint env ...` is the stack CLI; only that exact first word. `glint ./env` and
-/// `glint -- env` still list a file named `env`.
 /// True when this process is the only one on its console: Windows made the console for it,
 /// as for a double-click, rather than it being run from a terminal. Frees that console.
 #[cfg(all(windows, feature = "gui"))]
@@ -76,6 +74,8 @@ fn launched_from_explorer() -> bool {
     false
 }
 
+/// `glint env ...` is the stack CLI; only that exact first word. `glint ./env` and
+/// `glint -- env` still list a file named `env`.
 fn is_env_command(first: Option<&std::ffi::OsStr>) -> bool {
     first == Some(std::ffi::OsStr::new("env"))
 }
@@ -122,6 +122,9 @@ fn main() -> ExitCode {
                 };
             }
             Some(flag) if flag == std::ffi::OsStr::new("--ui") => {
+                // A Start menu shortcut or the login entry also gives glint a console of its own:
+                // drop it, so no empty console window stays open beside the app.
+                launched_from_explorer();
                 ui::crash::install();
                 // `--tray`: launched at login, start hidden in the tray (or minimized).
                 let (flags, rest): (Vec<OsString>, Vec<OsString>) = args.partition(|a| a == "--tray");
@@ -152,6 +155,10 @@ fn main() -> ExitCode {
                 if s.starts_with('-') && s.len() > 1 {
                     if s == "--help" {
                         print_help();
+                        return ExitCode::SUCCESS;
+                    }
+                    if s == "--version" {
+                        println!("glint {}", env!("CARGO_PKG_VERSION"));
                         return ExitCode::SUCCESS;
                     }
                     if s.starts_with("--") {
@@ -227,6 +234,7 @@ fn print_help() {
     println!("  -R  recurse into directories");
     println!("  -d  list directories as entries");
     println!("  -1  one entry per line");
+    println!("  --version   print glint's version");
     #[cfg(feature = "gui")]
     println!("  --ui [DIR]  open the native desktop UI (--tray: start hidden in the tray)");
     #[cfg(feature = "gui")]

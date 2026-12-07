@@ -10,8 +10,7 @@ use std::process::Command;
 
 #[cfg(windows)]
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const LAUNCH_AGENT_ID: &str = "io.github.madmouse17.glint";
+pub(super) const LAUNCH_AGENT_ID: &str = "io.github.madmouse17.glint";
 
 /// Where the entry lives: a registry key on Windows, a file elsewhere. Tests point it at scratch.
 pub struct Login {
@@ -167,10 +166,18 @@ fn plist(exe: &Path) -> String {
     )
 }
 
-/// XDG autostart entry. Exec quoting per the Desktop Entry spec: `"`, `` ` ``, `$` and `\` are
-/// backslash-escaped inside the quotes, then every `\` is doubled for the string value; `%` is `%%`.
+/// XDG autostart entry.
 #[cfg_attr(not(any(all(unix, not(target_os = "macos")), test)), allow(dead_code))]
 fn desktop(exe: &Path) -> String {
+    let exec = desktop_exec(exe);
+    format!(
+        "[Desktop Entry]\nType=Application\nName=glint\nComment=Local dev stack\nExec={exec} --ui --tray\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+/// `exe` as the quoted program of a Desktop Entry `Exec=`: `"`, `` ` ``, `$` and `\` are
+/// backslash-escaped inside the quotes, then every `\` is doubled for the string value; `%` is `%%`.
+pub(super) fn desktop_exec(exe: &Path) -> String {
     let mut quoted = String::new();
     for c in exe.display().to_string().chars() {
         match c {
@@ -182,10 +189,7 @@ fn desktop(exe: &Path) -> String {
             _ => quoted.push(c),
         }
     }
-    let exec = quoted.replace('\\', "\\\\");
-    format!(
-        "[Desktop Entry]\nType=Application\nName=glint\nComment=Local dev stack\nExec=\"{exec}\" --ui --tray\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
-    )
+    format!("\"{}\"", quoted.replace('\\', "\\\\"))
 }
 
 #[cfg(test)]

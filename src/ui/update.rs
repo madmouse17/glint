@@ -171,7 +171,7 @@ fn mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_048_576.0)
 }
 
-fn old_path(target: &Path) -> PathBuf {
+pub(super) fn old_path(target: &Path) -> PathBuf {
     let stem = target.file_stem().unwrap_or_default().to_string_lossy();
     let ext = target.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     target.with_file_name(format!("{stem}.old{ext}"))
@@ -329,7 +329,7 @@ fn stage(rel: &Release, work: &Path, tx: &Sender<Msg>) -> Result<(), String> {
 }
 
 /// Move the current exe aside and copy the new one in; any failure puts the old exe back.
-fn swap(target: &Path, new: &Path) -> Result<(), String> {
+pub(super) fn swap(target: &Path, new: &Path) -> Result<(), String> {
     let old = old_path(target);
     let _ = fs::remove_file(&old);
     fs::rename(target, &old)

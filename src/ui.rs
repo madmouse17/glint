@@ -6,6 +6,7 @@ pub(crate) mod crash;
 mod embed;
 mod hurlpage;
 mod icons;
+mod install;
 mod login;
 mod projects;
 mod services;
@@ -155,6 +156,9 @@ struct App {
     tray_note: Option<String>,
     /// The OS login entry exists (read back from the OS, not config).
     login_on: bool,
+    /// This glint is the installed copy (Settings offers Uninstall); the Uninstall click waits for Confirm.
+    installed: Option<install::Layout>,
+    uninstall_confirm: bool,
     /// Quit from the tray or Ctrl+Q: the close is not turned into hiding.
     quitting: bool,
     /// The first close to the tray waits for its toast before hiding (window time).
@@ -170,6 +174,12 @@ struct App {
 /// `login`: started by the OS login entry (`--tray`).
 pub(crate) fn run(_start: Option<PathBuf>, login: bool) -> Result<(), String> {
     let (settings, warning) = Settings::load();
+    // Started from an unzipped download: the setup window installs or updates glint first.
+    if !login {
+        if let Some(layout) = install::offer() {
+            return install::run(layout, &settings);
+        }
+    }
     // Another glint manages this data root: bring its window back (it may be hidden in the tray).
     if env::ask_to_show(&env::EnvPaths::new(&settings.env_root).root) {
         return Ok(());
@@ -260,6 +270,8 @@ impl App {
             tray,
             tray_note,
             login_on,
+            installed: install::Layout::system().filter(install::Layout::is_current),
+            uninstall_confirm: false,
             quitting: false,
             hide_at: None,
             start_cmd,
@@ -1553,6 +1565,34 @@ impl App {
                         self.set_login(ui.ctx(), on);
                     }
                     ui.end_row();
+
+                    if let Some(layout) = self.installed.clone() {
+                        setting_label(ui, "Installed", "Sites, engines, databases and settings are kept", &p);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(layout.exe.display().to_string()).color(p.faint).size(10.0));
+                            if !self.uninstall_confirm {
+                                if ghost_button(ui, "Uninstall glint…", Icon::Trash, &p).clicked() {
+                                    self.uninstall_confirm = true;
+                                }
+                                return;
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                badge(ui, "Confirm", p.danger_fill, &p);
+                                ui.label(RichText::new("Remove glint, its shortcuts and login entry, then quit?").color(p.text).size(11.0));
+                                if action_button(ui, "Uninstall", Icon::Trash, true, &p, true).clicked() {
+                                    self.uninstall_confirm = false;
+                                    match install::uninstall(&layout) {
+                                        Ok(()) => self.quit(ui.ctx()),
+                                        Err(e) => self.notify(ui.ctx(), e),
+                                    }
+                                }
+                                if ghost_button(ui, "Cancel", Icon::Close, &p).clicked() {
+                                    self.uninstall_confirm = false;
+                                }
+                            });
+                        });
+                        ui.end_row();
+                    }
                 });
         });
         ui.add_space(12.0);
