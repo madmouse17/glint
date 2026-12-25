@@ -276,7 +276,12 @@ fn finish(kind: Kind, version: &str, file: &Path, paths: &EnvPaths, tx: &mpsc::S
         return Err(String::from("Rust installs through rustup: use Install… instead of a local file"));
     }
     let dest = place(kind, version, file, paths, tx, cancel)?;
-    if let Some(post) = engines::get(kind).post {
+    let engine = engines::get(kind);
+    // A zip unpacked without unzip (python3 -m zipfile) comes out without its execute bits.
+    for path in std::iter::once(engine.exe).chain(engine.shims.iter().map(|s| s.path)).filter(|p| !p.is_empty()) {
+        platform::make_executable(&engines::resolve(&dest, path));
+    }
+    if let Some(post) = engine.post {
         post(&dest)?;
     }
     Ok(dest)

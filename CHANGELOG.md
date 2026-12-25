@@ -21,6 +21,9 @@ All notable changes to glint. Versions follow [Semantic Versioning](https://semv
   an X display (also XWayland) it stays on X11, where the embedded DBX
   window and hiding to the tray work. A Wayland window cannot be hidden,
   so closing it to the tray minimizes it.
+- **Linux and macOS: more of the catalogue installs.** Bun, Deno, Go,
+  Caddy, cloudflared, Adminer, the Dart SDK and Android platform-tools
+  (Linux: x64 only), and on Linux the Java JDK. They were Windows-only.
 
 ### Changed
 - **Every page shows in the sidebar at the default window size.** The

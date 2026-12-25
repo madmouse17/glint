@@ -613,6 +613,14 @@ const FRANKENPHP_SHIMS: &[Shim] = &[shim("frankenphp", "frankenphp"), shim("fran
 #[cfg(not(windows))]
 const FRANKENPHP_SHIMS: &[Shim] = &[shim("frankenphp", "frankenphp"), shim("frankenphp-php", "bin/php")];
 const MKCERT_FILE: &str = if cfg!(windows) { "mkcert.exe" } else { "mkcert" };
+const CLOUDFLARED_FILE: &str = if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" };
+/// Every stable Dart SDK release, from the listing of its archive bucket.
+const DART_INDEX: Index = Index::Scan {
+    url: "https://storage.googleapis.com/storage/v1/b/dart-archive/o?prefix=channels/stable/release/&delimiter=/",
+    prefix: "\"channels/stable/release/",
+    suffix: "/\"",
+    must: ".",
+};
 
 pub static ENGINES: &[Engine] = &[
     Engine {
@@ -1264,25 +1272,25 @@ pub static ENGINES: &[Engine] = &[
         exe: "bun",
         shims: &[shim("bun", "bun")],
         env: &[("BUN_INSTALL", "{root}/data/bun")],
-        sources: &[src(
-            "windows",
-            "x86_64",
-            Index::Github { repo: "oven-sh/bun", tag: "bun-v{v}" },
-            "https://github.com/oven-sh/bun/releases/download/bun-v{v}/bun-windows-x64.zip",
-            &[pin("1.4.5", "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-windows-x64.zip", None)],
-        )],
+        sources: &[
+            src("windows", "x86_64", Index::Github { repo: "oven-sh/bun", tag: "bun-v{v}" }, "https://github.com/oven-sh/bun/releases/download/bun-v{v}/bun-windows-x64.zip", &[pin("1.4.5", "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-windows-x64.zip", None)]),
+            src("linux", "x86_64", Index::Github { repo: "oven-sh/bun", tag: "bun-v{v}" }, "https://github.com/oven-sh/bun/releases/download/bun-v{v}/bun-linux-x64.zip", &[pin("1.4.5", "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip", None)]),
+            src("linux", "aarch64", Index::Github { repo: "oven-sh/bun", tag: "bun-v{v}" }, "https://github.com/oven-sh/bun/releases/download/bun-v{v}/bun-linux-aarch64.zip", &[pin("1.4.5", "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-aarch64.zip", None)]),
+            src("macos", "x86_64", Index::Github { repo: "oven-sh/bun", tag: "bun-v{v}" }, "https://github.com/oven-sh/bun/releases/download/bun-v{v}/bun-darwin-x64.zip", &[pin("1.4.5", "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-darwin-x64.zip", None)]),
+            src("macos", "aarch64", Index::Github { repo: "oven-sh/bun", tag: "bun-v{v}" }, "https://github.com/oven-sh/bun/releases/download/bun-v{v}/bun-darwin-aarch64.zip", &[pin("1.4.5", "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-darwin-aarch64.zip", None)]),
+        ],
         ..tool(Kind::Bun, "bun", "Bun", "JavaScript runtime and package manager", Group::Runtime)
     },
     Engine {
         exe: "deno",
         shims: &[shim("deno", "deno")],
-        sources: &[src(
-            "windows",
-            "x86_64",
-            Index::Github { repo: "denoland/deno", tag: "v{v}" },
-            "https://github.com/denoland/deno/releases/download/v{v}/deno-x86_64-pc-windows-msvc.zip",
-            &[pin("2.9.8", "https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-pc-windows-msvc.zip", None)],
-        )],
+        sources: &[
+            src("windows", "x86_64", Index::Github { repo: "denoland/deno", tag: "v{v}" }, "https://github.com/denoland/deno/releases/download/v{v}/deno-x86_64-pc-windows-msvc.zip", &[pin("2.9.8", "https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-pc-windows-msvc.zip", None)]),
+            src("linux", "x86_64", Index::Github { repo: "denoland/deno", tag: "v{v}" }, "https://github.com/denoland/deno/releases/download/v{v}/deno-x86_64-unknown-linux-gnu.zip", &[pin("2.9.8", "https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-unknown-linux-gnu.zip", None)]),
+            src("linux", "aarch64", Index::Github { repo: "denoland/deno", tag: "v{v}" }, "https://github.com/denoland/deno/releases/download/v{v}/deno-aarch64-unknown-linux-gnu.zip", &[pin("2.9.8", "https://github.com/denoland/deno/releases/download/v2.9.8/deno-aarch64-unknown-linux-gnu.zip", None)]),
+            src("macos", "x86_64", Index::Github { repo: "denoland/deno", tag: "v{v}" }, "https://github.com/denoland/deno/releases/download/v{v}/deno-x86_64-apple-darwin.zip", &[pin("2.9.8", "https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-apple-darwin.zip", None)]),
+            src("macos", "aarch64", Index::Github { repo: "denoland/deno", tag: "v{v}" }, "https://github.com/denoland/deno/releases/download/v{v}/deno-aarch64-apple-darwin.zip", &[pin("2.9.8", "https://github.com/denoland/deno/releases/download/v2.9.8/deno-aarch64-apple-darwin.zip", None)]),
+        ],
         ..tool(Kind::Deno, "deno", "Deno", "JavaScript and TypeScript runtime", Group::Runtime)
     },
     Engine {
@@ -1290,13 +1298,13 @@ pub static ENGINES: &[Engine] = &[
         files: &[("go", ".zip")],
         shims: &[shim("go", "bin/go"), shim("gofmt", "bin/gofmt")],
         env: &[("GOROOT", "")],
-        sources: &[src(
-            "windows",
-            "x86_64",
-            Index::Go { os: "windows", arch: "amd64" },
-            "https://go.dev/dl/go{v}.windows-amd64.zip",
-            &[pin("1.27.4", "https://go.dev/dl/go1.27.4.windows-amd64.zip", None)],
-        )],
+        sources: &[
+            src("windows", "x86_64", Index::Go { os: "windows", arch: "amd64" }, "https://go.dev/dl/go{v}.windows-amd64.zip", &[pin("1.27.4", "https://go.dev/dl/go1.27.4.windows-amd64.zip", None)]),
+            src("linux", "x86_64", Index::Go { os: "linux", arch: "amd64" }, "https://go.dev/dl/go{v}.linux-amd64.tar.gz", &[pin("1.27.4", "https://go.dev/dl/go1.27.4.linux-amd64.tar.gz", None)]),
+            src("linux", "aarch64", Index::Go { os: "linux", arch: "arm64" }, "https://go.dev/dl/go{v}.linux-arm64.tar.gz", &[pin("1.27.4", "https://go.dev/dl/go1.27.4.linux-arm64.tar.gz", None)]),
+            src("macos", "x86_64", Index::Go { os: "darwin", arch: "amd64" }, "https://go.dev/dl/go{v}.darwin-amd64.tar.gz", &[pin("1.27.4", "https://go.dev/dl/go1.27.4.darwin-amd64.tar.gz", None)]),
+            src("macos", "aarch64", Index::Go { os: "darwin", arch: "arm64" }, "https://go.dev/dl/go{v}.darwin-arm64.tar.gz", &[pin("1.27.4", "https://go.dev/dl/go1.27.4.darwin-arm64.tar.gz", None)]),
+        ],
         ..tool(Kind::Go, "go", "Go", "Go toolchain", Group::Runtime)
     },
     Engine {
@@ -1315,17 +1323,18 @@ pub static ENGINES: &[Engine] = &[
         ..tool(Kind::Zig, "zig", "Zig", "Zig compiler; zig cc builds C and C++ too", Group::Runtime)
     },
     Engine {
-        single: "cloudflared.exe",
+        single: CLOUDFLARED_FILE,
         exe: "cloudflared",
         shims: &[shim("cloudflared", "cloudflared")],
         note: "installable; no service control yet (use the cloudflared shim for a quick tunnel)",
-        sources: &[src(
-            "windows",
-            "x86_64",
-            Index::Github { repo: "cloudflare/cloudflared", tag: "{v}" },
-            "https://github.com/cloudflare/cloudflared/releases/download/{v}/cloudflared-windows-amd64.exe",
-            &[pin("2026.11.2", "https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-windows-amd64.exe", None)],
-        )],
+        // Linux: the bare binary. macOS: a .tgz holding `cloudflared`.
+        sources: &[
+            src("windows", "x86_64", Index::Github { repo: "cloudflare/cloudflared", tag: "{v}" }, "https://github.com/cloudflare/cloudflared/releases/download/{v}/cloudflared-windows-amd64.exe", &[pin("2026.11.2", "https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-windows-amd64.exe", None)]),
+            src("linux", "x86_64", Index::Github { repo: "cloudflare/cloudflared", tag: "{v}" }, "https://github.com/cloudflare/cloudflared/releases/download/{v}/cloudflared-linux-amd64", &[pin("2026.11.2", "https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-linux-amd64", None)]),
+            src("linux", "aarch64", Index::Github { repo: "cloudflare/cloudflared", tag: "{v}" }, "https://github.com/cloudflare/cloudflared/releases/download/{v}/cloudflared-linux-arm64", &[pin("2026.11.2", "https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-linux-arm64", None)]),
+            src("macos", "x86_64", Index::Github { repo: "cloudflare/cloudflared", tag: "{v}" }, "https://github.com/cloudflare/cloudflared/releases/download/{v}/cloudflared-darwin-amd64.tgz", &[pin("2026.11.2", "https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-darwin-amd64.tgz", None)]),
+            src("macos", "aarch64", Index::Github { repo: "cloudflare/cloudflared", tag: "{v}" }, "https://github.com/cloudflare/cloudflared/releases/download/{v}/cloudflared-darwin-arm64.tgz", &[pin("2026.11.2", "https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-darwin-arm64.tgz", None)]),
+        ],
         ..tool(Kind::Cloudflared, "cloudflared", "cloudflared", "Cloudflare tunnel client", Group::Tool)
     },
     Engine {
@@ -1333,16 +1342,12 @@ pub static ENGINES: &[Engine] = &[
         exe: "adminer.php",
         files: &[("adminer-", ".php")],
         note: "installable; not served by the stack yet (copy adminer.php into a site folder)",
-        sources: &[Source {
-            arch: "any",
-            ..src(
-                "windows",
-                "any",
-                Index::Github { repo: "vrana/adminer", tag: "v{v}" },
-                "https://github.com/vrana/adminer/releases/download/v{v}/adminer-{v}.php",
-                &[pin("6.3.1", "https://github.com/vrana/adminer/releases/download/v6.3.1/adminer-6.3.1.php", None)],
-            )
-        }],
+        // One PHP file, the same on every OS.
+        sources: &[
+            src("windows", "any", Index::Github { repo: "vrana/adminer", tag: "v{v}" }, "https://github.com/vrana/adminer/releases/download/v{v}/adminer-{v}.php", &[pin("6.3.1", "https://github.com/vrana/adminer/releases/download/v6.3.1/adminer-6.3.1.php", None)]),
+            src("linux", "any", Index::Github { repo: "vrana/adminer", tag: "v{v}" }, "https://github.com/vrana/adminer/releases/download/v{v}/adminer-{v}.php", &[pin("6.3.1", "https://github.com/vrana/adminer/releases/download/v6.3.1/adminer-6.3.1.php", None)]),
+            src("macos", "any", Index::Github { repo: "vrana/adminer", tag: "v{v}" }, "https://github.com/vrana/adminer/releases/download/v{v}/adminer-{v}.php", &[pin("6.3.1", "https://github.com/vrana/adminer/releases/download/v6.3.1/adminer-6.3.1.php", None)]),
+        ],
         ..tool(Kind::Adminer, "adminer", "Adminer", "Database admin in one PHP file", Group::Tool)
     },
     Engine {
@@ -1350,31 +1355,56 @@ pub static ENGINES: &[Engine] = &[
         files: &[("caddy_", ".zip")],
         shims: &[shim("caddy", "caddy")],
         note: "installable; no service control yet (not a per-site web server choice)",
-        sources: &[src(
-            "windows",
-            "x86_64",
-            Index::Github { repo: "caddyserver/caddy", tag: "v{v}" },
-            "https://github.com/caddyserver/caddy/releases/download/v{v}/caddy_{v}_windows_amd64.zip",
-            &[pin("2.11.9", "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_windows_amd64.zip", None)],
-        )],
+        sources: &[
+            src("windows", "x86_64", Index::Github { repo: "caddyserver/caddy", tag: "v{v}" }, "https://github.com/caddyserver/caddy/releases/download/v{v}/caddy_{v}_windows_amd64.zip", &[pin("2.11.9", "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_windows_amd64.zip", None)]),
+            src("linux", "x86_64", Index::Github { repo: "caddyserver/caddy", tag: "v{v}" }, "https://github.com/caddyserver/caddy/releases/download/v{v}/caddy_{v}_linux_amd64.tar.gz", &[pin("2.11.9", "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz", None)]),
+            src("linux", "aarch64", Index::Github { repo: "caddyserver/caddy", tag: "v{v}" }, "https://github.com/caddyserver/caddy/releases/download/v{v}/caddy_{v}_linux_arm64.tar.gz", &[pin("2.11.9", "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_arm64.tar.gz", None)]),
+            src("macos", "x86_64", Index::Github { repo: "caddyserver/caddy", tag: "v{v}" }, "https://github.com/caddyserver/caddy/releases/download/v{v}/caddy_{v}_mac_amd64.tar.gz", &[pin("2.11.9", "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_mac_amd64.tar.gz", None)]),
+            src("macos", "aarch64", Index::Github { repo: "caddyserver/caddy", tag: "v{v}" }, "https://github.com/caddyserver/caddy/releases/download/v{v}/caddy_{v}_mac_arm64.tar.gz", &[pin("2.11.9", "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_mac_arm64.tar.gz", None)]),
+        ],
         ..tool(Kind::Caddy, "caddy", "Caddy", "Web server with automatic HTTPS", Group::Web)
     },
     Engine {
         exe: "bin/dart",
         files: &[],
         shims: &[shim("dart", "bin/dart")],
-        sources: &[src(
-            "windows",
-            "x86_64",
-            Index::Scan {
-                url: "https://storage.googleapis.com/storage/v1/b/dart-archive/o?prefix=channels/stable/release/&delimiter=/",
-                prefix: "\"channels/stable/release/",
-                suffix: "/\"",
-                must: ".",
-            },
-            "https://storage.googleapis.com/dart-archive/channels/stable/release/{v}/sdk/dartsdk-windows-x64-release.zip",
-            &[pin("3.14.2", "https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.2/sdk/dartsdk-windows-x64-release.zip", None)],
-        )],
+        sources: &[
+            src(
+                "windows",
+                "x86_64",
+                DART_INDEX,
+                "https://storage.googleapis.com/dart-archive/channels/stable/release/{v}/sdk/dartsdk-windows-x64-release.zip",
+                &[pin("3.14.2", "https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.2/sdk/dartsdk-windows-x64-release.zip", None)],
+            ),
+            src(
+                "linux",
+                "x86_64",
+                DART_INDEX,
+                "https://storage.googleapis.com/dart-archive/channels/stable/release/{v}/sdk/dartsdk-linux-x64-release.zip",
+                &[pin("3.14.2", "https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.2/sdk/dartsdk-linux-x64-release.zip", None)],
+            ),
+            src(
+                "linux",
+                "aarch64",
+                DART_INDEX,
+                "https://storage.googleapis.com/dart-archive/channels/stable/release/{v}/sdk/dartsdk-linux-arm64-release.zip",
+                &[pin("3.14.2", "https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.2/sdk/dartsdk-linux-arm64-release.zip", None)],
+            ),
+            src(
+                "macos",
+                "x86_64",
+                DART_INDEX,
+                "https://storage.googleapis.com/dart-archive/channels/stable/release/{v}/sdk/dartsdk-macos-x64-release.zip",
+                &[pin("3.14.2", "https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.2/sdk/dartsdk-macos-x64-release.zip", None)],
+            ),
+            src(
+                "macos",
+                "aarch64",
+                DART_INDEX,
+                "https://storage.googleapis.com/dart-archive/channels/stable/release/{v}/sdk/dartsdk-macos-arm64-release.zip",
+                &[pin("3.14.2", "https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.2/sdk/dartsdk-macos-arm64-release.zip", None)],
+            ),
+        ],
         ..tool(Kind::Dart, "dart", "Dart SDK", "Standalone Dart; owns the dart shim when installed", Group::Runtime)
     },
     Engine {
@@ -1404,17 +1434,42 @@ pub static ENGINES: &[Engine] = &[
         files: &[],
         shims: &[shim("java", "bin/java"), shim("javac", "bin/javac"), shim("jar", "bin/jar")],
         env: &[("JAVA_HOME", "")],
-        sources: &[src(
-            "windows",
-            "x86_64",
-            Index::Temurin { os: "windows", arch: "x64" },
-            "",
-            &[pin(
-                "21.0.13.1",
-                "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13.1_2.zip",
-                Some("bbebea1469996b276683c9299c227b294f85c847039c82633218186a4ad4fbf2"),
-            )],
-        )],
+        // No macOS yet: its archive keeps the JDK under Contents/Home, which `exe` does not describe.
+        sources: &[
+            src(
+                "windows",
+                "x86_64",
+                Index::Temurin { os: "windows", arch: "x64" },
+                "",
+                &[pin(
+                    "21.0.13.1",
+                    "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13.1_2.zip",
+                    Some("bbebea1469996b276683c9299c227b294f85c847039c82633218186a4ad4fbf2"),
+                )],
+            ),
+            src(
+                "linux",
+                "x86_64",
+                Index::Temurin { os: "linux", arch: "x64" },
+                "",
+                &[pin(
+                    "21.0.13.1",
+                    "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz",
+                    Some("bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e"),
+                )],
+            ),
+            src(
+                "linux",
+                "aarch64",
+                Index::Temurin { os: "linux", arch: "aarch64" },
+                "",
+                &[pin(
+                    "21.0.13.1",
+                    "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_aarch64_linux_hotspot_21.0.13.1_2.tar.gz",
+                    Some("8c72816a6b308842d5ed1f13e5826b69c567da4784f7238d7e800efa71fe54b1"),
+                )],
+            ),
+        ],
         ..tool(Kind::Jdk, "jdk", "Java JDK", "Eclipse Temurin (OpenJDK)", Group::Runtime)
     },
     Engine {
@@ -1438,13 +1493,30 @@ pub static ENGINES: &[Engine] = &[
         exe: "adb",
         files: &[("platform-tools_r", ".zip")],
         shims: &[shim("adb", "adb"), shim("fastboot", "fastboot")],
-        sources: &[src(
-            "windows",
-            "x86_64",
-            Index::Scan { url: "https://dl.google.com/android/repository/repository2-3.xml", prefix: "platform-tools_r", suffix: "-win.zip", must: "" },
-            "https://dl.google.com/android/repository/platform-tools_r{v}-win.zip",
-            &[pin("37.0.3", "https://dl.google.com/android/repository/platform-tools_r37.0.3-win.zip", None)],
-        )],
+        // Google builds adb for x86_64 Linux only; the macOS archive is universal.
+        sources: &[
+            src(
+                "windows",
+                "x86_64",
+                Index::Scan { url: "https://dl.google.com/android/repository/repository2-3.xml", prefix: "platform-tools_r", suffix: "-win.zip", must: "" },
+                "https://dl.google.com/android/repository/platform-tools_r{v}-win.zip",
+                &[pin("37.0.3", "https://dl.google.com/android/repository/platform-tools_r37.0.3-win.zip", None)],
+            ),
+            src(
+                "linux",
+                "x86_64",
+                Index::Scan { url: "https://dl.google.com/android/repository/repository2-3.xml", prefix: "platform-tools_r", suffix: "-linux.zip", must: "" },
+                "https://dl.google.com/android/repository/platform-tools_r{v}-linux.zip",
+                &[pin("37.0.3", "https://dl.google.com/android/repository/platform-tools_r37.0.3-linux.zip", None)],
+            ),
+            src(
+                "macos",
+                "any",
+                Index::Scan { url: "https://dl.google.com/android/repository/repository2-3.xml", prefix: "platform-tools_r", suffix: "-darwin.zip", must: "" },
+                "https://dl.google.com/android/repository/platform-tools_r{v}-darwin.zip",
+                &[pin("37.0.3", "https://dl.google.com/android/repository/platform-tools_r37.0.3-darwin.zip", None)],
+            ),
+        ],
         ..tool(Kind::PlatformTools, "platform-tools", "Android platform-tools", "adb and fastboot", Group::Runtime)
     },
     Engine {

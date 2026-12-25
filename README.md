@@ -135,7 +135,10 @@ On Windows, double-clicking `glint.exe` opens the window. Run from a terminal wi
 Per engine: active and default version, editable ports, start with the stack, a config
 editor with backup and validation, and a log tail. Shims for the active versions live in one
 `bin` folder, which a button can add to your user PATH. Not every engine has a build for
-every OS; the Environment page says so.
+every OS; the Environment page says so. Windows has them all. Linux and macOS do not have
+Nginx, MariaDB, PostgreSQL, MongoDB, Redis, Memcached, Python (uv installs Pythons),
+Flutter and the Android command-line tools yet; macOS also lacks the Java JDK, and Android
+platform-tools on Linux is x64 only.
 
 ### Sites
 
