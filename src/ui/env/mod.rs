@@ -1362,39 +1362,47 @@ impl EnvState {
                             {
                                 action = Some(SiteAction::Delete(idx));
                             }
-                        } else if ghost_button(ui, "Delete", Icon::Trash, &p).clicked() {
-                            action = Some(SiteAction::AskDelete(site.host.clone()));
-                        }
-                        if ghost_button(ui, "Edit", Icon::Settings, &p).clicked() {
-                            action = Some(SiteAction::Edit(idx));
-                        }
-                        if ghost_button(ui, "Open", Icon::External, &p).clicked() {
-                            action = Some(SiteAction::Open(idx));
-                        }
-                        if ghost_button(ui, "Terminal", Icon::Terminal, &p).clicked() {
-                            action = Some(SiteAction::Terminal(idx));
-                        }
-                        if ghost_button(ui, "Export glint.json", Icon::Download, &p)
-                            .on_hover_text("Write this site's versions, server and processes to glint.json in the project folder (glint env up reads it)")
-                            .clicked()
-                        {
-                            action = Some(SiteAction::Export(idx));
-                        }
-                        if ghost_button(ui, "Share", Icon::Globe, &p).clicked() {
-                            tool = Some(sitetools::ToolAction::Toggle(site.host.clone(), sitetools::Tool::Share));
-                        }
-                        if ghost_button(ui, "Mail", Icon::Send, &p).clicked() {
-                            tool = Some(sitetools::ToolAction::Toggle(site.host.clone(), sitetools::Tool::Mail));
+                        } else {
+                            // Three controls, so the address keeps its room: the rest is one click away.
+                            egui::ComboBox::from_id_salt(("site-more", idx)).selected_text("More").width(64.0).show_ui(ui, |ui| {
+                                if ui.selectable_label(false, "Terminal in the project folder").clicked() {
+                                    action = Some(SiteAction::Terminal(idx));
+                                }
+                                if ui.selectable_label(false, "Send mail to Mailpit…").clicked() {
+                                    tool = Some(sitetools::ToolAction::Toggle(site.host.clone(), sitetools::Tool::Mail));
+                                }
+                                if ui.selectable_label(false, "Share on the internet…").clicked() {
+                                    tool = Some(sitetools::ToolAction::Toggle(site.host.clone(), sitetools::Tool::Share));
+                                }
+                                if ui
+                                    .selectable_label(false, "Export glint.json")
+                                    .on_hover_text("Write this site's versions, server and processes to glint.json in the project folder (glint env up reads it)")
+                                    .clicked()
+                                {
+                                    action = Some(SiteAction::Export(idx));
+                                }
+                                ui.separator();
+                                if ui.selectable_label(false, RichText::new("Delete site…").color(p.danger)).clicked() {
+                                    action = Some(SiteAction::AskDelete(site.host.clone()));
+                                }
+                            });
+                            if ghost_button(ui, "Edit", Icon::Settings, &p).clicked() {
+                                action = Some(SiteAction::Edit(idx));
+                            }
+                            if action_button(ui, "Open", Icon::External, false, &p, true).on_hover_text("Open the site in the browser").clicked() {
+                                action = Some(SiteAction::Open(idx));
+                            }
                         }
                         // Buttons first, then the texts in the space that is left: long paths are cut, not overlapped.
                         ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                             let url = self.site_http(site);
                             ui.add(egui::Label::new(RichText::new(url).color(p.text).font(super::theme::bold(12.5))).truncate());
                             let kind = match &site.proxy {
-                                Some(proxy) => format!("→ {}", proxy.short()),
+                                Some(proxy) => format!("proxy to {}", proxy.short()),
                                 None if site.web == Web::Frankenphp => {
                                     format!("{fp_php}{}", if site.worker { " — worker mode" } else { "" })
                                 }
+                                None if site.php.is_empty() => String::from("default PHP"),
                                 None => format!("PHP {}", site.php),
                             };
                             let detail = format!(

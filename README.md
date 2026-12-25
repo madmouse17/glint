@@ -223,7 +223,7 @@ naming the `glint env install` command.
 starts the site processes; running it again changes nothing. It never downloads by itself:
 missing versions are listed with their install commands. `glint env down` stops the
 project's site processes, and `glint env init` writes `glint.json` for an existing site
-(also *Export glint.json* on the Sites page).
+(also *More > Export glint.json* on a site's row).
 
 ## MCP server
 

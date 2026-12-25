@@ -32,6 +32,21 @@ All notable changes to glint. Versions follow [Semantic Versioning](https://semv
 - "Import from Laragon" on the Dashboard is **Import sites**: the import
   also reads FlyEnv and Herd.
 - The settings file and its folder moved from the DBX card to Workspace.
+- **Sites: each row is Open, Edit and More.** Terminal, mail settings,
+  Share, Export glint.json and Delete are under **More**; with seven
+  buttons a row the address was cut down to a few letters.
+- **Doctor lists what needs a hand first**, then the passes. Advice in
+  words is a line of text; only commands keep the copy field. The row
+  about Windows-only checks is gone on Linux and macOS.
+- **Catalogue: only engines this OS can install are rows.** The others
+  are one line of names per group. **Install from file…** sits in the
+  Catalogue header.
+- Environment: the per-service ticks say what they do ("Start and Stop
+  include:"), and Start stack is the accent button while nothing runs.
+- Ports: a busy port of a service that is not installed is one quiet
+  line, not a warning that points at a field that is not there.
+- Logs opens on the first log; a site with one log file has no "all
+  files" entry.
 
 ### Fixed
 - Settings' **Revert** did nothing and its "Unsaved" badge never showed.
@@ -43,6 +58,9 @@ All notable changes to glint. Versions follow [Semantic Versioning](https://semv
   a directory is reported instead of ignored.
 - PHP 8.3.37 for Windows is fetched from the `archives/` folder it moved
   to, so its size is known before the download starts.
+- Doctor's hosts button said "UAC" on Linux and macOS.
+- A proxy site's detail line showed an empty box where an arrow was
+  meant; it reads "proxy to :5173" now.
 - The unit tests pass on Linux and macOS again (a Windows path was split
   with the host's separator), and the weekly link check follows the same
   fallback URLs as an install.

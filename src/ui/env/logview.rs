@@ -348,6 +348,16 @@ impl LogView {
     }
 }
 
+/// What the page shows when nothing is picked yet: the first site's log (all of them when it
+/// has several), else glint's first.
+fn first_pick(sites: &[(String, Vec<Source>)], glint: &[Source]) -> Option<Sel> {
+    sites
+        .iter()
+        .find(|(_, files)| !files.is_empty())
+        .map(|(host, files)| if files.len() == 1 { Sel::File(files[0].clone()) } else { Sel::Site(host.clone()) })
+        .or_else(|| glint.first().map(|src| Sel::File(src.clone())))
+}
+
 impl EnvState {
     /// glint's own logs, then every site with its framework logs.
     pub(super) fn log_sources(&self) -> (Vec<Source>, Vec<(String, Vec<Source>)>) {
@@ -361,6 +371,9 @@ impl EnvState {
         let (glint, sites) = self.log_sources();
         let mut pick: Option<Sel> = None;
         let lv = &mut self.logs_view;
+        if lv.sel.is_none() {
+            pick = first_pick(&sites, &glint);
+        }
         let height = rest_height(ui);
         ui.horizontal_top(|ui| {
             if lv.sources_hidden && icon_button(ui, Icon::ArrowRight, "Show the list of logs", p).clicked() {
@@ -384,7 +397,8 @@ impl EnvState {
                         ui.label(RichText::new(host).color(p.text).font(super::super::theme::bold(12.0)));
                         {
                             let sel = Sel::Site(host.clone());
-                            if ui.selectable_label(lv.sel.as_ref() == Some(&sel), RichText::new(format!("All {} file(s), by time", files.len())).size(11.0)).clicked() {
+                            // One file: "all of them" would be the same list twice.
+                            if files.len() > 1 && ui.selectable_label(lv.sel.as_ref() == Some(&sel), RichText::new(format!("All {} files, by time", files.len())).size(11.0)).clicked() {
                                 pick = Some(sel);
                             }
                             for src in files {
@@ -573,6 +587,18 @@ impl EnvState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_opens_on_the_first_log() {
+        let src = |label: &str| Source { label: label.to_string(), path: PathBuf::from(label), format: Format::Plain };
+        let quiet = (String::from("quiet.test"), Vec::new());
+        let one = (String::from("one.test"), vec![src("laravel.log")]);
+        let two = (String::from("two.test"), vec![src("a.log"), src("b.log")]);
+        assert_eq!(first_pick(&[quiet.clone(), one.clone(), two.clone()], &[src("mailpit.log")]), Some(Sel::File(src("laravel.log"))));
+        assert_eq!(first_pick(&[two, one], &[]), Some(Sel::Site(String::from("two.test"))));
+        assert_eq!(first_pick(&[quiet.clone()], &[src("mailpit.log")]), Some(Sel::File(src("mailpit.log"))));
+        assert_eq!(first_pick(&[quiet], &[]), None);
+    }
 
     const LARAVEL: &str = "[2026-12-01 10:00:00] local.INFO: User logged in {\"id\":1}\n\
 [2026-12-01 10:00:05] local.ERROR: SQLSTATE[42S02]: Base table or view not found: 1146 Table 'app.users' doesn't exist {\"exception\":\"[object] (Illuminate\\\\Database\\\\QueryException(code: 42S02): SQLSTATE[42S02] at D:\\\\app\\\\vendor\\\\laravel\\\\framework\\\\src\\\\Illuminate\\\\Database\\\\Connection.php:825)\n\
