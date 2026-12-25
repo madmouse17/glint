@@ -16,6 +16,7 @@ const CLIENTS: &[(&str, &str)] = &[
     ("GitHub Copilot CLI", "copilot"),
     ("Gemini CLI", "gemini"),
     ("OpenCode", "opencode"),
+    ("Oh My Pi", "omp"),
     ("Kimi", "kimi"),
     ("Hermes", "hermes"),
     ("Ollama", "ollama"),
@@ -65,11 +66,12 @@ impl AiState {
                 path: which(command),
             });
         }
-        let candidates: [(&'static str, PathBuf); 6] = [
+        let candidates: [(&'static str, PathBuf); 7] = [
             ("Claude Code", home.join(".claude.json")),
             ("Claude Desktop", claude_desktop_config(&home)),
             ("Codex", home.join(".codex/config.toml")),
             ("Cursor", home.join(".cursor/mcp.json")),
+            ("Oh My Pi", omp_config(&home)),
             (
                 "OpenCode",
                 home.join(".config/opencode/opencode.json"),
@@ -129,12 +131,12 @@ impl AiState {
         self.config(label).map(|m| m.path.clone())
     }
 
-    /// glint's own MCP server: the command line, Claude Desktop and Cursor (edited here: both
-    /// read `mcpServers` from a JSON file), Claude Code and Codex (a command to run: each
+    /// glint's own MCP server: the command line, Claude Desktop, Cursor and Oh My Pi (edited
+    /// here: each reads `mcpServers` from a JSON file), Claude Code and Codex (a command to run: each
     /// rewrites its own config while it runs, so an edit from here could be lost or clobber it).
     fn glint_server(&self, ui: &mut Ui, p: &Palette) -> Option<AiAction> {
         let mut action = None;
-        card_title(ui, "Connect an AI client to glint", "glint's MCP server lets Claude, Cursor or Codex check status, start services, read logs and create databases", p);
+        card_title(ui, "Connect an AI client to glint", "glint's MCP server lets Claude, Cursor, Codex or Oh My Pi check status, start services, read logs and create databases", p);
         ui.add_space(8.0);
         let Some(exe) = &self.exe else {
             ui.label(RichText::new("The glint executable was not found, so there is no command to register.").color(p.danger).size(11.0));
@@ -145,10 +147,11 @@ impl AiState {
         let file = |client: &str| self.config(client).map(|m| m.path.display().to_string()).unwrap_or_default();
         // Shown for a client that runs a command: add it, or remove it once it is there.
         let command = |client: &str, add: String, remove: &str| if has(client) == Some(true) { remove.to_string() } else { add };
-        let rows: [(&'static str, String, Option<bool>, bool); 5] = [
+        let rows: [(&'static str, String, Option<bool>, bool); 6] = [
             ("Command", line.clone(), None, false),
             ("Claude Desktop", file("Claude Desktop"), has("Claude Desktop"), true),
             ("Cursor", file("Cursor"), has("Cursor"), true),
+            ("Oh My Pi", file("Oh My Pi"), has("Oh My Pi"), true),
             ("Claude Code", command("Claude Code", format!("claude mcp add --scope user glint -- {line}"), "claude mcp remove --scope user glint"), has("Claude Code"), false),
             ("Codex", command("Codex", format!("codex mcp add glint -- {line}"), "codex mcp remove glint"), has("Codex"), false),
         ];
@@ -474,6 +477,11 @@ pub fn set_glint_server(path: &Path, entry: Option<Value>) -> Result<(), String>
     fs::rename(&tmp, path).map_err(|e| format!("could not replace {}: {e}", path.display()))
 }
 
+/// omp's user `mcp.json`: in the default profile's agent folder, which `PI_CODING_AGENT_DIR` moves.
+fn omp_config(home: &std::path::Path) -> PathBuf {
+    env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from).unwrap_or_else(|| home.join(".omp/agent")).join("mcp.json")
+}
+
 fn claude_desktop_config(home: &std::path::Path) -> PathBuf {
     #[cfg(windows)]
     if let Some(appdata) = env::var_os("APPDATA") {
@@ -562,7 +570,7 @@ mod tests {
         super::super::theme::apply(&ctx, &settings);
         let p = Palette::from_settings(&settings);
         let file = |label: &'static str, glint: bool| McpFile { label, path: PathBuf::from(format!("/scratch/{label}.json")), found: true, servers: Some(1), error: None, glint };
-        let mut state = AiState { clients: Vec::new(), mcps: vec![file("Claude Code", false), file("Claude Desktop", true), file("Cursor", false), file("Codex", true)], exe: Some(PathBuf::from("/opt/glint/glint")) };
+        let mut state = AiState { clients: Vec::new(), mcps: vec![file("Claude Code", false), file("Claude Desktop", true), file("Cursor", false), file("Oh My Pi", false), file("Codex", true)], exe: Some(PathBuf::from("/opt/glint/glint")) };
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0))), ..Default::default() };
         let mut text = String::new();
         for _ in 0..2 {
@@ -589,6 +597,7 @@ mod tests {
             "not added",
             "/scratch/Claude Desktop.json",
             "/scratch/Cursor.json",
+            "/scratch/Oh My Pi.json",
         ] {
             assert!(text.contains(want), "{want} missing in:\n{text}");
         }

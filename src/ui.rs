@@ -170,6 +170,8 @@ struct App {
     hide_at: Option<f64>,
     /// Launched at login: hide (tray) or minimize after the first frame.
     start_cmd: Option<egui::ViewportCommand>,
+    /// The window was checked against the screen size once.
+    fitted: bool,
     /// Settings' Browse dialogs: start directory, DBX executable.
     start_pick: PickJob,
     dbx_pick: PickJob,
@@ -189,22 +191,52 @@ pub(crate) fn run(start: Option<PathBuf>, login: bool) -> Result<(), String> {
     if env::ask_to_show(&env::EnvPaths::new(&settings.env_root).root) {
         return Ok(());
     }
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+    let options = native_options(
+        egui::ViewportBuilder::default()
             .with_inner_size(Vec2::new(1200.0, 800.0))
             .with_min_inner_size(Vec2::new(900.0, 580.0))
             .with_app_id("glint")
             .with_title("glint")
             .with_drag_and_drop(true)
             .with_icon(std::sync::Arc::new(window_icon())),
-        ..Default::default()
-    };
+    );
     eframe::run_native(
         "glint",
         options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, settings, warning, login)))),
     )
     .map_err(|e| e.to_string())
+}
+
+/// eframe's options for a glint window. On Linux an X display wins when there is one (also
+/// XWayland): there the tray can hide the window and DBX can be hosted. Without one glint is
+/// a Wayland client.
+pub(crate) fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    #[cfg(target_os = "linux")]
+    if x_display() {
+        options.event_loop_builder = Some(Box::new(|builder| {
+            use winit::platform::x11::EventLoopBuilderExtX11 as _;
+            builder.with_x11();
+        }));
+    }
+    options
+}
+
+/// Is there an X11 display to open? On Linux, glint without one runs on Wayland.
+fn x_display() -> bool {
+    std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+/// Takes the window off the screen while glint stays in the tray. Wayland has no hidden
+/// windows, so there it is minimized.
+fn hide_cmd() -> egui::ViewportCommand {
+    if cfg!(target_os = "linux") && !x_display() {
+        egui::ViewportCommand::Minimized(true)
+    } else {
+        egui::ViewportCommand::Visible(false)
+    }
 }
 
 fn apply_start_dir(settings: &mut Settings, start: Option<&Path>) -> Result<(), String> {
@@ -255,7 +287,7 @@ impl App {
         let login_on = std::env::current_exe().is_ok_and(|exe| login::Login::system().refresh(&exe));
         let start_cmd = login.then(|| {
             if tray.shown() {
-                egui::ViewportCommand::Visible(false)
+                hide_cmd()
             } else {
                 egui::ViewportCommand::Minimized(true)
             }
@@ -294,6 +326,7 @@ impl App {
             quitting: false,
             hide_at: None,
             start_cmd,
+            fitted: false,
             start_pick: Default::default(),
             dbx_pick: Default::default(),
         }
@@ -303,6 +336,18 @@ impl App {
     fn tray_tick(&mut self, ctx: &egui::Context) {
         if let Some(cmd) = self.start_cmd.take() {
             ctx.send_viewport_cmd(cmd);
+            // Started hidden at login: left as it is.
+            self.fitted = true;
+        }
+        if !self.fitted {
+            if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
+                self.fitted = true;
+                // A screen smaller than the 1200x800 window, its title bar and a taskbar
+                // (1024x768, 1366x768): fill it. Windows left the window hanging off the edge.
+                if monitor.x < 1216.0 || monitor.y < 880.0 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                }
+            }
         }
         if self.settings.tray != self.tray_on {
             self.tray_on = self.settings.tray;
@@ -334,7 +379,7 @@ impl App {
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.tray.shown() && self.settings.tray_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.settings.tray_hint_seen {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                ctx.send_viewport_cmd(hide_cmd());
             } else {
                 self.notify(ctx, "glint is still running in the tray. Turn this off in Settings.");
                 self.hide_at = Some(now + 3.0);
@@ -350,7 +395,7 @@ impl App {
         if let Some(at) = self.hide_at {
             if now >= at {
                 self.hide_at = None;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                ctx.send_viewport_cmd(hide_cmd());
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(at - now));
             }

@@ -362,15 +362,14 @@ pub fn run(layout: Layout, settings: &Settings) -> Result<(), String> {
         error: None,
     };
     setup.refresh();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+    let options = super::native_options(
+        egui::ViewportBuilder::default()
             .with_inner_size([560.0, 440.0])
             .with_min_inner_size([460.0, 380.0])
             .with_app_id("glint")
             .with_title("glint setup")
             .with_icon(std::sync::Arc::new(super::window_icon())),
-        ..Default::default()
-    };
+    );
     let settings = settings.clone();
     eframe::run_native(
         "glint setup",

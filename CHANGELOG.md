@@ -14,6 +14,14 @@ All notable changes to glint. Versions follow [Semantic Versioning](https://semv
   changes** and **Discard changes** that stays in view while there are
   unsaved edits.
 
+- **AI & MCP: one click connects Oh My Pi** (`~/.omp/agent/mcp.json`, or
+  `$PI_CODING_AGENT_DIR/mcp.json`), and `omp` is in the list of coding
+  clients.
+- **Linux: the window opens on Wayland when there is no X display.** With
+  an X display (also XWayland) it stays on X11, where the embedded DBX
+  window and hiding to the tray work. A Wayland window cannot be hidden,
+  so closing it to the tray minimizes it.
+
 ### Changed
 - **Every page shows in the sidebar at the default window size.** The
   rows shrink before the menu has to scroll; Settings and Doctor used to
@@ -47,6 +55,13 @@ All notable changes to glint. Versions follow [Semantic Versioning](https://semv
   line, not a warning that points at a field that is not there.
 - Logs opens on the first log; a site with one log file has no "all
   files" entry.
+- **Sites: the badge on a row is that site's web server**: Running,
+  Stopped, or "No Nginx" when it is not installed. It used to say
+  "Running" for every site as soon as anything in the stack ran.
+- Add site: a web server that is not installed, or that this OS cannot
+  install yet, says so beside its name; the second kind cannot be picked.
+- On a screen smaller than the default window (1366x768 laptops) the
+  window opens maximized instead of hanging off the edge.
 
 ### Fixed
 - Settings' **Revert** did nothing and its "Unsaved" badge never showed.
