@@ -80,6 +80,8 @@ jobs:
 
       # GitHub's Windows runners have no GPU and only OpenGL 1.1. Mesa's software renderer
       # beside the exe gives the window the OpenGL it needs; the archive is pinned by hash.
+      # The window step picks llvmpipe: Mesa's default there, D3D12 on WARP, ends the process
+      # in SwapBuffers (FatalExit, 0x80070057).
       - name: Software OpenGL (Windows)
         if: runner.os == 'Windows'
         shell: bash
@@ -89,37 +91,6 @@ jobs:
           7z x -y -omesa mesa.7z x64/opengl32.dll x64/libgallium_wgl.dll > /dev/null
           cp mesa/x64/opengl32.dll mesa/x64/libgallium_wgl.dll target/debug/
 
-      # TEMPORARY: finds why glint leaves with exit code 87 on this runner. Goes with the fix.
-      - name: Window diagnosis (Windows, temporary)
-        if: runner.os == 'Windows'
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          function Try-Glint($label, $vars) {
-            foreach ($k in $vars.Keys) { Set-Item "env:$k" $vars[$k] }
-            $p = Start-Process -FilePath target\debug\glint.exe -ArgumentList '--ui .' -PassThru -NoNewWindow -RedirectStandardOutput "out-$label.txt" -RedirectStandardError "err-$label.txt"
-            $null = $p.Handle
-            if ($p.WaitForExit(15000)) { '{0}: left, exit code 0x{1:X8}' -f $label, $p.ExitCode } else { "${label}: still running after 15 s"; $p.Kill(); $p.WaitForExit() }
-            Get-Content "err-$label.txt", "out-$label.txt" | Select-Object -First 40
-            foreach ($k in $vars.Keys) { Remove-Item "env:$k" }
-          }
-          Try-Glint 'mesa' @{}
-          Try-Glint 'mesa-llvmpipe' @{ GALLIUM_DRIVER = 'llvmpipe' }
-          Try-Glint 'mesa-debug' @{ LIBGL_DEBUG = 'verbose'; MESA_DEBUG = '1' }
-          $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
-          if (Test-Path $cdb) {
-            # The call stack at the moment the process ends itself.
-            $c = Start-Process -FilePath $cdb -ArgumentList '-G -y target\debug -c "bp ntdll!RtlExitUserProcess \"kc 60; q\"; bp ntdll!NtTerminateProcess \"kc 60; q\"; g" target\debug\glint.exe --ui .' -PassThru -NoNewWindow -RedirectStandardOutput cdb.txt -RedirectStandardError cdb-err.txt
-            if (-not $c.WaitForExit(40000)) { 'cdb: glint still running after 40 s'; $c.Kill() }
-            Get-Process glint -ErrorAction SilentlyContinue | Stop-Process -Force
-            Get-Content cdb.txt, cdb-err.txt | Select-Object -Last 90
-          } else {
-            'no cdb on this runner'
-          }
-          Rename-Item target\debug\opengl32.dll opengl32.dll.off
-          Try-Glint 'no-mesa' @{}
-          Rename-Item target\debug\opengl32.dll.off opengl32.dll
-
       # The window for 20 seconds: the step fails when glint is gone by then (no display, no
       # OpenGL, a panic), and says how it left. The screenshot is best effort; Linux runs
       # under Xvfb.
@@ -128,6 +99,7 @@ jobs:
         run: |
           run=""
           if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a"; fi
+          if [ "$RUNNER_OS" = Windows ]; then export GALLIUM_DRIVER=llvmpipe; fi
           $run ./target/debug/glint --ui . > window.log 2>&1 &
           pid=$!
           sleep 20
