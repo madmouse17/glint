@@ -451,6 +451,21 @@ impl Updater {
         (version != self.settings.skipped && !matches!(self.state, State::Done)).then_some(version)
     }
 
+    /// The update is in place and waits for a restart.
+    pub fn installed(&self) -> bool {
+        matches!(self.state, State::Done)
+    }
+
+    /// A check or a download is running.
+    pub fn busy(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    /// Check now, on a click: the result is also said in a toast.
+    pub fn check(&mut self) {
+        self.start_check(false);
+    }
+
     pub fn take_toast(&mut self) -> Option<String> {
         self.toast.take()
     }
@@ -524,7 +539,8 @@ impl Updater {
                     match result {
                         Ok(Some(rel)) => {
                             let wanted = self.silent && rel.version != self.settings.skipped;
-                            if wanted {
+                            // A check the user clicked always answers, wherever the click was.
+                            if wanted || !self.silent {
                                 self.toast = Some(format!("glint {} is available", rel.version));
                             }
                             self.staged = false;
@@ -537,9 +553,15 @@ impl Updater {
                         Ok(None) => {
                             self.release = None;
                             self.state = State::UpToDate;
+                            if !self.silent {
+                                self.toast = Some(format!("glint {} is up to date", self.current));
+                            }
                         }
                         Err(_) if self.silent => self.state = State::Idle,
-                        Err(e) => self.state = State::Error(e),
+                        Err(e) => {
+                            self.toast = Some(e.clone());
+                            self.state = State::Error(e);
+                        }
                     }
                 }
                 Msg::Finished(result, installed) => {

@@ -108,8 +108,9 @@ impl Page {
             Self::Terminal => Icon::Terminal,
             Self::Services => Icon::Server,
             Self::Ai => Icon::Cpu,
-            Self::Api => Icon::Send,
-            Self::Environment => Icon::Server,
+            // No two pages share an icon: the collapsed sidebar shows nothing else.
+            Self::Api => Icon::Code,
+            Self::Environment => Icon::Layers,
             Self::Ports => Icon::Globe,
             Self::Sites => Icon::Link,
             Self::Logs => Icon::FileText,
@@ -148,6 +149,10 @@ struct App {
     dbx_slot: Option<egui::Rect>,
     backdrop: backdrop::Backdrop,
     updater: update::Updater,
+    /// Settings has edits that are not on disk: the save bar shows.
+    settings_dirty: bool,
+    /// A section tab (or the sidebar's Update button) was clicked: its card scrolls into view once.
+    settings_jump: Option<usize>,
     meter: usage::Meter,
     icon: egui::IconData,
     tray: tray::Tray,
@@ -170,10 +175,10 @@ struct App {
     dbx_pick: PickJob,
 }
 
-/// `_start` (`--ui <dir>`) is still accepted; nothing in the GUI uses it since the Files page went away.
 /// `login`: started by the OS login entry (`--tray`).
-pub(crate) fn run(_start: Option<PathBuf>, login: bool) -> Result<(), String> {
-    let (settings, warning) = Settings::load();
+pub(crate) fn run(start: Option<PathBuf>, login: bool) -> Result<(), String> {
+    let (mut settings, warning) = Settings::load();
+    apply_start_dir(&mut settings, start.as_deref())?;
     // Started from an unzipped download: the setup window installs or updates glint first.
     if !login {
         if let Some(layout) = install::offer() {
@@ -200,6 +205,18 @@ pub(crate) fn run(_start: Option<PathBuf>, login: bool) -> Result<(), String> {
         Box::new(move |cc| Ok(Box::new(App::new(cc, settings, warning, login)))),
     )
     .map_err(|e| e.to_string())
+}
+
+fn apply_start_dir(settings: &mut Settings, start: Option<&Path>) -> Result<(), String> {
+    if let Some(start) = start {
+        // Not `canonicalize`: on Windows that gives a `\\?\` path, which cmd cannot start in.
+        let dir = std::path::absolute(start)
+            .ok()
+            .filter(|dir| dir.is_dir())
+            .ok_or_else(|| format!("start directory is not an accessible directory: {}", start.display()))?;
+        settings.start_dir = dir;
+    }
+    Ok(())
 }
 
 impl App {
@@ -265,6 +282,8 @@ impl App {
             dbx_slot: None,
             backdrop: backdrop::Backdrop::default(),
             updater,
+            settings_dirty: false,
+            settings_jump: None,
             meter: usage::Meter::default(),
             icon,
             tray,
@@ -385,11 +404,84 @@ impl App {
         self.settings.update = self.updater.settings().clone();
         match self.settings.save() {
             Ok(()) => {
+                self.settings_dirty = false;
                 self.projects.refresh(&self.settings.start_dir);
                 self.notify(ctx, "Settings saved");
             }
             Err(e) => self.notify(ctx, e),
         }
+    }
+
+    /// Unsaved Settings edits are dropped for what is on disk.
+    // shortcut: a `--ui DIR` start folder is dropped with them, keep it apart if that matters.
+    fn discard(&mut self) {
+        self.settings = Settings::load().0;
+        self.settings_dirty = false;
+    }
+
+    /// Light or dark from the sidebar or the top bar: kept at once, as the sidebar's state is.
+    fn toggle_theme(&mut self, ctx: &egui::Context) {
+        self.settings.dark = !self.settings.dark;
+        let (mut disk, _) = Settings::load();
+        disk.dark = self.settings.dark;
+        if let Err(e) = disk.save() {
+            self.notify(ctx, e);
+        }
+    }
+
+    /// Above Settings' scrolling cards, so a jump is one click from anywhere on the page.
+    fn settings_tabs(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        ui.horizontal(|ui| {
+            for (section, (name, icon)) in SETTINGS_SECTIONS.into_iter().enumerate() {
+                if ghost_button(ui, name, icon, &p).clicked() {
+                    self.settings_jump = Some(section);
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ghost_button(ui, "Reset to defaults", Icon::Refresh, &p)
+                    .on_hover_text("Fills in glint's defaults for the settings on this page. Nothing is kept until you save.")
+                    .clicked()
+                {
+                    // Only what this page edits: ports, active versions and the data root stay.
+                    let d = Settings::default();
+                    self.settings = Settings {
+                        dark: d.dark,
+                        accent: d.accent,
+                        font_scale: d.font_scale,
+                        start_dir: d.start_dir,
+                        dbx_path: d.dbx_path,
+                        dbx_embed: d.dbx_embed,
+                        dbx_close_with_glint: d.dbx_close_with_glint,
+                        bg_image: d.bg_image,
+                        bg_opacity: d.bg_opacity,
+                        bg_dim: d.bg_dim,
+                        tray: d.tray,
+                        tray_close: d.tray_close,
+                        ..self.settings.clone()
+                    };
+                    self.settings_dirty = true;
+                }
+            });
+        });
+    }
+
+    /// Stays in view while Settings has edits that are not on disk yet.
+    fn save_bar(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        ui.horizontal(|ui| {
+            badge(ui, "Unsaved", p.warning_fill, &p);
+            ui.label(RichText::new("You can see the changes now; they are kept after you save").color(p.muted).size(11.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let key = if cfg!(target_os = "macos") { "Cmd+S" } else { "Ctrl+S" };
+                if primary_button(ui, "Save changes", Icon::Check, &p).on_hover_text(key).clicked() {
+                    self.save(ui.ctx());
+                }
+                if ghost_button(ui, "Discard changes", Icon::Close, &p).clicked() {
+                    self.discard();
+                }
+            });
+        });
     }
 
     /// Writes only the update keys: other unsaved edits on the Settings page stay unsaved.
@@ -440,6 +532,32 @@ impl App {
         }
     }
 
+    /// Beside the logo: checks for a new glint. With one found it turns into Update (Restart
+    /// once installed), which opens Settings at the Updates card.
+    fn update_button(&mut self, ui: &mut Ui, compact: bool) {
+        let p = self.palette;
+        let offer = match self.updater.available() {
+            Some(version) => Some(("Update", format!("glint {version} is available"))),
+            None if self.updater.installed() => Some(("Restart", String::from("The update is installed: restart glint to use it"))),
+            None => None,
+        };
+        if let Some((label, tip)) = offer {
+            let button = if compact {
+                badge(ui, "New", p.accent, &p).interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand)
+            } else {
+                primary_button(ui, label, Icon::Download, &p)
+            };
+            if button.on_hover_text(tip).clicked() {
+                self.page = Page::Settings;
+                self.settings_jump = Some(SETTINGS_UPDATES);
+            }
+        } else if self.updater.busy() {
+            ui.add_sized(Vec2::splat(34.0), egui::Spinner::new()).on_hover_text("Checking for updates");
+        } else if topbar_button(ui, Icon::Refresh, &p, "Check for updates").clicked() {
+            self.updater.check();
+        }
+    }
+
     fn sidebar(&mut self, ui: &mut Ui, width: f32, compact: bool) {
         let p = self.palette;
         let pad: i8 = if compact { 10 } else { 14 };
@@ -454,6 +572,7 @@ impl App {
                 if compact {
                     let (logo, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
                     theme::mascot(ui.painter(), logo.center(), 36.0, p.ink);
+                    ui.vertical_centered(|ui| self.update_button(ui, true));
                 } else {
                     ui.horizontal(|ui| {
                         let (logo, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
@@ -463,6 +582,7 @@ impl App {
                             ui.label(RichText::new("glint").color(p.text).font(theme::bold(21.0)));
                             ui.label(RichText::new("local dev stack").color(p.muted).size(11.0));
                         });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.update_button(ui, false));
                     });
                 }
                 ui.add_space(8.0);
@@ -477,6 +597,11 @@ impl App {
                     .max_height(nav_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                // Group headings no taller than their text, and rows that shrink before the nav
+                // has to scroll: every page shows at the default window size.
+                ui.spacing_mut().interact_size.y = 14.0;
+                let headings = if compact { 64.0 } else { 128.0 };
+                let row = ((nav_h - headings) / Page::ALL.len() as f32 - 3.0).clamp(30.0, 38.0);
                 let mut last_group = "";
                 for page in Page::ALL {
                     if page.group() != last_group {
@@ -497,11 +622,14 @@ impl App {
                     }
                     let active = self.page == page;
                     let (slot, response) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 38.0),
+                        Vec2::new(ui.available_width(), row),
                         Sense::click(),
                     );
+                    // Painted by hand: this is its name for a screen reader.
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, page.label()));
                     let mut rect = egui::Rect::from_min_size(slot.min, slot.size() - Vec2::splat(theme::DEPTH));
-                    let hovered = response.hovered();
+                    // Tab focus shows as hover does; Enter or Space then opens the page.
+                    let hovered = response.hovered() || response.has_focus();
                     let pressed = response.is_pointer_button_down_on();
                     if active {
                         rect = theme::block(ui.painter(), rect, 12, p.accent, &p, hovered, pressed);
@@ -530,17 +658,6 @@ impl App {
                     }
                 }
 
-                ui.add_space(10.0);
-                if let Some(version) = self.updater.available().map(|v| format!("Update {v}")) {
-                    ui.horizontal(|ui| {
-                        ui.add_space(if compact { 0.0 } else { 8.0 });
-                        let text = if compact { "New" } else { version.as_str() };
-                        let pill = badge(ui, text, p.accent, &p).interact(Sense::click());
-                        if pill.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open Settings to update glint").clicked() {
-                            self.page = Page::Settings;
-                        }
-                    });
-                }
                     });
                 let pad = (ui.available_height() - footer_h).max(0.0);
                 ui.add_space(pad);
@@ -578,7 +695,7 @@ impl App {
                 }
                 let response = if compact { response.on_hover_text(label) } else { response };
                 if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    self.settings.dark = !self.settings.dark;
+                    self.toggle_theme(ui.ctx());
                 }
                 if compact {
                     return;
@@ -626,7 +743,7 @@ impl App {
                         )
                         .clicked()
                         {
-                            self.settings.dark = !self.settings.dark;
+                            self.toggle_theme(ui.ctx());
                         }
                         ui.add_space(8.0);
                         status_pill(ui, &p);
@@ -658,7 +775,8 @@ impl App {
         }
         {
             ScrollArea::vertical()
-                .id_salt("glint-page-scroll")
+                // Per page: each keeps its own scroll position instead of inheriting the last one's.
+                .id_salt(("glint-page-scroll", self.page.label()))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     Frame::new()
@@ -789,6 +907,16 @@ impl eframe::App for App {
                     .exact_size(66.0)
                     .frame(Frame::new().fill(p.bg).inner_margin(0))
                     .show(ui, |ui| self.topbar(ui));
+                if self.page == Page::Settings {
+                    egui::Panel::top("glint-settings-tabs")
+                        .frame(Frame::new().fill(p.bg).inner_margin(Margin { left: 22, right: 22, top: 12, bottom: 4 }))
+                        .show(ui, |ui| self.settings_tabs(ui));
+                }
+                if self.page == Page::Settings && self.settings_dirty {
+                    egui::Panel::bottom("glint-save-bar")
+                        .frame(Frame::new().fill(p.sidebar).inner_margin(Margin { left: 22, right: 22, top: 10, bottom: 10 }))
+                        .show(ui, |ui| self.save_bar(ui));
+                }
                 self.body(ui);
             });
         ui.painter().vline(side.right(), side.y_range(), p.outline());
@@ -987,7 +1115,7 @@ impl App {
                             self.env.begin_add_site();
                             go = Some(Page::Sites);
                         }
-                        if ghost_button(ui, "Import from Laragon", Icon::Download, &p).clicked() {
+                        if ghost_button(ui, "Import sites", Icon::Download, &p).on_hover_text("From Laragon, FlyEnv or Herd").clicked() {
                             self.env.open_import();
                             go = Some(Page::Environment);
                         }
@@ -1032,7 +1160,7 @@ impl App {
             });
             ui.add_space(8.0);
             if sites.is_empty() {
-                empty_hint(ui, Icon::Link, "No sites yet", "Add one, or import them from Laragon.", &p);
+                empty_hint(ui, Icon::Link, "No sites yet", "Add one, or import them from Laragon, FlyEnv or Herd.", &p);
             }
             for (host, root, url) in sites.iter().take(6) {
                 if quick_row(ui, host, root, Icon::External, &p).clicked() {
@@ -1130,11 +1258,11 @@ impl App {
         let p = self.palette;
         match self.ai.show(ui, &p) {
             Some(AiAction::Refresh) => self.ai = AiState::scan(),
-            Some(AiAction::Desktop(add)) => {
-                let (Some(file), Some(exe)) = (self.ai.desktop_config(), self.ai.exe.clone()) else { return };
+            Some(AiAction::Mcp(client, add)) => {
+                let (Some(file), Some(exe)) = (self.ai.config_path(client), self.ai.exe.clone()) else { return };
                 let text = match ai::set_glint_server(&file, add.then(|| ai::glint_entry(&exe))) {
-                    Ok(()) if add => String::from("glint added to Claude Desktop; restart Claude Desktop to load it"),
-                    Ok(()) => String::from("glint removed from Claude Desktop"),
+                    Ok(()) if add => format!("glint added to {client}; restart {client} to load it"),
+                    Ok(()) => format!("glint removed from {client}"),
                     Err(e) => e,
                 };
                 self.notify(ui.ctx(), text);
@@ -1381,8 +1509,17 @@ impl App {
         });
     }
 
+    /// The section tab that was clicked scrolls its card to the top, once.
+    fn settings_anchor(&mut self, ui: &Ui, section: usize) {
+        if self.settings_jump == Some(section) {
+            self.settings_jump = None;
+            ui.scroll_to_cursor(Some(Align::TOP));
+        }
+    }
+
     fn settings_page(&mut self, ui: &mut Ui) {
         let p = self.palette;
+        let before = self.settings.clone();
         let mut pick_error = None;
         let dropped = ui.input(|i| {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|path| backdrop::is_image(path))
@@ -1390,24 +1527,7 @@ impl App {
         if let Some(path) = dropped {
             self.settings.bg_image = path.display().to_string();
         }
-        let changed = self.settings != self.applied;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Preferences").color(p.text).font(theme::bold(18.0)));
-            if changed {
-                ui.add_space(8.0);
-                badge(ui, "Unsaved", p.warning_fill, &p);
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if primary_button(ui, "Save changes", Icon::Check, &p).clicked() {
-                    self.save(ui.ctx());
-                }
-                ui.add_space(6.0);
-                if ghost_button(ui, "Reset", Icon::Refresh, &p).clicked() {
-                    self.settings = Settings::default();
-                }
-            });
-        });
-        ui.add_space(10.0);
+        self.settings_anchor(ui, 0);
 
         card(ui, &p, |ui| {
             ui.set_width(ui.available_width());
@@ -1498,9 +1618,10 @@ impl App {
         });
         ui.add_space(12.0);
 
+        self.settings_anchor(ui, 1);
         card(ui, &p, |ui| {
             ui.set_width(ui.available_width());
-            card_title(ui, "Workspace", "Start folder for projects and the Terminal page", &p);
+            card_title(ui, "Workspace", "Start folder for projects and the Terminal page, and where glint keeps its settings", &p);
             ui.add_space(10.0);
             egui::Grid::new("files-grid")
                 .num_columns(2)
@@ -1530,10 +1651,24 @@ impl App {
                         }
                     });
                     ui.end_row();
+
+                    setting_label(ui, "Settings file", "Plain text; glint reads it when it starts", &p);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(config_path().display().to_string()).monospace().color(p.muted).size(10.5));
+                        if ghost_button(ui, "Open folder", Icon::Folder, &p).clicked() {
+                            if let Some(folder) = config_path().parent() {
+                                if let Err(e) = open_path(folder) {
+                                    pick_error = Some(e);
+                                }
+                            }
+                        }
+                    });
+                    ui.end_row();
                 });
         });
         ui.add_space(12.0);
 
+        self.settings_anchor(ui, 2);
         card(ui, &p, |ui| {
             ui.set_width(ui.available_width());
             card_title(ui, "Tray and login", "Keep glint and its services running in the background", &p);
@@ -1597,9 +1732,10 @@ impl App {
         });
         ui.add_space(12.0);
 
+        self.settings_anchor(ui, 3);
         card(ui, &p, |ui| {
             ui.set_width(ui.available_width());
-            card_title(ui, "DBX executable", "Desktop application launched by the Database page", &p);
+            card_title(ui, "Database app (DBX)", "The desktop application the Database page opens", &p);
             ui.add_space(10.0);
             egui::Grid::new("dbx-grid")
                 .num_columns(2)
@@ -1652,29 +1788,16 @@ impl App {
                 });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ghost_button(ui, "Launch now", Icon::Database, &p).clicked() {
+                if ghost_button(ui, "Open DBX now", Icon::Database, &p).clicked() {
                     self.open_dbx(ui.ctx());
                 }
-                if ghost_button(ui, "Open config folder", Icon::Folder, &p).clicked() {
-                    let parent = config_path().parent().map(Path::to_path_buf);
-                    if let Some(parent) = parent {
-                        if let Err(e) = open_path(&parent) {
-                            self.notify(ui.ctx(), e);
-                        }
-                    }
-                }
             });
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(format!("Config file: {}", config_path().display()))
-                    .color(p.faint)
-                    .size(10.0),
-            );
         });
         ui.add_space(14.0);
         if let Some(e) = pick_error {
             self.notify(ui.ctx(), e);
         }
+        self.settings_anchor(ui, SETTINGS_UPDATES);
         match self.updater.show(ui, &p) {
             Some(update::UpdateAction::OpenUrl(url)) => {
                 if let Err(e) = open_path(Path::new(&url)) {
@@ -1691,20 +1814,21 @@ impl App {
             },
             None => {}
         }
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            if primary_button(ui, "Save changes", Icon::Check, &p).clicked() {
-                self.save(ui.ctx());
-            }
-            if ghost_button(ui, "Revert", Icon::Close, &p).clicked() {
-                self.settings = self.applied.clone();
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new("Ctrl + S to save").color(p.faint).size(10.5));
-            });
-        });
+        if self.settings != before {
+            self.settings_dirty = true;
+        }
     }
 }
+
+/// Settings' cards in page order, as its jump tabs name them.
+const SETTINGS_SECTIONS: [(&str, Icon); 5] = [
+    ("Appearance", Icon::Image),
+    ("Workspace", Icon::Folder),
+    ("Tray and login", Icon::Desktop),
+    ("Database app", Icon::Database),
+    ("Updates", Icon::Download),
+];
+const SETTINGS_UPDATES: usize = 4;
 
 // __UI_HELPERS__
 
@@ -1984,6 +2108,56 @@ fn prepend_path(existing: &std::ffi::OsStr, extra: &[PathBuf]) -> std::ffi::OsSt
 /// Linux and macOS terminals get both through a generated shell script (see `open_terminal`).
 fn spawn_terminal(cwd: &Path, extra: &[PathBuf], envs: &[(&'static str, PathBuf)]) -> Result<(), String> {
     env::platform::open_terminal(cwd, extra, envs)
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn pages_have_distinct_icons() {
+        for (i, a) in Page::ALL.iter().enumerate() {
+            for b in &Page::ALL[i + 1..] {
+                assert_ne!(a.icon(), b.icon(), "{a:?} and {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn start_directory_selection() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("glint-start-directory-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let temp = TempDir(path);
+        let folder = temp.0.join("workspace with spaces");
+        std::fs::create_dir(&folder).unwrap();
+        let file = temp.0.join("file");
+        std::fs::write(&file, "not a directory").unwrap();
+        let mut settings = Settings { start_dir: folder.clone(), ..Settings::default() };
+
+        apply_start_dir(&mut settings, None).unwrap();
+        assert_eq!(settings.start_dir, folder);
+        apply_start_dir(&mut settings, Some(Path::new("."))).unwrap();
+        assert_eq!(settings.start_dir, std::env::current_dir().unwrap());
+        apply_start_dir(&mut settings, Some(&folder)).unwrap();
+        let selected = folder.clone();
+        assert_eq!(settings.start_dir, selected);
+        assert!(!selected.display().to_string().starts_with(r"\\?\"));
+
+        for invalid in [temp.0.join("missing"), file] {
+            let error = apply_start_dir(&mut settings, Some(&invalid)).unwrap_err();
+            assert!(error.contains("not an accessible directory"));
+            assert!(error.contains(&invalid.display().to_string()));
+            assert_eq!(settings.start_dir, selected);
+        }
+    }
 }
 
 /// Windows paths hold `:`; the Unix form is tested in `env::platform`.

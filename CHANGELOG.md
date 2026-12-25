@@ -2,6 +2,49 @@
 
 All notable changes to glint. Versions follow [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+- **A button beside the logo checks for updates.** With a new version it
+  turns into **Update** and opens Settings at the Updates card; the
+  result of a check is always said in a toast.
+- **AI & MCP: one click connects Cursor** as it does Claude Desktop, and
+  Codex gets its `codex mcp add` command next to Claude Code's.
+- **Settings: tabs that jump to each card**, and a bar with **Save
+  changes** and **Discard changes** that stays in view while there are
+  unsaved edits.
+
+### Changed
+- **Every page shows in the sidebar at the default window size.** The
+  rows shrink before the menu has to scroll; Settings and Doctor used to
+  sit below the fold. No two pages share an icon any more (Environment
+  and API Client have their own), which the collapsed sidebar relies on.
+- Sidebar entries have a name for screen readers and show keyboard focus.
+- The light/dark switch in the sidebar and the top bar is remembered.
+- **Reset to defaults** in Settings resets only that page's settings. It
+  used to also clear ports, active versions and the data folder once
+  saved.
+- Each page keeps its own scroll position.
+- Services: one toolbar (Refresh, Open logs folder, Add service), and the
+  real log folder is named on every OS.
+- "Import from Laragon" on the Dashboard is **Import sites**: the import
+  also reads FlyEnv and Herd.
+- The settings file and its folder moved from the DBX card to Workspace.
+
+### Fixed
+- Settings' **Revert** did nothing and its "Unsaved" badge never showed.
+- On Windows, `glint --ui DIR` no longer shows and uses a `\\?\` path.
+- **Linux: Install and Update no longer fail when `~/.local/bin/glint` is
+  a link to a build that is gone** ("Could not copy glint … No such file
+  or directory"). The link is replaced by the installed copy.
+- `glint --ui DIR` uses `DIR` as the start directory; a path that is not
+  a directory is reported instead of ignored.
+- PHP 8.3.37 for Windows is fetched from the `archives/` folder it moved
+  to, so its size is known before the download starts.
+- The unit tests pass on Linux and macOS again (a Windows path was split
+  with the host's separator), and the weekly link check follows the same
+  fallback URLs as an install.
+
 ## 0.12.2 - 2026-12-07
 
 ### Added

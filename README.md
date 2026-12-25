@@ -228,7 +228,7 @@ project's site processes, and `glint env init` writes `glint.json` for an existi
 ## MCP server
 
 `glint env mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server on
-stdin/stdout for AI agents such as Claude Code, Claude Desktop or Cursor.
+stdin/stdout for AI agents such as Claude Code, Claude Desktop, Cursor or Codex.
 
 | Tools | |
 |---|---|
@@ -241,8 +241,15 @@ Register it with Claude Code:
 claude mcp add --scope user glint -- /path/to/glint env mcp
 ```
 
-The **AI & MCP** page shows the exact command for your install and can add glint to Claude
-Desktop's config, keeping the other servers and a `.bak` of the file.
+Or with Codex:
+
+```sh
+codex mcp add glint -- /path/to/glint env mcp
+```
+
+The **AI & MCP** page shows the exact commands for your install, and its **Add** button
+writes glint into the config of Claude Desktop or Cursor, keeping the other servers and a
+`.bak` of the file.
 
 ## `ls` mode
 
@@ -274,7 +281,9 @@ cargo build --no-default-features   # the ls part only, no dependencies
 On Linux the GUI's libraries are loaded at run time, so no `-dev` packages should be needed
 to build; the CI installs the usual X11, Wayland and GL ones anyway (see
 [`ci.yml`](.github/workflows/ci.yml)). Every push is built and tested on Windows, Linux x64
-and arm64, and macOS Apple Silicon and Intel; tagged versions are released by
+and arm64, and macOS Apple Silicon and Intel, and the built glint is then run there: the
+`ls` mode, the stack CLI, a real service (Mailpit installed, started, switched and stopped)
+and the window. Tagged versions are released by
 [`release.yml`](.github/workflows/release.yml), and every engine download link is checked
 weekly by [`links.yml`](.github/workflows/links.yml).
 
