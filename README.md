@@ -285,9 +285,27 @@ to build; the CI installs the usual X11, Wayland and GL ones anyway (see
 [`ci.yml`](.github/workflows/ci.yml)). Every push is built and tested on Windows, Linux x64
 and arm64, and macOS Apple Silicon and Intel, and the built glint is then run there: the
 `ls` mode, the stack CLI, a real service (Mailpit installed, started, switched and stopped)
-and the window. Tagged versions are released by
-[`release.yml`](.github/workflows/release.yml), and every engine download link is checked
-weekly by [`links.yml`](.github/workflows/links.yml).
+and the window. Every engine download link is checked weekly by
+[`links.yml`](.github/workflows/links.yml).
+
+### Releasing
+
+The version in `Cargo.toml` is the one source. To release:
+
+```sh
+python scripts/bump.py 0.13.0   # Cargo.toml, Cargo.lock, and "## Unreleased" becomes "## 0.13.0 - <today>"
+git commit -am "release: glint 0.13.0"
+```
+
+Merge that to `main`. When CI is green there and the version has no tag yet, CI creates the
+tag `v0.13.0` and [`release.yml`](.github/workflows/release.yml) builds the five zips with
+their `.sha256` files and publishes the GitHub release, with that CHANGELOG.md section as
+its notes. A push that does not change the version releases nothing. CI fails on a pull
+request whose version has no CHANGELOG.md section, so a release cannot lack notes.
+
+`gh workflow run release.yml --ref <branch>` is a dry run: the same build and zips as
+artifacts, nothing published. `gh workflow run release.yml -f tag=v0.13.0` builds again a
+release that failed half way.
 
 ## Acknowledgements
 

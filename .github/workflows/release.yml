@@ -4,20 +4,42 @@ name: Release
 # `asset_name` in src/ui/update.rs, with os = std::env::consts::OS and arch x64/arm64) plus
 # a `<zip>.sha256` of the form `<hex> *<name>`, and attaches them to the GitHub release.
 # No build cache here: a release binary is built from a clean tree.
+#
+# Three ways in:
+# - ci.yml calls it after a green run on main, with the tag it made for a Cargo.toml version
+#   that had none. This is the normal path: bump the version, merge, and the release follows.
+# - Run by hand with a tag, to build again a release that failed half way.
+# - Run by hand without a tag: a dry run of that branch. It builds and packs the five zips as
+#   artifacts and publishes nothing.
+# A `v*` tag pushed by hand still releases, without CI's tests in front of it.
 
 on:
   push:
     tags: ['v*']
+  workflow_call:
+    inputs:
+      tag:
+        description: An existing tag to release, e.g. v0.13.0
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: An existing tag to release (v0.13.0). Empty builds this branch and publishes nothing.
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
+  # Empty on a dry run.
+  TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
 
 jobs:
   build:
@@ -40,14 +62,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
           persist-credentials: false
 
       - name: Tag matches Cargo.toml
         shell: bash
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+          if [ -n "$TAG" ] && [ "v$version" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not match Cargo.toml version $version"
             exit 1
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
@@ -141,12 +164,14 @@ jobs:
 
   publish:
     needs: build
+    if: ${{ inputs.tag || github.ref_type == 'tag' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
           persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -157,7 +182,7 @@ jobs:
 
       - name: Release notes from CHANGELOG.md
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${TAG#v}"
           # The `## <version> - <date>` section, up to the next `## ` heading.
           awk -v v="$version" '/^## / { if (found) exit; if ($2 == v) { found = 1; next } } found { print }' \
             CHANGELOG.md > notes.md
@@ -173,7 +198,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             # Created by hand: keep its title and notes, replace same-named assets.
