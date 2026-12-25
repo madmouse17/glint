@@ -102,6 +102,19 @@ pub(super) fn run_cancellable(mut cmd: Command, cancel: &Cancel, mut progress: i
 
 pub const CANCELLED: &str = "Install cancelled";
 
+/// Every URL an install tries, in order: the release's own, then its mirrors.
+pub(super) fn urls(rel: &Release) -> Vec<String> {
+    let mut urls = vec![rel.url.clone()];
+    urls.extend(rel.mirrors.iter().cloned());
+    // windows.php.net moves a release to archives/ as soon as the next patch ships.
+    if let Some(name) = rel.url.strip_prefix("https://windows.php.net/downloads/releases/") {
+        if !name.starts_with("archives/") {
+            urls.push(format!("https://windows.php.net/downloads/releases/archives/{name}"));
+        }
+    }
+    urls
+}
+
 fn install(rel: &Release, paths: &EnvPaths, tx: &mpsc::Sender<JobMsg>, cancel: &Cancel) -> Result<PathBuf, String> {
     fs::create_dir_all(paths.downloads())
         .map_err(|e| format!("Could not create {}: {e}", paths.downloads().display()))?;
@@ -122,14 +135,7 @@ fn install(rel: &Release, paths: &EnvPaths, tx: &mpsc::Sender<JobMsg>, cancel: &
     }
 
     let _ = tx.send(JobMsg::Progress(String::from("checking size")));
-    let mut urls = vec![rel.url.clone()];
-    urls.extend(rel.mirrors.iter().cloned());
-    // windows.php.net moves a release to archives/ as soon as the next patch ships.
-    if let Some(name) = rel.url.strip_prefix("https://windows.php.net/downloads/releases/") {
-        if !name.starts_with("archives/") {
-            urls.push(format!("https://windows.php.net/downloads/releases/archives/{name}"));
-        }
-    }
+    let urls = urls(rel);
     let total = if rel.url.starts_with("http") { remote_size(&rel.url) } else { None };
     check_space(paths, total)?;
 
@@ -479,6 +485,14 @@ mod tests {
         assert_eq!(size_from_headers("HTTP/1.1 200 OK\r\n\r\n"), None);
         assert_eq!(human_size(1_869_410_092), "1.74 GB");
         assert_eq!(human_size(11_348_991), "10.8 MB");
+    }
+
+    #[test]
+    fn php_windows_falls_back_to_archives() {
+        let current = Release::new(Kind::Php, "8.5.1", "https://windows.php.net/downloads/releases/php-8.5.1-nts-Win32-vs17-x64.zip");
+        assert_eq!(urls(&current)[1], "https://windows.php.net/downloads/releases/archives/php-8.5.1-nts-Win32-vs17-x64.zip");
+        let archived = Release::new(Kind::Php, "7.4.33", "https://windows.php.net/downloads/releases/archives/php-7.4.33-nts-Win32-vc15-x64.zip");
+        assert_eq!(urls(&archived), [archived.url.as_str()]);
     }
 
     #[test]

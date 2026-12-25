@@ -635,7 +635,7 @@ pub static ENGINES: &[Engine] = &[
                 &[
                     pin(
                         "8.3.37",
-                        "https://windows.php.net/downloads/releases/php-8.3.37-nts-Win32-vs16-x64.zip",
+                        "https://windows.php.net/downloads/releases/archives/php-8.3.37-nts-Win32-vs16-x64.zip",
                         Some("38808a798485e1c0938dfcce7e942131415fc6c7834f83a5a85a4c4edb5539d6"),
                     ),
                     pin(

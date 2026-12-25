@@ -15,7 +15,7 @@ fn probe(url: &str) -> Result<String, String> {
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let run = |extra: &[&str]| {
         let out = Command::new("curl")
-            .args(["-sS", "-L", "--retry", "2", "--max-time", "60", "-A", "glint", "-o", null, "-w", "%{http_code}"])
+            .args(["-sS", "-L", "--retry", "2", "--retry-all-errors", "--max-time", "60", "-A", "glint", "-o", null, "-w", "%{http_code}"])
             .args(extra)
             .arg(url)
             .stdin(Stdio::null())
@@ -52,7 +52,7 @@ struct Row {
 fn check_release(engine: &'static str, rel: &Release, rows: &mut Vec<Row>) {
     let mut status = probe(&rel.url);
     if status.is_err() {
-        if let Some(code) = rel.mirrors.iter().find_map(|m| probe(m).ok().map(|c| format!("{c} via mirror {m}"))) {
+        if let Some(code) = super::fetch::urls(rel).iter().skip(1).find_map(|m| probe(m).ok().map(|c| format!("{c} via mirror {m}"))) {
             status = Ok(code);
         }
     }

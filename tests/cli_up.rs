@@ -181,7 +181,7 @@ fn real_project_versions() {
     assert_eq!((written["php"].as_str(), written["host"].as_str()), (Some("8.4"), Some("p84.test")));
 
     // Overhead: the shim before this change (straight to php) against the new one.
-    let php84 = data.join("apps").join(format!("php-{v84}")).join(if cfg!(windows) { "php.exe" } else { "bin/php" });
+    let php84 = data.join("apps").join(format!("php-{v84}")).join(if cfg!(windows) { "php.exe" } else { "php" });
     let old = root.join("old-shim");
     std::fs::create_dir_all(&old).unwrap();
     let old_shim = old.join(if cfg!(windows) { "php.cmd" } else { "php" });

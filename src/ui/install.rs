@@ -107,6 +107,8 @@ fn install_files(layout: &Layout, source: &Path, os: &str) -> Result<(), String>
     if layout.exe.exists() {
         update::swap(&layout.exe, source)?;
     } else {
+        // A link whose target is gone (an older `ln -s` setup): the copy would write through it.
+        let _ = fs::remove_file(&layout.exe);
         fs::copy(source, &layout.exe).map_err(|e| format!("Could not copy glint to {}: {e}", layout.exe.display()))?;
         platform::make_executable(&layout.exe);
     }
@@ -554,19 +556,37 @@ mod tests {
         }
     }
 
+    /// An older setup left `~/.local/bin/glint` as a link to a build that is gone.
+    #[cfg(unix)]
+    #[test]
+    fn install_replaces_a_dangling_link() {
+        let home = scratch("link");
+        let source = home.join("glint-new");
+        fs::write(&source, "v1").unwrap();
+        let layout = Layout::new("linux", vars(&[("HOME", &home)])).unwrap();
+        fs::create_dir_all(layout.dir()).unwrap();
+        std::os::unix::fs::symlink(home.join("gone").join("glint"), &layout.exe).unwrap();
+        install_files(&layout, &source, "linux").unwrap();
+        assert!(!layout.exe.is_symlink());
+        assert_eq!(fs::read_to_string(&layout.exe).unwrap(), "v1");
+        let _ = fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn powershell_scripts() {
         assert_eq!(ps(Path::new(r"C:\Users\O'Brien\x’y")), r"'C:\Users\O''Brien\x’’y'");
-        let exe = Path::new(r"C:\Users\a\AppData\Local\Programs\glint\glint.exe");
+        // Joined here: only Windows splits a path at `\`, and this runs on every OS.
+        let dir = Path::new(r"C:\Users\a\AppData\Local\Programs\glint");
+        let exe = &dir.join("glint.exe");
         let menu = Path::new(r"C:\Start Menu\Programs\glint.lnk");
         let script = shortcut_script(exe, menu, false);
-        assert!(script.contains(r"$s.TargetPath = 'C:\Users\a\AppData\Local\Programs\glint\glint.exe'; $s.Arguments = '--ui'"), "{script}");
-        assert!(script.contains(r"$s.WorkingDirectory = 'C:\Users\a\AppData\Local\Programs\glint'"));
+        assert!(script.contains(&format!("$s.TargetPath = {}; $s.Arguments = '--ui'", ps(exe))), "{script}");
+        assert!(script.contains(r"$s.WorkingDirectory = 'C:\Users\a\AppData\Local\Programs\glint'"), "{script}");
         assert!(script.ends_with(r"L 'C:\Start Menu\Programs\glint.lnk'") && !script.contains("Desktop"));
         assert!(shortcut_script(exe, menu, true).ends_with("GetFolderPath('Desktop')) 'glint.lnk')"));
         let cleanup = cleanup_script(exe, 42);
         assert!(cleanup.contains("Wait-Process -Id 42 -Timeout 60"));
-        assert!(cleanup.contains(r"Remove-Item -LiteralPath 'C:\Users\a\AppData\Local\Programs\glint\glint.exe' -Force"));
+        assert!(cleanup.contains(&format!("Remove-Item -LiteralPath {} -Force", ps(exe))));
         assert!(cleanup.contains(r"[IO.Directory]::Delete('C:\Users\a\AppData\Local\Programs\glint')"));
         assert!(!cleanup.contains("-Recurse"));
     }
