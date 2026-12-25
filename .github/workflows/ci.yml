@@ -89,21 +89,33 @@ jobs:
           7z x -y -omesa mesa.7z x64/opengl32.dll x64/libgallium_wgl.dll > /dev/null
           cp mesa/x64/opengl32.dll mesa/x64/libgallium_wgl.dll target/debug/
 
-      # The window for 20 seconds: `kill` fails the step when glint is gone by then (no
-      # display, no OpenGL, a panic). The screenshot is best effort; Linux runs under Xvfb.
+      # The window for 20 seconds: the step fails when glint is gone by then (no display, no
+      # OpenGL, a panic), and says how it left. The screenshot is best effort; Linux runs
+      # under Xvfb.
       - name: Run it (window)
         shell: bash
         run: |
           run=""
           if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a"; fi
           $run ./target/debug/glint --ui . > window.log 2>&1 &
+          pid=$!
           sleep 20
           case "$RUNNER_OS" in
             macOS) screencapture -x window.png || true ;;
             Windows) powershell -NoProfile -Command 'Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $s = [System.Windows.Forms.SystemInformation]::VirtualScreen; $b = New-Object System.Drawing.Bitmap $s.Width, $s.Height; [System.Drawing.Graphics]::FromImage($b).CopyFromScreen($s.Left, $s.Top, 0, 0, $b.Size); $b.Save((Join-Path $PWD window.png))' || true ;;
           esac
           cat window.log
-          kill $!
+          if ! kill "$pid" 2> /dev/null; then
+            code=0
+            wait "$pid" || code=$?
+            echo "glint left before 20 seconds, exit code $code"
+            if [ "$RUNNER_OS" = Windows ]; then
+              tasklist //FI "IMAGENAME eq glint.exe" || true
+              # A crash without a message: Windows names the faulting module here.
+              powershell -NoProfile -Command 'Get-WinEvent -FilterHashtable @{LogName="Application"; ProviderName="Application Error"} -MaxEvents 2 -ErrorAction SilentlyContinue | Format-List TimeCreated, Message' || true
+            fi
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
