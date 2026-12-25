@@ -20,6 +20,8 @@ All notable changes to glint. Versions follow [Semantic Versioning](https://semv
   sit below the fold. No two pages share an icon any more (Environment
   and API Client have their own), which the collapsed sidebar relies on.
 - Sidebar entries have a name for screen readers and show keyboard focus.
+- On a short window the sidebar's scroll handle shows without hovering, so
+  the pages below the fold are not missed.
 - The light/dark switch in the sidebar and the top bar is remembered.
 - **Reset to defaults** in Settings resets only that page's settings. It
   used to also clear ports, active versions and the data folder once

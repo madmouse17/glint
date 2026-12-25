@@ -592,6 +592,8 @@ impl App {
                 // The nav scrolls on short windows so the theme toggle and version stay visible.
                 let footer_h = if compact { 60.0 } else { 110.0 };
                 let nav_h = (ui.available_height() - footer_h).max(60.0);
+                // Shown without hovering: on a short window it is the only sign of more pages.
+                ui.spacing_mut().scroll.dormant_handle_opacity = 0.6;
                 ScrollArea::vertical()
                     .id_salt("glint-nav")
                     .max_height(nav_h)
