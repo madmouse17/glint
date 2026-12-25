@@ -1115,7 +1115,9 @@ impl App {
         let sites = self.env.hurl_sites();
         let engines = self.env.installed_count();
         let mut go: Option<Page> = None;
-        self.env.sites_banner(ui, &p);
+        if self.env.sites_banner(ui, &p) {
+            go = Some(Page::Environment);
+        }
         if self.env.any_ssl_site() {
             self.env.ca_banner(ui, &p);
         }

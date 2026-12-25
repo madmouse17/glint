@@ -1500,7 +1500,12 @@ impl EnvState {
                             let root_edit = ui.add(
                                 egui::TextEdit::singleline(&mut form.root)
                                 .margin(egui::Margin::symmetric(8, 5))
-                                    .hint_text(if form.proxy.on { "D:/projects/app (optional)" } else { "D:/projects/app/public" })
+                                    .hint_text(match (cfg!(windows), form.proxy.on) {
+                                        (true, true) => "D:/projects/app (optional)",
+                                        (true, false) => "D:/projects/app/public",
+                                        (false, true) => "/path/to/app (optional)",
+                                        (false, false) => "/path/to/app/public",
+                                    })
                                     .desired_width(320.0),
                             );
                             if root_edit.changed() && form.host.trim().is_empty() {

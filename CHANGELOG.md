@@ -63,6 +63,11 @@ All notable changes to glint. Versions follow [Semantic Versioning](https://semv
   "Running" for every site as soon as anything in the stack ran.
 - Add site: a web server that is not installed, or that this OS cannot
   install yet, says so beside its name; the second kind cannot be picked.
+- Dashboard: when a web server the sites use is not installed, the banner
+  says so and its button opens Environment. It used to offer **Start**,
+  which could not help.
+- Add site on Linux and macOS: the example folder is a Unix path, not
+  `D:/projects/app`.
 - On a screen smaller than the default window (1366x768 laptops) the
   window opens maximized instead of hanging off the edge.
 
