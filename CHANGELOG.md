@@ -2,7 +2,7 @@
 
 All notable changes to glint. Versions follow [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.13.0 - 2026-12-26
 
 ### Added
 - **A button beside the logo checks for updates.** With a new version it
