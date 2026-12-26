@@ -19,14 +19,19 @@ fn probe(url: &str) -> Result<String, String> {
             .args(extra)
             .arg(url)
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .output()
             .map_err(|e| format!("curl: {e}"))?;
         let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
         // 63: the server ignored the range and the body passed --max-filesize; the code stands.
         match out.status.code() {
             Some(0 | 63) => Ok(code),
-            other => Err(format!("curl exit {}", other.map_or(String::from("?"), |c| c.to_string()))),
+            // curl's own last line says why (`curl: (56) ...`); the number alone does not.
+            other => Err(format!(
+                "curl exit {}, HTTP {code}: {}",
+                other.map_or(String::from("?"), |c| c.to_string()),
+                String::from_utf8_lossy(&out.stderr).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim()
+            )),
         }
     };
     let code = run(&["-r", "0-0", "--max-filesize", "1048576"])?;
@@ -102,7 +107,9 @@ fn links() {
         format!("| {:<26} | {:<14} | {:<28} | {} |", r.engine, r.version, status, r.url)
     };
     let header = format!("| {:<26} | {:<14} | {:<28} | url |", "engine", "version", "status");
-    println!("{} {}: {} URLs checked", std::env::consts::OS, std::env::consts::ARCH, rows.len());
+    // The runners' curls differ, and so does what they make of an ignored range.
+    let curl = Command::new("curl").arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").to_string()).unwrap_or_default();
+    println!("{} {}: {} URLs checked with {curl}", std::env::consts::OS, std::env::consts::ARCH, rows.len());
     println!("{header}");
     for row in &rows {
         println!("{}", line(row));
