@@ -10,6 +10,20 @@ use super::catalog::{self, merged, Release};
 use super::engines::{Index, ENGINES};
 use super::fetch::SYSTEM;
 
+/// Did curl get its answer? Also when the server ignored the range and the body passed
+/// `--max-filesize`: the HTTP code stands. curl says that with exit 63; Apple's curl 8.7.1
+/// (the macOS arm64 runner) says it with 56 and the same message.
+fn answered(exit: Option<i32>, stderr: &str) -> bool {
+    matches!(exit, Some(0 | 63)) || (exit == Some(56) && stderr.contains("Maximum file size exceeded"))
+}
+
+#[test]
+fn an_ignored_range_is_an_answer() {
+    assert!(answered(Some(0), "") && answered(Some(63), ""));
+    assert!(answered(Some(56), "curl: (56) Maximum file size exceeded"));
+    assert!(!answered(Some(56), "curl: (56) Recv failure: Connection reset by peer") && !answered(None, ""));
+}
+
 /// What `fetch::download` sends, as a one-byte ranged GET: `Ok(code)` for 200/206.
 fn probe(url: &str) -> Result<String, String> {
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
@@ -23,14 +37,14 @@ fn probe(url: &str) -> Result<String, String> {
             .output()
             .map_err(|e| format!("curl: {e}"))?;
         let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        // 63: the server ignored the range and the body passed --max-filesize; the code stands.
+        let said = String::from_utf8_lossy(&out.stderr);
         match out.status.code() {
-            Some(0 | 63) => Ok(code),
+            exit if answered(exit, &said) => Ok(code),
             // curl's own last line says why (`curl: (56) ...`); the number alone does not.
             other => Err(format!(
                 "curl exit {}, HTTP {code}: {}",
                 other.map_or(String::from("?"), |c| c.to_string()),
-                String::from_utf8_lossy(&out.stderr).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim()
+                said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim()
             )),
         }
     };
