@@ -460,21 +460,30 @@ impl EnvState {
     }
 
     /// Dashboard: the server or PHP pool the sites need is down (and no blocker explains it).
-    pub fn sites_banner(&mut self, ui: &mut Ui, p: &Palette) {
-        let Some(Reason::Down(text)) = self.reason() else { return };
-        let mut start = false;
+    /// True when "Install" was clicked: Start cannot help while a web server the sites use is
+    /// not installed, and the Environment page installs it.
+    pub fn sites_banner(&mut self, ui: &mut Ui, p: &Palette) -> bool {
+        let Some(Reason::Down(mut text)) = self.reason() else { return false };
+        let missing: Vec<String> =
+            Web::ALL.into_iter().filter(|w| self.sites.iter().any(|s| s.web == *w) && !self.is_installed(w.kind())).map(|w| w.label().to_string()).collect();
+        let (label, icon) = if missing.is_empty() { ("Start", Icon::Play) } else { ("Install", Icon::Download) };
+        if !missing.is_empty() {
+            text = format!("Your sites can't be opened: {} {} not installed.", and_list(&missing), if missing.len() == 1 { "is" } else { "are" });
+        }
+        let mut clicked = false;
         p.banner(p.warning_fill).show_glass(ui, p, |ui| {
             ui.set_width(ui.available_width());
             ui.add(egui::Label::new(RichText::new(&text).color(p.text).size(11.0)).wrap());
             ui.add_space(4.0);
-            start = action_button(ui, "Start", Icon::Play, true, p, true).clicked();
+            clicked = action_button(ui, label, icon, true, p, true).clicked();
         });
         ui.add_space(10.0);
-        if start {
+        if clicked && missing.is_empty() {
             if let Err(e) = self.start_stack() {
                 self.last_error = Some(e);
             }
         }
+        clicked && !missing.is_empty()
     }
 
     /// True while any site serves HTTPS (the Dashboard then shows the CA banner).

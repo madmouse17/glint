@@ -1310,7 +1310,6 @@ impl EnvState {
         self.show_notice(ui, &p);
         let mut action = None;
         let mut tool = None;
-        let running = self.stack_running();
         card(ui, &p, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -1344,7 +1343,15 @@ impl EnvState {
             let fp_php = self.embedded_php_label();
             for (idx, site) in self.sites.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    stack_badge(ui, running, &p);
+                    // The site's own web server: the stack can run without it.
+                    let kind = site.web.kind();
+                    if self.sup.is_running(kind.slug()) {
+                        badge(ui, "Running", p.success_fill, &p);
+                    } else if self.is_installed(kind) {
+                        badge(ui, "Stopped", p.idle_fill, &p).on_hover_text(format!("{} is not running; start the stack", site.web.label()));
+                    } else {
+                        badge(ui, &format!("No {}", site.web.label()), p.warning_fill, &p).on_hover_text(format!("{} is not installed; install it in Environment, or pick another web server with Edit", site.web.label()));
+                    }
                     if let Some(proxy) = site.proxy.as_ref().filter(|x| self.upstreams.is_down(&x.target)) {
                         badge(ui, "upstream down", p.danger_fill, &p).on_hover_text(format!("Nothing answers at {}; start the dev server", proxy.target));
                     }
@@ -1362,39 +1369,47 @@ impl EnvState {
                             {
                                 action = Some(SiteAction::Delete(idx));
                             }
-                        } else if ghost_button(ui, "Delete", Icon::Trash, &p).clicked() {
-                            action = Some(SiteAction::AskDelete(site.host.clone()));
-                        }
-                        if ghost_button(ui, "Edit", Icon::Settings, &p).clicked() {
-                            action = Some(SiteAction::Edit(idx));
-                        }
-                        if ghost_button(ui, "Open", Icon::External, &p).clicked() {
-                            action = Some(SiteAction::Open(idx));
-                        }
-                        if ghost_button(ui, "Terminal", Icon::Terminal, &p).clicked() {
-                            action = Some(SiteAction::Terminal(idx));
-                        }
-                        if ghost_button(ui, "Export glint.json", Icon::Download, &p)
-                            .on_hover_text("Write this site's versions, server and processes to glint.json in the project folder (glint env up reads it)")
-                            .clicked()
-                        {
-                            action = Some(SiteAction::Export(idx));
-                        }
-                        if ghost_button(ui, "Share", Icon::Globe, &p).clicked() {
-                            tool = Some(sitetools::ToolAction::Toggle(site.host.clone(), sitetools::Tool::Share));
-                        }
-                        if ghost_button(ui, "Mail", Icon::Send, &p).clicked() {
-                            tool = Some(sitetools::ToolAction::Toggle(site.host.clone(), sitetools::Tool::Mail));
+                        } else {
+                            // Three controls, so the address keeps its room: the rest is one click away.
+                            egui::ComboBox::from_id_salt(("site-more", idx)).selected_text("More").width(64.0).show_ui(ui, |ui| {
+                                if ui.selectable_label(false, "Terminal in the project folder").clicked() {
+                                    action = Some(SiteAction::Terminal(idx));
+                                }
+                                if ui.selectable_label(false, "Send mail to Mailpit…").clicked() {
+                                    tool = Some(sitetools::ToolAction::Toggle(site.host.clone(), sitetools::Tool::Mail));
+                                }
+                                if ui.selectable_label(false, "Share on the internet…").clicked() {
+                                    tool = Some(sitetools::ToolAction::Toggle(site.host.clone(), sitetools::Tool::Share));
+                                }
+                                if ui
+                                    .selectable_label(false, "Export glint.json")
+                                    .on_hover_text("Write this site's versions, server and processes to glint.json in the project folder (glint env up reads it)")
+                                    .clicked()
+                                {
+                                    action = Some(SiteAction::Export(idx));
+                                }
+                                ui.separator();
+                                if ui.selectable_label(false, RichText::new("Delete site…").color(p.danger)).clicked() {
+                                    action = Some(SiteAction::AskDelete(site.host.clone()));
+                                }
+                            });
+                            if ghost_button(ui, "Edit", Icon::Settings, &p).clicked() {
+                                action = Some(SiteAction::Edit(idx));
+                            }
+                            if action_button(ui, "Open", Icon::External, false, &p, true).on_hover_text("Open the site in the browser").clicked() {
+                                action = Some(SiteAction::Open(idx));
+                            }
                         }
                         // Buttons first, then the texts in the space that is left: long paths are cut, not overlapped.
                         ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                             let url = self.site_http(site);
                             ui.add(egui::Label::new(RichText::new(url).color(p.text).font(super::theme::bold(12.5))).truncate());
                             let kind = match &site.proxy {
-                                Some(proxy) => format!("→ {}", proxy.short()),
+                                Some(proxy) => format!("proxy to {}", proxy.short()),
                                 None if site.web == Web::Frankenphp => {
                                     format!("{fp_php}{}", if site.worker { " — worker mode" } else { "" })
                                 }
+                                None if site.php.is_empty() => String::from("default PHP"),
                                 None => format!("PHP {}", site.php),
                             };
                             let detail = format!(
@@ -1419,9 +1434,10 @@ impl EnvState {
         self.new_project_ui(ui, &p);
         let mkcert_ready = self.mkcert_ready();
         let php_versions = self.php_options();
-        let web_note: Vec<(Web, bool, u16)> = Web::ALL
+        // The last flag: installed, or installable on this OS.
+        let web_note: Vec<(Web, bool, u16, bool)> = Web::ALL
             .into_iter()
-            .map(|w| (w, self.is_installed(w.kind()), self.web_ports(w).0))
+            .map(|w| (w, self.is_installed(w.kind()), self.web_ports(w).0, self.is_installed(w.kind()) || engines::get(w.kind()).source().is_some()))
             .collect();
         let fp_label = self.embedded_php_label();
         let fp_dir = self.frankenphp_root().ok().filter(|d| d.is_dir());
@@ -1484,7 +1500,12 @@ impl EnvState {
                             let root_edit = ui.add(
                                 egui::TextEdit::singleline(&mut form.root)
                                 .margin(egui::Margin::symmetric(8, 5))
-                                    .hint_text(if form.proxy.on { "D:/projects/app (optional)" } else { "D:/projects/app/public" })
+                                    .hint_text(match (cfg!(windows), form.proxy.on) {
+                                        (true, true) => "D:/projects/app (optional)",
+                                        (true, false) => "D:/projects/app/public",
+                                        (false, true) => "/path/to/app (optional)",
+                                        (false, false) => "/path/to/app/public",
+                                    })
                                     .desired_width(320.0),
                             );
                             if root_edit.changed() && form.host.trim().is_empty() {
@@ -1553,9 +1574,16 @@ impl EnvState {
 
                         ui.label(RichText::new("Web server").color(p.muted).size(11.0));
                         ui.horizontal(|ui| {
-                            for (web, installed, port) in &web_note {
-                                let text = if *installed { format!("{} (port {port})", web.label()) } else { format!("{} (not installed)", web.label()) };
-                                ui.radio_value(&mut form.web, *web, text);
+                            for (web, installed, port, usable) in &web_note {
+                                let text = if *installed {
+                                    format!("{} (port {port})", web.label())
+                                } else if *usable {
+                                    format!("{} (not installed)", web.label())
+                                } else {
+                                    format!("{} (not on this OS yet)", web.label())
+                                };
+                                // A site that already uses it keeps its choice selectable.
+                                ui.add_enabled(*usable || form.web == *web, egui::RadioButton::new(form.web == *web, text)).clicked().then(|| form.web = *web);
                                 ui.add_space(8.0);
                             }
                         });

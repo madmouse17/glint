@@ -145,7 +145,7 @@ pub enum Fix {
     /// Opens an official page in the browser (only the Windows VC++ check uses it today).
     #[cfg_attr(not(windows), allow(dead_code))]
     Open(&'static str, String),
-    /// Rewrites glint's hosts block (one UAC prompt).
+    /// Rewrites glint's hosts block (one prompt for admin rights).
     Hosts,
     /// Adds glint's shim folder to the user PATH.
     ShimPath,
@@ -153,8 +153,11 @@ pub enum Fix {
     Stop(Vec<u32>),
     /// Deletes pid files whose process is gone.
     RemovePidFiles(Vec<PathBuf>),
-    /// An exact instruction (shown selectable, with a Copy button).
+    /// What to do, in words.
     Note(String),
+    /// A command to paste (shown selectable, with a Copy button).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Command(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -163,6 +166,18 @@ pub struct Check {
     pub level: Level,
     pub detail: String,
     pub fix: Fix,
+}
+
+/// The page's order: what needs a hand is not below a row of passes.
+fn problems_first(checks: &[Check]) -> Vec<&Check> {
+    let mut order: Vec<&Check> = checks.iter().collect();
+    order.sort_by_key(|c| match c.level {
+        Level::Fail => 0,
+        Level::Warn => 1,
+        Level::Info => 2,
+        Level::Pass => 3,
+    });
+    order
 }
 
 fn check(level: Level, title: impl Into<String>, detail: impl Into<String>, fix: Fix) -> Check {
@@ -501,8 +516,8 @@ fn platform_checks(root: &Path) -> Vec<Check> {
         out.push(match (rt.as_str(), readable, covered) {
             ("false", _, _) => check(Level::Pass, "Windows Defender real-time scanning is off", "If another antivirus is active, exclude the data root there; scanning slows PHP and Composer down.", Fix::None),
             ("true", true, true) => check(Level::Pass, "Data root is excluded from Defender scanning", root.display().to_string(), Fix::None),
-            ("true", true, false) => check(Level::Warn, "Defender scans the data root in real time", "PHP, Composer and MySQL get much slower (e.g. `php artisan` taking seconds). glint never changes Defender; add an exclusion yourself in an administrator PowerShell:", Fix::Note(command)),
-            ("true", false, _) => check(Level::Info, "Defender real-time scanning is on; exclusions need administrator rights to read", "If PHP or Composer feel slow, add an exclusion for the data root in an administrator PowerShell:", Fix::Note(command)),
+            ("true", true, false) => check(Level::Warn, "Defender scans the data root in real time", "PHP, Composer and MySQL get much slower (e.g. `php artisan` taking seconds). glint never changes Defender; add an exclusion yourself in an administrator PowerShell:", Fix::Command(command)),
+            ("true", false, _) => check(Level::Info, "Defender real-time scanning is on; exclusions need administrator rights to read", "If PHP or Composer feel slow, add an exclusion for the data root in an administrator PowerShell:", Fix::Command(command)),
             _ => check(Level::Info, "Windows Defender status unknown", "Another antivirus may be active; consider excluding the data root there.", Fix::None),
         });
         out
@@ -510,7 +525,7 @@ fn platform_checks(root: &Path) -> Vec<Check> {
     #[cfg(not(windows))]
     {
         let _ = root;
-        vec![check(Level::Info, "Visual C++ runtime and Defender checks are Windows-only", "Nothing to check on this OS.", Fix::None)]
+        Vec::new()
     }
 }
 
@@ -684,7 +699,8 @@ impl EnvState {
                     let fails = self.doctor.checks.iter().filter(|c| c.level == Level::Fail).count();
                     let warns = self.doctor.checks.iter().filter(|c| c.level == Level::Warn).count();
                     if !busy && !self.doctor.checks.is_empty() {
-                        ui.label(RichText::new(format!("{fails} failed, {warns} warnings")).color(p.muted).size(11.0));
+                        let summary = if fails + warns == 0 { String::from("All checks passed") } else { format!("{fails} failed, {warns} warnings") };
+                        ui.label(RichText::new(summary).color(p.muted).size(11.0));
                     }
                 });
             });
@@ -697,7 +713,7 @@ impl EnvState {
                 ui.label(RichText::new("Running checks…").color(p.muted).size(11.0));
             }
             let count = self.doctor.checks.len();
-            for (i, c) in self.doctor.checks.iter().enumerate() {
+            for (i, c) in problems_first(&self.doctor.checks).into_iter().enumerate() {
                 ui.horizontal_top(|ui| {
                     let fill = match c.level {
                         Level::Pass => p.success_fill,
@@ -712,6 +728,9 @@ impl EnvState {
                         match &c.fix {
                             Fix::None => {}
                             Fix::Note(text) => {
+                                ui.add(egui::Label::new(RichText::new(text).color(p.text).size(11.0)).wrap());
+                            }
+                            Fix::Command(text) => {
                                 ui.horizontal(|ui| {
                                     let mut view = text.as_str();
                                     ui.add(egui::TextEdit::singleline(&mut view).font(egui::FontId::monospace(11.0)).desired_width((ui.available_width() - 110.0).max(200.0)));
@@ -723,11 +742,12 @@ impl EnvState {
                             other => {
                                 let label = match other {
                                     Fix::Open(label, _) => *label,
-                                    Fix::Hosts => "Update hosts (UAC)",
+                                    Fix::Hosts if cfg!(windows) => "Update hosts (UAC)",
+                                    Fix::Hosts => "Update hosts (admin password)",
                                     Fix::ShimPath => "Add shims to PATH",
                                     Fix::Stop(_) => "Stop them",
                                     Fix::RemovePidFiles(_) => "Remove pid files",
-                                    Fix::None | Fix::Note(_) => "",
+                                    Fix::None | Fix::Note(_) | Fix::Command(_) => "",
                                 };
                                 if action_button(ui, label, Icon::Wrench, false, p, !busy).clicked() {
                                     fix = Some(other.clone());
@@ -756,7 +776,7 @@ impl EnvState {
 
     fn apply_fix(&mut self, fix: Fix) -> Result<String, String> {
         match fix {
-            Fix::None | Fix::Note(_) => Ok(String::new()),
+            Fix::None | Fix::Note(_) | Fix::Command(_) => Ok(String::new()),
             Fix::Open(_, url) => open_path(Path::new(&url)).map(|_| format!("Opened {url}")),
             Fix::Hosts => self.sync_hosts().map(|_| String::from("hosts file updated")),
             Fix::ShimPath => {
@@ -782,6 +802,13 @@ impl EnvState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_lists_problems_first() {
+        let rows: Vec<Check> = [(Level::Pass, "a"), (Level::Warn, "b"), (Level::Info, "c"), (Level::Fail, "d"), (Level::Warn, "e")].into_iter().map(|(level, title)| check(level, title, "", Fix::None)).collect();
+        let titles: Vec<&str> = problems_first(&rows).into_iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, ["d", "b", "e", "c", "a"]);
+    }
 
     #[test]
     fn ports_name_the_owner() {

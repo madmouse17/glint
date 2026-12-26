@@ -16,6 +16,7 @@ const CLIENTS: &[(&str, &str)] = &[
     ("GitHub Copilot CLI", "copilot"),
     ("Gemini CLI", "gemini"),
     ("OpenCode", "opencode"),
+    ("Oh My Pi", "omp"),
     ("Kimi", "kimi"),
     ("Hermes", "hermes"),
     ("Ollama", "ollama"),
@@ -50,8 +51,8 @@ pub struct AiState {
 pub enum AiAction {
     Refresh,
     Open(PathBuf),
-    /// Add (true) or remove glint's server in Claude Desktop's config.
-    Desktop(bool),
+    /// Add (true) or remove glint's server in this client's JSON config.
+    Mcp(&'static str, bool),
 }
 
 impl AiState {
@@ -65,11 +66,12 @@ impl AiState {
                 path: which(command),
             });
         }
-        let candidates: [(&'static str, PathBuf); 6] = [
+        let candidates: [(&'static str, PathBuf); 7] = [
             ("Claude Code", home.join(".claude.json")),
             ("Claude Desktop", claude_desktop_config(&home)),
             ("Codex", home.join(".codex/config.toml")),
             ("Cursor", home.join(".cursor/mcp.json")),
+            ("Oh My Pi", omp_config(&home)),
             (
                 "OpenCode",
                 home.join(".config/opencode/opencode.json"),
@@ -94,6 +96,7 @@ impl AiState {
                                     .filter(|l| l.trim_start().starts_with("[mcp_servers."))
                                     .count(),
                             );
+                            glint = text.lines().any(|l| l.trim() == "[mcp_servers.glint]");
                         } else {
                             match serde_json::from_str::<serde_json::Value>(&text) {
                                 Ok(value) => {
@@ -123,42 +126,48 @@ impl AiState {
         self.mcps.iter().find(|m| m.label == label)
     }
 
-    /// Claude Desktop's config file.
-    pub fn desktop_config(&self) -> Option<PathBuf> {
-        self.config("Claude Desktop").map(|m| m.path.clone())
+    /// The config file of the client with this label.
+    pub fn config_path(&self, label: &str) -> Option<PathBuf> {
+        self.config(label).map(|m| m.path.clone())
     }
 
-    /// glint's own MCP server: the command line, Claude Desktop (edited here) and Claude Code
-    /// (a command to run: Claude Code rewrites `~/.claude.json` while it runs, so an edit from
-    /// here could be lost or clobber its own).
+    /// glint's own MCP server: the command line, Claude Desktop, Cursor and Oh My Pi (edited
+    /// here: each reads `mcpServers` from a JSON file), Claude Code and Codex (a command to run: each
+    /// rewrites its own config while it runs, so an edit from here could be lost or clobber it).
     fn glint_server(&self, ui: &mut Ui, p: &Palette) -> Option<AiAction> {
         let mut action = None;
-        card_title(ui, "glint MCP server", "Lets Claude Code, Claude Desktop or Cursor manage this stack (stdio, JSON-RPC)", p);
+        card_title(ui, "Connect an AI client to glint", "glint's MCP server lets Claude, Cursor, Codex or Oh My Pi check status, start services, read logs and create databases", p);
         ui.add_space(8.0);
         let Some(exe) = &self.exe else {
             ui.label(RichText::new("The glint executable was not found, so there is no command to register.").color(p.danger).size(11.0));
             return None;
         };
         let line = format!("\"{}\" env mcp", exe.display());
-        let code_add = format!("claude mcp add --scope user glint -- {line}");
-        let rows = [
-            ("Command", line.clone(), None),
-            ("Claude Desktop", self.config("Claude Desktop").map(|m| m.path.display().to_string()).unwrap_or_default(), self.config("Claude Desktop").map(|m| m.glint)),
-            ("Claude Code", if self.config("Claude Code").is_some_and(|m| m.glint) { String::from("claude mcp remove --scope user glint") } else { code_add }, self.config("Claude Code").map(|m| m.glint)),
+        let has = |client: &str| self.config(client).map(|m| m.glint);
+        let file = |client: &str| self.config(client).map(|m| m.path.display().to_string()).unwrap_or_default();
+        // Shown for a client that runs a command: add it, or remove it once it is there.
+        let command = |client: &str, add: String, remove: &str| if has(client) == Some(true) { remove.to_string() } else { add };
+        let rows: [(&'static str, String, Option<bool>, bool); 6] = [
+            ("Command", line.clone(), None, false),
+            ("Claude Desktop", file("Claude Desktop"), has("Claude Desktop"), true),
+            ("Cursor", file("Cursor"), has("Cursor"), true),
+            ("Oh My Pi", file("Oh My Pi"), has("Oh My Pi"), true),
+            ("Claude Code", command("Claude Code", format!("claude mcp add --scope user glint -- {line}"), "claude mcp remove --scope user glint"), has("Claude Code"), false),
+            ("Codex", command("Codex", format!("codex mcp add glint -- {line}"), "codex mcp remove glint"), has("Codex"), false),
         ];
-        for (label, text, added) in rows {
+        for (label, text, added, one_click) in rows {
             ui.horizontal(|ui| {
-                ui.add_sized([120.0, 24.0], egui::Label::new(RichText::new(label).strong().size(12.0)));
+                ui.add_sized([120.0, 24.0], egui::Label::new(RichText::new(label).color(p.text).strong().size(12.0)));
                 if let Some(added) = added {
                     badge(ui, if added { "added" } else { "not added" }, if added { p.success_fill } else { p.idle_fill }, p);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if label == "Claude Desktop" {
+                    if one_click {
                         let added = added == Some(true);
                         if action_button(ui, if added { "Remove" } else { "Add" }, if added { Icon::Trash } else { Icon::Plus }, !added, p, true).clicked() {
-                            action = Some(AiAction::Desktop(!added));
+                            action = Some(AiAction::Mcp(label, !added));
                         }
-                    } else if ghost_button(ui, "Copy", Icon::Copy, p).clicked() {
+                    } else if ghost_button(ui, "Copy", Icon::Copy, p).on_hover_text("Copy, then run it in a terminal").clicked() {
                         ui.ctx().copy_text(text.clone());
                     }
                     ui.add(egui::Label::new(RichText::new(&text).monospace().size(10.0).color(p.muted)).truncate());
@@ -168,7 +177,7 @@ impl AiState {
         ui.add_space(6.0);
         ui.label(
             RichText::new(
-                "Add merges glint into Claude Desktop's mcpServers and keeps a .bak copy; restart Claude Desktop to load it. For Claude Code, run the copied command in a terminal: glint does not edit ~/.claude.json, which Claude Code rewrites while it runs.",
+                "Add writes glint into that client's mcpServers and keeps a .bak copy of its file; restart the client to load it. Claude Code and Codex rewrite their own config while they run, so for those glint gives you the command: Copy it and run it in a terminal.",
             )
             .color(p.faint)
             .size(10.5),
@@ -468,6 +477,11 @@ pub fn set_glint_server(path: &Path, entry: Option<Value>) -> Result<(), String>
     fs::rename(&tmp, path).map_err(|e| format!("could not replace {}: {e}", path.display()))
 }
 
+/// omp's user `mcp.json`: in the default profile's agent folder, which `PI_CODING_AGENT_DIR` moves.
+fn omp_config(home: &std::path::Path) -> PathBuf {
+    env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from).unwrap_or_else(|| home.join(".omp/agent")).join("mcp.json")
+}
+
 fn claude_desktop_config(home: &std::path::Path) -> PathBuf {
     #[cfg(windows)]
     if let Some(appdata) = env::var_os("APPDATA") {
@@ -546,7 +560,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// The AI page, headless: the command line, both clients and the Desktop button.
+    /// The AI page, headless: the command line, a button for each one-click client and a
+    /// command for each of the others.
     #[test]
     fn ai_page_glint_server() {
         let settings = super::super::config::Settings::default();
@@ -555,7 +570,7 @@ mod tests {
         super::super::theme::apply(&ctx, &settings);
         let p = Palette::from_settings(&settings);
         let file = |label: &'static str, glint: bool| McpFile { label, path: PathBuf::from(format!("/scratch/{label}.json")), found: true, servers: Some(1), error: None, glint };
-        let mut state = AiState { clients: Vec::new(), mcps: vec![file("Claude Code", false), file("Claude Desktop", true)], exe: Some(PathBuf::from("/opt/glint/glint")) };
+        let mut state = AiState { clients: Vec::new(), mcps: vec![file("Claude Code", false), file("Claude Desktop", true), file("Cursor", false), file("Oh My Pi", false), file("Codex", true)], exe: Some(PathBuf::from("/opt/glint/glint")) };
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0))), ..Default::default() };
         let mut text = String::new();
         for _ in 0..2 {
@@ -571,9 +586,21 @@ mod tests {
                 }
             }
         }
-        for want in ["glint MCP server", "\"/opt/glint/glint\" env mcp", "claude mcp add --scope user glint -- \"/opt/glint/glint\" env mcp", "Remove", "not added", "/scratch/Claude Desktop.json"] {
+        for want in [
+            "Connect an AI client to glint",
+            "\"/opt/glint/glint\" env mcp",
+            "claude mcp add --scope user glint -- \"/opt/glint/glint\" env mcp",
+            // Already there: the command offered is the one that removes it.
+            "codex mcp remove glint",
+            "Remove",
+            "Add",
+            "not added",
+            "/scratch/Claude Desktop.json",
+            "/scratch/Cursor.json",
+            "/scratch/Oh My Pi.json",
+        ] {
             assert!(text.contains(want), "{want} missing in:\n{text}");
         }
-        assert_eq!(state.desktop_config(), Some(PathBuf::from("/scratch/Claude Desktop.json")));
+        assert_eq!(state.config_path("Cursor"), Some(PathBuf::from("/scratch/Cursor.json")));
     }
 }

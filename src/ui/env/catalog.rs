@@ -423,7 +423,8 @@ pub fn temurin_features(text: &str) -> (Vec<u64>, Vec<u64>) {
     (list("available_releases"), list("available_lts_releases"))
 }
 
-/// Adoptium `assets/feature_releases/<n>/ga`: the JDK zip of every build, with sha256.
+/// Adoptium `assets/feature_releases/<n>/ga`: the JDK archive of every build (a zip on
+/// Windows, a tar.gz elsewhere; never the installer), with sha256.
 pub fn temurin_releases(text: &str, kind: Kind, lts: bool) -> Vec<Release> {
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
@@ -443,7 +444,7 @@ pub fn temurin_releases(text: &str, kind: Kind, lts: bool) -> Vec<Release> {
         let package = binaries
             .iter()
             .filter_map(|b| b.get("package"))
-            .find(|p| p.get("link").and_then(Value::as_str).is_some_and(|l| l.starts_with("https://") && l.ends_with(".zip")));
+            .find(|p| p.get("link").and_then(Value::as_str).is_some_and(|l| l.starts_with("https://") && (l.ends_with(".zip") || l.ends_with(".tar.gz"))));
         let Some(package) = package else { continue };
         if out.iter().any(|r| r.version == version) {
             continue;
@@ -1058,6 +1059,9 @@ mod tests {
         assert_eq!(list.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(), ["21.0.13.1", "21.0.13"]);
         assert_eq!((list[0].sha256.as_deref(), list[0].file.as_str()), (Some("z"), "OpenJDK21U-jdk_x64_windows_hotspot_21.0.13.1_2.zip"));
         assert!(list[0].url.contains("%2B2/") && list[0].tags == ["LTS"]);
+        let linux = r#"[{"binaries":[{"package":{"checksum":"t","link":"https://github.com/a/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13_9.tar.gz","name":"OpenJDK21U-jdk_x64_linux_hotspot_21.0.13_9.tar.gz"}}],
+            "version_data":{"build":9,"major":21,"minor":0,"security":13}}]"#;
+        assert_eq!(temurin_releases(linux, Kind::Jdk, false)[0].file, "OpenJDK21U-jdk_x64_linux_hotspot_21.0.13_9.tar.gz");
 
         let dart = r#"{"prefixes":["channels/stable/release/45692/","channels/stable/release/3.14.2/","channels/stable/release/latest/"]}"#;
         assert_eq!(scan(dart, "\"channels/stable/release/", "/\"", "."), vec![("3.14.2".to_string(), "3.14.2".to_string())]);

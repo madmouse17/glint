@@ -300,6 +300,8 @@ impl ServiceManager {
     pub fn show(&mut self, ui: &mut Ui, p: &Palette) {
         self.tick(ui.ctx(), true);
 
+        // One toolbar: what the page is and its counts on the left, every action on the right.
+        let (managed, up) = (self.managed_count(), self.up_count());
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(
@@ -307,17 +309,26 @@ impl ServiceManager {
                         .color(p.muted)
                         .size(11.0),
                 );
+                ui.label(
+                    RichText::new(format!("{} defined  ·  {managed} managed  ·  {up} listening", self.defs.len()))
+                        .color(p.faint)
+                        .size(10.5),
+                );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if primary_button(ui, "Add service", Icon::Plus, p).clicked() {
                     self.open_form(None);
                 }
-                if ghost_button(ui, "Logs", Icon::FileText, p).clicked() {
+                if ghost_button(ui, "Open logs folder", Icon::FileText, p).clicked() {
                     let logs = config_dir().join("logs");
                     let _ = fs::create_dir_all(&logs);
                     if let Err(e) = open_path(&logs) {
                         self.last_error = Some(e);
                     }
+                }
+                if ghost_button(ui, "Refresh", Icon::Refresh, p).clicked() {
+                    self.last_tick = None;
+                    self.tick(ui.ctx(), true);
                 }
             });
         });
@@ -343,32 +354,16 @@ impl ServiceManager {
             ui.add_space(12.0);
         }
 
-        let managed = self.managed_count();
-        let up = self.up_count();
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "{} defined  ·  {managed} managed  ·  {up} listening",
-                    self.defs.len()
-                ))
-                .color(p.faint)
-                .size(10.5),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ghost_button(ui, "Refresh", Icon::Refresh, p).clicked() {
-                    self.last_tick = None;
-                    self.tick(ui.ctx(), true);
-                }
-            });
-        });
-        ui.add_space(8.0);
-
         if self.defs.is_empty() {
             empty_hint(
                 ui,
                 Icon::Server,
                 "No services defined",
-                "Add a command such as `php -S 127.0.0.1:8080` or `python3 -m http.server 8080`. Each one starts in its own process group and logs to ~/.config/glint/logs.",
+                // The real folder: it is not under ~/.config on Windows or macOS.
+                &format!(
+                    "Add a command such as `php -S 127.0.0.1:8080` or `python3 -m http.server 8080`. Each one starts in its own process group and logs to {}.",
+                    config_dir().join("logs").display()
+                ),
                 p,
             );
             return;

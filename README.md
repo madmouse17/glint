@@ -55,7 +55,7 @@ line for the stack (`glint env`), an MCP server for AI agents, and a small `ls`.
 | **Sites that just work** | `name.test` per folder, its own PHP version and web server, HTTPS through mkcert, framework detection for Laravel, CodeIgniter and WordPress. |
 | **Per-project versions** | `php`, `node`, `python` and friends follow `.php-version`, `.nvmrc`, `.tool-versions` or `glint.json` in the folder you are in. |
 | **One command per project** | `glint env up` sets up the site, services, database and workers that `glint.json` describes. |
-| **Built for AI agents** | `glint env mcp` lets Claude Code, Claude Desktop or Cursor check status, start services, read logs and create databases. |
+| **Built for AI agents** | `glint env mcp` lets Claude Code, Claude Desktop, Cursor or Oh My Pi check status, start services, read logs and create databases. |
 | **Lives in the tray** | Closing the window keeps the stack supervised from the tray; optionally starts when you log in. Both can be turned off. |
 | **Easy to move in** | Imports sites, PHP settings and databases from Laragon, FlyEnv and Laravel Herd without touching their folders. |
 | **Stays out of the way** | Nothing preinstalled; engines, data and logs live in glint's own folder. System changes (hosts file, PATH, certificate trust) happen only when you approve them. Self-updates with SHA256 verification. |
@@ -101,7 +101,7 @@ login entry; sites, engines, databases and settings stay.
 | Platform | Status |
 |---|---|
 | Windows x64 | Primary platform, tested end to end. |
-| Linux x64 / arm64 | Built and unit-tested in CI; less real-world testing. The GUI uses X11 (also under XWayland). |
+| Linux x64 / arm64 | Built and unit-tested in CI; less real-world testing. The GUI uses X11 (also under XWayland), and Wayland when there is no X display. |
 | macOS Apple Silicon / Intel | Built and unit-tested in CI; less real-world testing. |
 
 ## Quick start
@@ -135,7 +135,10 @@ On Windows, double-clicking `glint.exe` opens the window. Run from a terminal wi
 Per engine: active and default version, editable ports, start with the stack, a config
 editor with backup and validation, and a log tail. Shims for the active versions live in one
 `bin` folder, which a button can add to your user PATH. Not every engine has a build for
-every OS; the Environment page says so.
+every OS; the Environment page says so. Windows has them all. Linux and macOS do not have
+Nginx, MariaDB, PostgreSQL, MongoDB, Redis, Memcached, Python (uv installs Pythons),
+Flutter and the Android command-line tools yet; macOS also lacks the Java JDK, and Android
+platform-tools on Linux is x64 only.
 
 ### Sites
 
@@ -167,7 +170,8 @@ glint keeps running in the tray when its window is closed, with Open, Start all,
 the number of running services and Quit in the tray menu. **Start glint when I log in**
 (off by default) starts it hidden in the tray. Both are in Settings. On Linux the tray icon
 uses StatusNotifierItem (KDE, XFCE and most desktops; GNOME needs the AppIndicator
-extension); without a tray host, closing the window quits as before.
+extension); without a tray host, closing the window quits as before. A Wayland window cannot
+be hidden, so there it is minimized instead.
 
 ### Import from Laragon, FlyEnv or Herd
 
@@ -223,12 +227,12 @@ naming the `glint env install` command.
 starts the site processes; running it again changes nothing. It never downloads by itself:
 missing versions are listed with their install commands. `glint env down` stops the
 project's site processes, and `glint env init` writes `glint.json` for an existing site
-(also *Export glint.json* on the Sites page).
+(also *More > Export glint.json* on a site's row).
 
 ## MCP server
 
 `glint env mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server on
-stdin/stdout for AI agents such as Claude Code, Claude Desktop or Cursor.
+stdin/stdout for AI agents such as Claude Code, Claude Desktop, Cursor, Codex or Oh My Pi.
 
 | Tools | |
 |---|---|
@@ -241,8 +245,16 @@ Register it with Claude Code:
 claude mcp add --scope user glint -- /path/to/glint env mcp
 ```
 
-The **AI & MCP** page shows the exact command for your install and can add glint to Claude
-Desktop's config, keeping the other servers and a `.bak` of the file.
+Or with Codex:
+
+```sh
+codex mcp add glint -- /path/to/glint env mcp
+```
+
+The **AI & MCP** page shows the exact commands for your install, and its **Add** button
+writes glint into the config of Claude Desktop, Cursor or Oh My Pi (`~/.omp/agent/mcp.json`),
+keeping the other servers and a
+`.bak` of the file.
 
 ## `ls` mode
 
@@ -274,9 +286,29 @@ cargo build --no-default-features   # the ls part only, no dependencies
 On Linux the GUI's libraries are loaded at run time, so no `-dev` packages should be needed
 to build; the CI installs the usual X11, Wayland and GL ones anyway (see
 [`ci.yml`](.github/workflows/ci.yml)). Every push is built and tested on Windows, Linux x64
-and arm64, and macOS Apple Silicon and Intel; tagged versions are released by
-[`release.yml`](.github/workflows/release.yml), and every engine download link is checked
-weekly by [`links.yml`](.github/workflows/links.yml).
+and arm64, and macOS Apple Silicon and Intel, and the built glint is then run there: the
+`ls` mode, the stack CLI, a real service (Mailpit installed, started, switched and stopped)
+and the window. Every engine download link is checked weekly by
+[`links.yml`](.github/workflows/links.yml).
+
+### Releasing
+
+The version in `Cargo.toml` is the one source. To release:
+
+```sh
+python scripts/bump.py 0.13.0   # Cargo.toml, Cargo.lock, and "## Unreleased" becomes "## 0.13.0 - <today>"
+git commit -am "release: glint 0.13.0"
+```
+
+Merge that to `main`. When CI is green there and the version has no tag yet, CI creates the
+tag `v0.13.0` and [`release.yml`](.github/workflows/release.yml) builds the five zips with
+their `.sha256` files and publishes the GitHub release, with that CHANGELOG.md section as
+its notes. A push that does not change the version releases nothing. CI fails on a pull
+request whose version has no CHANGELOG.md section, so a release cannot lack notes.
+
+`gh workflow run release.yml --ref <branch>` is a dry run: the same build and zips as
+artifacts, nothing published. `gh workflow run release.yml -f tag=v0.13.0` builds again a
+release that failed half way.
 
 ## Acknowledgements
 

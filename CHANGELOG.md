@@ -2,6 +2,92 @@
 
 All notable changes to glint. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.13.0 - 2026-12-26
+
+### Added
+- **A button beside the logo checks for updates.** With a new version it
+  turns into **Update** and opens Settings at the Updates card; the
+  result of a check is always said in a toast.
+- **AI & MCP: one click connects Cursor** as it does Claude Desktop, and
+  Codex gets its `codex mcp add` command next to Claude Code's.
+- **Settings: tabs that jump to each card**, and a bar with **Save
+  changes** and **Discard changes** that stays in view while there are
+  unsaved edits.
+
+- **AI & MCP: one click connects Oh My Pi** (`~/.omp/agent/mcp.json`, or
+  `$PI_CODING_AGENT_DIR/mcp.json`), and `omp` is in the list of coding
+  clients.
+- **Linux: the window opens on Wayland when there is no X display.** With
+  an X display (also XWayland) it stays on X11, where the embedded DBX
+  window and hiding to the tray work. A Wayland window cannot be hidden,
+  so closing it to the tray minimizes it.
+- **Linux and macOS: more of the catalogue installs.** Bun, Deno, Go,
+  Caddy, cloudflared, Adminer, the Dart SDK and Android platform-tools
+  (Linux: x64 only), and on Linux the Java JDK. They were Windows-only.
+
+### Changed
+- **Every page shows in the sidebar at the default window size.** The
+  rows shrink before the menu has to scroll; Settings and Doctor used to
+  sit below the fold. No two pages share an icon any more (Environment
+  and API Client have their own), which the collapsed sidebar relies on.
+- Sidebar entries have a name for screen readers and show keyboard focus.
+- On a short window the sidebar's scroll handle shows without hovering, so
+  the pages below the fold are not missed.
+- The light/dark switch in the sidebar and the top bar is remembered.
+- **Reset to defaults** in Settings resets only that page's settings. It
+  used to also clear ports, active versions and the data folder once
+  saved.
+- Each page keeps its own scroll position.
+- Services: one toolbar (Refresh, Open logs folder, Add service), and the
+  real log folder is named on every OS.
+- "Import from Laragon" on the Dashboard is **Import sites**: the import
+  also reads FlyEnv and Herd.
+- The settings file and its folder moved from the DBX card to Workspace.
+- **Sites: each row is Open, Edit and More.** Terminal, mail settings,
+  Share, Export glint.json and Delete are under **More**; with seven
+  buttons a row the address was cut down to a few letters.
+- **Doctor lists what needs a hand first**, then the passes. Advice in
+  words is a line of text; only commands keep the copy field. The row
+  about Windows-only checks is gone on Linux and macOS.
+- **Catalogue: only engines this OS can install are rows.** The others
+  are one line of names per group. **Install from file…** sits in the
+  Catalogue header.
+- Environment: the per-service ticks say what they do ("Start and Stop
+  include:"), and Start stack is the accent button while nothing runs.
+- Ports: a busy port of a service that is not installed is one quiet
+  line, not a warning that points at a field that is not there.
+- Logs opens on the first log; a site with one log file has no "all
+  files" entry.
+- **Sites: the badge on a row is that site's web server**: Running,
+  Stopped, or "No Nginx" when it is not installed. It used to say
+  "Running" for every site as soon as anything in the stack ran.
+- Add site: a web server that is not installed, or that this OS cannot
+  install yet, says so beside its name; the second kind cannot be picked.
+- Dashboard: when a web server the sites use is not installed, the banner
+  says so and its button opens Environment. It used to offer **Start**,
+  which could not help.
+- Add site on Linux and macOS: the example folder is a Unix path, not
+  `D:/projects/app`.
+- On a screen smaller than the default window (1366x768 laptops) the
+  window opens maximized instead of hanging off the edge.
+
+### Fixed
+- Settings' **Revert** did nothing and its "Unsaved" badge never showed.
+- On Windows, `glint --ui DIR` no longer shows and uses a `\\?\` path.
+- **Linux: Install and Update no longer fail when `~/.local/bin/glint` is
+  a link to a build that is gone** ("Could not copy glint … No such file
+  or directory"). The link is replaced by the installed copy.
+- `glint --ui DIR` uses `DIR` as the start directory; a path that is not
+  a directory is reported instead of ignored.
+- PHP 8.3.37 for Windows is fetched from the `archives/` folder it moved
+  to, so its size is known before the download starts.
+- Doctor's hosts button said "UAC" on Linux and macOS.
+- A proxy site's detail line showed an empty box where an arrow was
+  meant; it reads "proxy to :5173" now.
+- The unit tests pass on Linux and macOS again (a Windows path was split
+  with the host's separator), and the weekly link check follows the same
+  fallback URLs as an install.
+
 ## 0.12.2 - 2026-12-07
 
 ### Added

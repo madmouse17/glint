@@ -150,7 +150,7 @@ impl EnvState {
                     if ghost_button(ui, "Stop stack", Icon::Close, &p).clicked() {
                         self.stop_stack();
                     }
-                    if action_button(ui, "Start stack", Icon::Play, false, &p, true).clicked() {
+                    if action_button(ui, "Start stack", Icon::Play, !running, &p, true).clicked() {
                         match self.start_stack() {
                             Ok(()) => self.last_error = None,
                             Err(e) => self.last_error = Some(e),
@@ -180,14 +180,20 @@ impl EnvState {
                     }
                 }
                 // One "joins the stack" checkbox per installed service.
+                let mut labelled = false;
                 for engine in ENGINES {
                     let Some(slug) = engine.toggle() else { continue };
                     if !self.is_installed(engine.kind) {
                         continue;
                     }
+                    if !labelled {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Start and Stop include:").color(p.muted).size(11.0));
+                        labelled = true;
+                    }
                     let before = self.uses(slug);
                     let mut on = before;
-                    if ui.checkbox(&mut on, engine.label).changed() {
+                    if ui.checkbox(&mut on, engine.label).on_hover_text("Unticked: this service stays as it is when the stack starts or stops").changed() {
                         settings.set_use(slug, on);
                         match settings.save() {
                             Ok(()) => {
@@ -200,14 +206,6 @@ impl EnvState {
                         }
                     }
                 }
-            });
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ghost_button(ui, "Install from file…", Icon::Folder, &p).clicked() && self.pick_rx.is_none() {
-                        self.pick_file();
-                    }
-                    muted(ui, &p, "or drop an archive on this window");
-                });
             });
         });
         ui.add_space(12.0);
@@ -535,6 +533,7 @@ impl EnvState {
         }
         self.poll_doctor(ui.ctx());
         let busy = self.doctor_busy();
+        let not_installed: Vec<u16> = engines::ports().filter(|(engine, _)| !self.is_installed(engine.kind)).map(|(_, port)| self.port(port.key)).collect();
         let mut rerun = false;
         card(ui, p, |ui| {
             ui.set_width(ui.available_width());
@@ -546,6 +545,8 @@ impl EnvState {
             });
             ui.add_space(8.0);
             let rows: Vec<_> = self.doctor.checks.iter().filter(|c| c.title.starts_with("Port") || c.title.ends_with("ports free or used by glint")).collect();
+            // A service that is not installed has no port field above: its row is one quiet line.
+            let (rows, later): (Vec<_>, Vec<_>) = rows.into_iter().partition(|c| !not_installed.iter().any(|port| c.title.starts_with(&format!("Port {port} ("))));
             for c in rows {
                 let fill = match c.level {
                     super::doctor::Level::Pass => p.success_fill,
@@ -561,6 +562,10 @@ impl EnvState {
                     muted(ui, p, "Stop that program, or give glint's service another port above.");
                 }
                 ui.add_space(4.0);
+            }
+            if !later.is_empty() {
+                let list: Vec<String> = later.iter().filter_map(|c| c.title.split_once(')').map(|(head, _)| format!("{})", head.trim_start_matches("Port ")))).collect();
+                muted(ui, p, format!("Also taken, for services you have not installed: {}. Their port fields show here once they are installed.", list.join(", ")));
             }
         });
         if rerun {
@@ -774,11 +779,13 @@ impl EnvState {
     /// Engines that are not installed yet, grouped, each a compact row with an install picker.
     fn catalogue(&mut self, ui: &mut Ui, p: &Palette, actions: &mut Vec<Action>) {
         let available: Vec<&'static Engine> = ENGINES.iter().filter(|e| !self.is_installed(e.kind)).collect();
+        let mut pick = false;
         card(ui, p, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.vertical(|ui| card_title(ui, "Catalogue", "Every engine glint can install; you choose the engine and its exact version", p));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    pick = ghost_button(ui, "Install from file…", Icon::Folder, p).on_hover_text("An archive you downloaded yourself. Dropping it on this window does the same.").clicked();
                     ui.add(egui::TextEdit::singleline(&mut self.catalog_filter).hint_text("search engines").desired_width(180.0).margin(FIELD));
                 });
             });
@@ -795,6 +802,8 @@ impl EnvState {
                     continue;
                 }
                 any = true;
+                // What this OS cannot install is one line of names, not a row and a dead button each.
+                let (rows, missing): (Vec<&Engine>, Vec<&Engine>) = rows.into_iter().partition(|e| e.source().is_some());
                 ui.add_space(6.0);
                 egui::CollapsingHeader::new(RichText::new(format!("{}  ·  {}", group.label(), rows.len())).color(p.text).font(bold(12.0)))
                     .id_salt(("catalogue", group.label()))
@@ -814,7 +823,7 @@ impl EnvState {
                                             muted(ui, p, format!("{}: {}", job.version, job.progress));
                                         }
                                         None => {
-                                            if action_button(ui, "Install…", Icon::Download, false, p, engine.source().is_some()).clicked() {
+                                            if action_button(ui, "Install…", Icon::Download, false, p, true).clicked() {
                                                 actions.push(Action::OpenPicker(engine.kind));
                                             }
                                         }
@@ -823,6 +832,10 @@ impl EnvState {
                                 });
                             });
                         }
+                        if !missing.is_empty() {
+                            let names: Vec<&str> = missing.iter().map(|e| e.label).collect();
+                            ui.add(egui::Label::new(RichText::new(format!("Not available on this OS yet: {}", names.join(", "))).color(p.faint).size(10.5)).wrap());
+                        }
                     });
             }
             if !any {
@@ -830,6 +843,9 @@ impl EnvState {
                 muted(ui, p, if needle.is_empty() { "Everything in the catalogue is installed." } else { "No engine matches the search." });
             }
         });
+        if pick && self.pick_rx.is_none() {
+            self.pick_file();
+        }
     }
 }
 
