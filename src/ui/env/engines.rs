@@ -67,8 +67,9 @@ pub enum Index {
     Go { os: &'static str, arch: &'static str },
     /// A JSON object holding an array of version strings (NuGet flat container).
     JsonList { url: &'static str, key: &'static str },
-    /// Flutter's `releases_<os>.json`: stable-channel archives with their sha256.
-    Flutter { url: &'static str },
+    /// Flutter's `releases_<os>.json`: stable-channel archives with their sha256. `arch` is the
+    /// entry's `dart_sdk_arch` (`x64`, `arm64`): the macOS file lists both.
+    Flutter { url: &'static str, arch: &'static str },
     /// Eclipse Temurin through api.adoptium.net: every GA build of every feature release.
     Temurin { os: &'static str, arch: &'static str },
     /// `https://static.rust-lang.org/manifests.txt`: rustup toolchains (channels and releases).
@@ -500,6 +501,22 @@ fn android_layout(dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The macOS Temurin archive is an app bundle (`Contents/Home/bin/java`); the table's paths
+/// start at the JDK home, so its contents move up.
+fn jdk_layout(dest: &Path) -> Result<(), String> {
+    let home = dest.join("Contents").join("Home");
+    if !home.is_dir() {
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(&home).map_err(|e| format!("Could not read {}: {e}", home.display()))?;
+    for entry in entries.flatten() {
+        let to = dest.join(entry.file_name());
+        std::fs::rename(entry.path(), &to).map_err(|e| format!("Could not move {}: {e}", entry.path().display()))?;
+    }
+    let _ = std::fs::remove_dir_all(dest.join("Contents"));
+    Ok(())
+}
+
 /// msys2 Redis reads `C:/...` as a relative path, so everything is relative to `{conf}`,
 /// which is also the working directory. `include` comes first: `dir` changes the working
 /// directory, and glint's bind and port must win over the custom file. The log file is named
@@ -614,6 +631,38 @@ const FRANKENPHP_SHIMS: &[Shim] = &[shim("frankenphp", "frankenphp"), shim("fran
 const FRANKENPHP_SHIMS: &[Shim] = &[shim("frankenphp", "frankenphp"), shim("frankenphp-php", "bin/php")];
 const MKCERT_FILE: &str = if cfg!(windows) { "mkcert.exe" } else { "mkcert" };
 const CLOUDFLARED_FILE: &str = if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" };
+#[cfg(windows)]
+const PYTHON_EXE: &str = "tools/python";
+// python-build-standalone keeps the usual Unix layout.
+#[cfg(not(windows))]
+const PYTHON_EXE: &str = "bin/python3";
+#[cfg(windows)]
+const PYTHON_SHIMS: &[Shim] = &[shim("python", "tools/python"), shim("pip", "tools/Scripts/pip")];
+#[cfg(not(windows))]
+const PYTHON_SHIMS: &[Shim] = &[shim("python", "bin/python3"), shim("pip", "bin/pip3")];
+#[cfg(windows)]
+const FLUTTER_EXE: &str = "bin/flutter.bat";
+#[cfg(not(windows))]
+const FLUTTER_EXE: &str = "bin/flutter";
+#[cfg(windows)]
+const FLUTTER_SHIMS: &[Shim] = &[shim("flutter", "bin/flutter.bat"), shim("dart", "bin/dart.bat")];
+#[cfg(not(windows))]
+const FLUTTER_SHIMS: &[Shim] = &[shim("flutter", "bin/flutter"), shim("dart", "bin/dart")];
+#[cfg(windows)]
+const ANDROID_EXE: &str = "cmdline-tools/latest/bin/sdkmanager.bat";
+#[cfg(not(windows))]
+const ANDROID_EXE: &str = "cmdline-tools/latest/bin/sdkmanager";
+#[cfg(windows)]
+const ANDROID_SHIMS: &[Shim] = &[shim("sdkmanager", "cmdline-tools/latest/bin/sdkmanager.bat"), shim("avdmanager", "cmdline-tools/latest/bin/avdmanager.bat")];
+#[cfg(not(windows))]
+const ANDROID_SHIMS: &[Shim] = &[shim("sdkmanager", "cmdline-tools/latest/bin/sdkmanager"), shim("avdmanager", "cmdline-tools/latest/bin/avdmanager")];
+const PG_NOTE: &str = "community build (theseus-rs/postgresql-binaries): PostgreSQL publishes no portable build for this OS; user postgres, trust auth on 127.0.0.1 (no password)";
+const PG_INDEX: Index = Index::Github { repo: "theseus-rs/postgresql-binaries", tag: "{v}" };
+const PYTHON_NOTE: &str = "python-build-standalone (the builds uv installs): full Python with pip and venv";
+const MONGO_INDEX: &str = "https://downloads.mongodb.org/current.json";
+const MONGO_LINUX_NOTE: &str = "server only, built for Ubuntu 22.04: needs OpenSSL 3 and libcurl 4; mongosh is a separate download";
+const MONGO_MAC_NOTE: &str = "server only; mongosh is a separate download";
+const FLUTTER_UNIX_NOTE: &str = "stable channel only; about 2 GB per version; needs git, curl and unzip on PATH";
 /// Every stable Dart SDK release, from the listing of its archive bucket.
 const DART_INDEX: Index = Index::Scan {
     url: "https://storage.googleapis.com/storage/v1/b/dart-archive/o?prefix=channels/stable/release/&delimiter=/",
@@ -1214,6 +1263,13 @@ pub static ENGINES: &[Engine] = &[
                 "https://nodejs.org/dist/v{v}/node-v{v}-darwin-arm64.tar.gz",
                 &[pin("26.14.0", "https://nodejs.org/dist/v26.14.0/node-v26.14.0-darwin-arm64.tar.gz", None)],
             ),
+            src(
+                "macos",
+                "x86_64",
+                Index::Node { files: "osx-x64-tar" },
+                "https://nodejs.org/dist/v{v}/node-v{v}-darwin-x64.tar.gz",
+                &[pin("26.14.0", "https://nodejs.org/dist/v26.14.0/node-v26.14.0-darwin-x64.tar.gz", None)],
+            ),
         ],
         ..tool(Kind::Node, "node", "Node.js", "JavaScript runtime with npm, npx and corepack", Group::Runtime)
     },
@@ -1224,48 +1280,160 @@ pub static ENGINES: &[Engine] = &[
         shims: &[shim("psql", "bin/psql"), shim("pg_dump", "bin/pg_dump"), shim("pg_restore", "bin/pg_restore")],
         ports: &[port("postgres_port", "PostgreSQL", 5432)],
         run: Run::Simple(&POSTGRES),
-        sources: &[Source {
-            note: "EDB binaries zip; user postgres, trust auth on 127.0.0.1 (no password)",
-            ..src(
-                "windows",
-                "x86_64",
-                Index::Scan { url: "https://www.enterprisedb.com/download-postgresql-binaries", prefix: "postgresql-", suffix: "-windows-x64-binaries.zip", must: "" },
-                "https://get.enterprisedb.com/postgresql/postgresql-{m}-windows-x64-binaries.zip",
-                &[pin("18.7", "https://get.enterprisedb.com/postgresql/postgresql-18.7-2-windows-x64-binaries.zip", None)],
-            )
-        }],
+        sources: &[
+            Source {
+                note: "EDB binaries zip; user postgres, trust auth on 127.0.0.1 (no password)",
+                ..src(
+                    "windows",
+                    "x86_64",
+                    Index::Scan { url: "https://www.enterprisedb.com/download-postgresql-binaries", prefix: "postgresql-", suffix: "-windows-x64-binaries.zip", must: "" },
+                    "https://get.enterprisedb.com/postgresql/postgresql-{m}-windows-x64-binaries.zip",
+                    &[pin("18.7", "https://get.enterprisedb.com/postgresql/postgresql-18.7-2-windows-x64-binaries.zip", None)],
+                )
+            },
+            Source {
+                trust: Trust::Community,
+                note: PG_NOTE,
+                ..src("linux", "x86_64", PG_INDEX, "https://github.com/theseus-rs/postgresql-binaries/releases/download/{v}/postgresql-{v}-x86_64-unknown-linux-gnu.tar.gz", &[pin("18.7.0", "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-x86_64-unknown-linux-gnu.tar.gz", Some("53ca01952cb581145e4fb16b6b3b675da345a82879f350707b9f65863a0642f4"))])
+            },
+            Source {
+                trust: Trust::Community,
+                note: PG_NOTE,
+                ..src("linux", "aarch64", PG_INDEX, "https://github.com/theseus-rs/postgresql-binaries/releases/download/{v}/postgresql-{v}-aarch64-unknown-linux-gnu.tar.gz", &[pin("18.7.0", "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-aarch64-unknown-linux-gnu.tar.gz", Some("6fcf45163aa044fe58597885b0e27c4b1614c53ad088d4d0ebbbfdf5df510eaf"))])
+            },
+            Source {
+                trust: Trust::Community,
+                note: PG_NOTE,
+                ..src("macos", "x86_64", PG_INDEX, "https://github.com/theseus-rs/postgresql-binaries/releases/download/{v}/postgresql-{v}-x86_64-apple-darwin.tar.gz", &[pin("18.7.0", "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-x86_64-apple-darwin.tar.gz", Some("9cd649259d6bf4af60a235e772c83853df215b63f4c1967c2eed7f9376aefb89"))])
+            },
+            Source {
+                trust: Trust::Community,
+                note: PG_NOTE,
+                ..src("macos", "aarch64", PG_INDEX, "https://github.com/theseus-rs/postgresql-binaries/releases/download/{v}/postgresql-{v}-aarch64-apple-darwin.tar.gz", &[pin("18.7.0", "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-aarch64-apple-darwin.tar.gz", Some("86456c0ed99d2466524eaa074db6580cf7d748b91042e252c83eaca9a9d216e7"))])
+            },
+        ],
         ..tool(Kind::Postgres, "postgres", "PostgreSQL", "One data directory per version", Group::Database)
     },
     Engine {
         exe: "bin/mongod",
-        files: &[("mongodb-windows-x86_64-", ".zip")],
+        files: &[
+            ("mongodb-windows-x86_64-", ".zip"),
+            ("mongodb-linux-x86_64-ubuntu2204-", ".tgz"),
+            ("mongodb-linux-aarch64-ubuntu2204-", ".tgz"),
+            ("mongodb-macos-arm64-", ".tgz"),
+            ("mongodb-macos-x86_64-", ".tgz"),
+        ],
         note: "installable; no service control yet (run bin/mongod yourself with --bind_ip 127.0.0.1)",
-        sources: &[Source {
-            note: "server only, about 810 MB; mongosh is a separate download",
-            ..src(
-                "windows",
-                "x86_64",
-                Index::Scan { url: "https://downloads.mongodb.org/current.json", prefix: "https://fastdl.mongodb.org/windows/mongodb-windows-x86_64-", suffix: ".zip\"", must: "" },
-                "https://fastdl.mongodb.org/windows/mongodb-windows-x86_64-{v}.zip",
-                &[pin("8.0.38", "https://fastdl.mongodb.org/windows/mongodb-windows-x86_64-8.0.38.zip", None)],
-            )
-        }],
+        sources: &[
+            Source {
+                note: "server only, about 810 MB; mongosh is a separate download",
+                ..src(
+                    "windows",
+                    "x86_64",
+                    Index::Scan { url: MONGO_INDEX, prefix: "https://fastdl.mongodb.org/windows/mongodb-windows-x86_64-", suffix: ".zip\"", must: "" },
+                    "https://fastdl.mongodb.org/windows/mongodb-windows-x86_64-{v}.zip",
+                    &[pin("8.0.38", "https://fastdl.mongodb.org/windows/mongodb-windows-x86_64-8.0.38.zip", None)],
+                )
+            },
+            Source {
+                note: MONGO_LINUX_NOTE,
+                ..src(
+                    "linux",
+                    "x86_64",
+                    Index::Scan { url: MONGO_INDEX, prefix: "https://fastdl.mongodb.org/linux/mongodb-linux-x86_64-ubuntu2204-", suffix: ".tgz\"", must: "" },
+                    "https://fastdl.mongodb.org/linux/mongodb-linux-x86_64-ubuntu2204-{v}.tgz",
+                    &[pin("8.0.40", "https://fastdl.mongodb.org/linux/mongodb-linux-x86_64-ubuntu2204-8.0.40.tgz", None)],
+                )
+            },
+            Source {
+                note: MONGO_LINUX_NOTE,
+                ..src(
+                    "linux",
+                    "aarch64",
+                    Index::Scan { url: MONGO_INDEX, prefix: "https://fastdl.mongodb.org/linux/mongodb-linux-aarch64-ubuntu2204-", suffix: ".tgz\"", must: "" },
+                    "https://fastdl.mongodb.org/linux/mongodb-linux-aarch64-ubuntu2204-{v}.tgz",
+                    &[pin("8.0.40", "https://fastdl.mongodb.org/linux/mongodb-linux-aarch64-ubuntu2204-8.0.40.tgz", None)],
+                )
+            },
+            Source {
+                note: MONGO_MAC_NOTE,
+                ..src(
+                    "macos",
+                    "aarch64",
+                    Index::Scan { url: MONGO_INDEX, prefix: "https://fastdl.mongodb.org/osx/mongodb-macos-arm64-", suffix: ".tgz\"", must: "" },
+                    "https://fastdl.mongodb.org/osx/mongodb-macos-arm64-{v}.tgz",
+                    &[pin("8.0.40", "https://fastdl.mongodb.org/osx/mongodb-macos-arm64-8.0.40.tgz", None)],
+                )
+            },
+            Source {
+                note: MONGO_MAC_NOTE,
+                ..src(
+                    "macos",
+                    "x86_64",
+                    Index::Scan { url: MONGO_INDEX, prefix: "https://fastdl.mongodb.org/osx/mongodb-macos-x86_64-", suffix: ".tgz\"", must: "" },
+                    "https://fastdl.mongodb.org/osx/mongodb-macos-x86_64-{v}.tgz",
+                    &[pin("8.0.40", "https://fastdl.mongodb.org/osx/mongodb-macos-x86_64-8.0.40.tgz", None)],
+                )
+            },
+        ],
         ..tool(Kind::Mongo, "mongo", "MongoDB", "Document database", Group::Database)
     },
     Engine {
-        exe: "tools/python",
-        files: &[("python.", ".nupkg")],
-        shims: &[shim("python", "tools/python"), shim("pip", "tools/Scripts/pip")],
-        sources: &[Source {
-            note: "full Python from the official NuGet package (has venv and ensurepip; no Tcl/Tk, no py launcher)",
-            ..src(
-                "windows",
-                "x86_64",
-                Index::JsonList { url: "https://api.nuget.org/v3-flatcontainer/python/index.json", key: "versions" },
-                "https://api.nuget.org/v3-flatcontainer/python/{v}/python.{v}.nupkg",
-                &[pin("3.15.2", "https://api.nuget.org/v3-flatcontainer/python/3.15.2/python.3.15.2.nupkg", None)],
-            )
-        }],
+        exe: PYTHON_EXE,
+        files: &[("python.", ".nupkg"), ("cpython-", ".tar.gz")],
+        shims: PYTHON_SHIMS,
+        sources: &[
+            Source {
+                note: "full Python from the official NuGet package (has venv and ensurepip; no Tcl/Tk, no py launcher)",
+                ..src(
+                    "windows",
+                    "x86_64",
+                    Index::JsonList { url: "https://api.nuget.org/v3-flatcontainer/python/index.json", key: "versions" },
+                    "https://api.nuget.org/v3-flatcontainer/python/{v}/python.{v}.nupkg",
+                    &[pin("3.15.2", "https://api.nuget.org/v3-flatcontainer/python/3.15.2/python.3.15.2.nupkg", None)],
+                )
+            },
+            Source {
+                note: PYTHON_NOTE,
+                ..src(
+                    "linux",
+                    "x86_64",
+                    Index::Scan { url: "https://github.com/astral-sh/python-build-standalone/releases/latest/download/SHA256SUMS", prefix: "cpython-", suffix: "-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz", must: "+" },
+                    "https://github.com/astral-sh/python-build-standalone/releases/download/{m+}/cpython-{m}-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+                    &[pin("3.15.3", "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.15.3+20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz", Some("8b24d2ebd7326059c68fabc9101526523421fc54b3a56e89e77b113111677da5"))],
+                )
+            },
+            Source {
+                note: PYTHON_NOTE,
+                ..src(
+                    "linux",
+                    "aarch64",
+                    Index::Scan { url: "https://github.com/astral-sh/python-build-standalone/releases/latest/download/SHA256SUMS", prefix: "cpython-", suffix: "-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz", must: "+" },
+                    "https://github.com/astral-sh/python-build-standalone/releases/download/{m+}/cpython-{m}-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz",
+                    &[pin("3.15.3", "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.15.3+20261215-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz", Some("f3cc37a6c2bc9e6e7b1dbae6c4b831a9c40721e06030b8421d0dc1669057e46d"))],
+                )
+            },
+            Source {
+                note: PYTHON_NOTE,
+                ..src(
+                    "macos",
+                    "x86_64",
+                    Index::Scan { url: "https://github.com/astral-sh/python-build-standalone/releases/latest/download/SHA256SUMS", prefix: "cpython-", suffix: "-x86_64-apple-darwin-install_only_stripped.tar.gz", must: "+" },
+                    "https://github.com/astral-sh/python-build-standalone/releases/download/{m+}/cpython-{m}-x86_64-apple-darwin-install_only_stripped.tar.gz",
+                    &[pin("3.15.3", "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.15.3+20261215-x86_64-apple-darwin-install_only_stripped.tar.gz", Some("db6b7cd50c3ef04829f2d188d1ca78c4c3a5779f3dc9818229d83d08686ad198"))],
+                )
+            },
+            Source {
+                note: PYTHON_NOTE,
+                ..src(
+                    "macos",
+                    "aarch64",
+                    Index::Scan { url: "https://github.com/astral-sh/python-build-standalone/releases/latest/download/SHA256SUMS", prefix: "cpython-", suffix: "-aarch64-apple-darwin-install_only_stripped.tar.gz", must: "+" },
+                    "https://github.com/astral-sh/python-build-standalone/releases/download/{m+}/cpython-{m}-aarch64-apple-darwin-install_only_stripped.tar.gz",
+                    &[pin("3.15.3", "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.15.3+20261215-aarch64-apple-darwin-install_only_stripped.tar.gz", Some("84b278fa787bc1df60ca98b94e717170ac663718e63e0babaa5777d152578646"))],
+                )
+            },
+        ],
         ..tool(Kind::Python, "python", "Python", "Python runtime", Group::Runtime)
     },
     Engine {
@@ -1408,24 +1576,57 @@ pub static ENGINES: &[Engine] = &[
         ..tool(Kind::Dart, "dart", "Dart SDK", "Standalone Dart; owns the dart shim when installed", Group::Runtime)
     },
     Engine {
-        exe: "bin/flutter.bat",
-        files: &[("flutter_windows_", ".zip")],
-        shims: &[shim("flutter", "bin/flutter.bat"), shim("dart", "bin/dart.bat")],
+        exe: FLUTTER_EXE,
+        files: &[("flutter_windows_", ".zip"), ("flutter_linux_", ".tar.xz"), ("flutter_macos_arm64_", ".zip"), ("flutter_macos_", ".zip")],
+        shims: FLUTTER_SHIMS,
         env: &[("FLUTTER_ROOT", "")],
-        sources: &[Source {
-            note: "stable channel only; about 1.9 GB per version and a deep tree (keep the data folder path short); needs git on PATH",
-            ..src(
-                "windows",
-                "x86_64",
-                Index::Flutter { url: "https://storage.googleapis.com/flutter_infra_release/releases/releases_windows.json" },
-                "",
-                &[pin(
-                    "3.50.1",
-                    "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_3.50.1-stable.zip",
-                    Some("33c1e3d4dd08f1136ddb9c7976cfd2b0ab20296f1565b78ba176a4cbb4e140eb"),
-                )],
-            )
-        }],
+        // No Linux arm64: Flutter publishes no SDK archive for it.
+        sources: &[
+            Source {
+                note: "stable channel only; about 1.9 GB per version and a deep tree (keep the data folder path short); needs git on PATH",
+                ..src(
+                    "windows",
+                    "x86_64",
+                    Index::Flutter { url: "https://storage.googleapis.com/flutter_infra_release/releases/releases_windows.json", arch: "x64" },
+                    "",
+                    &[pin(
+                        "3.50.1",
+                        "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_3.50.1-stable.zip",
+                        Some("33c1e3d4dd08f1136ddb9c7976cfd2b0ab20296f1565b78ba176a4cbb4e140eb"),
+                    )],
+                )
+            },
+            Source {
+                note: FLUTTER_UNIX_NOTE,
+                ..src(
+                    "linux",
+                    "x86_64",
+                    Index::Flutter { url: "https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json", arch: "x64" },
+                    "",
+                    &[pin("3.50.4", "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.50.4-stable.tar.xz", Some("42e2c5ae1fb14b1653570b17d5f7b30d11cc3fb412d03e695ef8150bb8abf468"))],
+                )
+            },
+            Source {
+                note: FLUTTER_UNIX_NOTE,
+                ..src(
+                    "macos",
+                    "x86_64",
+                    Index::Flutter { url: "https://storage.googleapis.com/flutter_infra_release/releases/releases_macos.json", arch: "x64" },
+                    "",
+                    &[pin("3.50.4", "https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/flutter_macos_3.50.4-stable.zip", Some("e8bda45ddb055a6358e5d466f98390a713e52de3703980fd248e9660be03a539"))],
+                )
+            },
+            Source {
+                note: FLUTTER_UNIX_NOTE,
+                ..src(
+                    "macos",
+                    "aarch64",
+                    Index::Flutter { url: "https://storage.googleapis.com/flutter_infra_release/releases/releases_macos.json", arch: "arm64" },
+                    "",
+                    &[pin("3.50.4", "https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/flutter_macos_arm64_3.50.4-stable.zip", Some("1a2b7f8d79929ac65234d9e779f88be6f7ef94b1244abd694637c371ed72f8ed"))],
+                )
+            },
+        ],
         ..tool(Kind::Flutter, "flutter", "Flutter SDK", "Flutter with its bundled Dart", Group::Runtime)
     },
     Engine {
@@ -1434,7 +1635,7 @@ pub static ENGINES: &[Engine] = &[
         files: &[],
         shims: &[shim("java", "bin/java"), shim("javac", "bin/javac"), shim("jar", "bin/jar")],
         env: &[("JAVA_HOME", "")],
-        // No macOS yet: its archive keeps the JDK under Contents/Home, which `exe` does not describe.
+        post: Some(jdk_layout),
         sources: &[
             src(
                 "windows",
@@ -1469,24 +1670,70 @@ pub static ENGINES: &[Engine] = &[
                     Some("8c72816a6b308842d5ed1f13e5826b69c567da4784f7238d7e800efa71fe54b1"),
                 )],
             ),
+            src(
+                "macos",
+                "x86_64",
+                Index::Temurin { os: "mac", arch: "x64" },
+                "",
+                &[pin(
+                    "21.0.13.1",
+                    "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_mac_hotspot_21.0.13.1_2.tar.gz",
+                    Some("1b5eff1741bb83d32e2e19aade71452bb42e40f047c01d3e178d438304c9a26d"),
+                )],
+            ),
+            src(
+                "macos",
+                "aarch64",
+                Index::Temurin { os: "mac", arch: "aarch64" },
+                "",
+                &[pin(
+                    "21.0.13.1",
+                    "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_aarch64_mac_hotspot_21.0.13.1_2.tar.gz",
+                    Some("48067f2b7c958ed104a9d8a5749be7d25220b0a356b4d2d1bcfaab3e16ad0b14"),
+                )],
+            ),
         ],
         ..tool(Kind::Jdk, "jdk", "Java JDK", "Eclipse Temurin (OpenJDK)", Group::Runtime)
     },
     Engine {
         series_parts: 1,
-        exe: "cmdline-tools/latest/bin/sdkmanager.bat",
-        files: &[("commandlinetools-win-", ".zip")],
-        shims: &[shim("sdkmanager", "cmdline-tools/latest/bin/sdkmanager.bat"), shim("avdmanager", "cmdline-tools/latest/bin/avdmanager.bat")],
+        exe: ANDROID_EXE,
+        files: &[("commandlinetools-win-", ".zip"), ("commandlinetools-linux-", ".zip"), ("commandlinetools-mac_arm64-", ".zip"), ("commandlinetools-mac_x86_64-", ".zip")],
+        shims: ANDROID_SHIMS,
         env: &[("ANDROID_HOME", ""), ("ANDROID_SDK_ROOT", "")],
         post: Some(android_layout),
         note: "installable only: run sdkmanager --licenses yourself to accept Google's licences; needs a JDK",
-        sources: &[src(
-            "windows",
-            "x86_64",
-            Index::Scan { url: "https://dl.google.com/android/repository/repository2-3.xml", prefix: "commandlinetools-win-", suffix: "_latest.zip", must: "" },
-            "https://dl.google.com/android/repository/commandlinetools-win-{v}_latest.zip",
-            &[pin("15859902", "https://dl.google.com/android/repository/commandlinetools-win-15859902_latest.zip", None)],
-        )],
+        // The tools are Java, so one Linux archive serves every arch; macOS ships one per arch.
+        sources: &[
+            src(
+                "windows",
+                "x86_64",
+                Index::Scan { url: "https://dl.google.com/android/repository/repository2-3.xml", prefix: "commandlinetools-win-", suffix: "_latest.zip", must: "" },
+                "https://dl.google.com/android/repository/commandlinetools-win-{v}_latest.zip",
+                &[pin("15859902", "https://dl.google.com/android/repository/commandlinetools-win-15859902_latest.zip", None)],
+            ),
+            src(
+                "linux",
+                "any",
+                Index::Scan { url: "https://dl.google.com/android/repository/repository2-3.xml", prefix: "commandlinetools-linux-", suffix: "_latest.zip", must: "" },
+                "https://dl.google.com/android/repository/commandlinetools-linux-{v}_latest.zip",
+                &[pin("17093898", "https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip", None)],
+            ),
+            src(
+                "macos",
+                "aarch64",
+                Index::Scan { url: "https://dl.google.com/android/repository/repository2-3.xml", prefix: "commandlinetools-mac_arm64-", suffix: "_latest.zip", must: "" },
+                "https://dl.google.com/android/repository/commandlinetools-mac_arm64-{v}_latest.zip",
+                &[pin("17093898", "https://dl.google.com/android/repository/commandlinetools-mac_arm64-17093898_latest.zip", None)],
+            ),
+            src(
+                "macos",
+                "x86_64",
+                Index::Scan { url: "https://dl.google.com/android/repository/repository2-3.xml", prefix: "commandlinetools-mac_x86_64-", suffix: "_latest.zip", must: "" },
+                "https://dl.google.com/android/repository/commandlinetools-mac_x86_64-{v}_latest.zip",
+                &[pin("17093898", "https://dl.google.com/android/repository/commandlinetools-mac_x86_64-17093898_latest.zip", None)],
+            ),
+        ],
         ..tool(Kind::AndroidTools, "android-tools", "Android command-line tools", "sdkmanager and avdmanager; the install dir is the SDK root", Group::Runtime)
     },
     Engine {
@@ -1748,11 +1995,34 @@ mod tests {
                 assert_eq!(apache.pins[0].url, "system:apache", "{os} {arch}");
             }
         }
+        for kind in [Kind::Postgres, Kind::Mongo, Kind::Python, Kind::Jdk, Kind::AndroidTools, Kind::Node] {
+            for (os, arch) in [("linux", "x86_64"), ("linux", "aarch64"), ("macos", "x86_64"), ("macos", "aarch64")] {
+                assert!(get(kind).source_for(os, arch).is_some(), "{kind:?} {os} {arch}");
+            }
+        }
+        assert_eq!(get(Kind::Postgres).source_for("linux", "x86_64").unwrap().trust, Trust::Community);
+        assert!(get(Kind::Flutter).source_for("linux", "aarch64").is_none() && get(Kind::Flutter).source_for("macos", "aarch64").is_some());
         assert_eq!(resolve(Path::new("/g/apps/dbx-0.6.76"), get(Kind::Dbx).exe).file_name().unwrap(), super::super::platform::exe("DBX").as_str());
         assert_eq!(dbx_launcher("squashfs-root/AppRun"), "#!/bin/sh\nexec \"$(dirname \"$0\")/squashfs-root/AppRun\" \"$@\"\n");
         let plist = "<plist><dict><key>CFBundleName</key><string>DBX</string><key>CFBundleExecutable</key>\n\t<string>dbx-desktop</string></dict></plist>";
         assert_eq!(bundle_executable(plist).as_deref(), Some("dbx-desktop"));
         assert_eq!(bundle_executable("<plist/>"), None);
+    }
+
+    #[test]
+    fn jdk_bundle_layout() {
+        let dest = std::env::temp_dir().join(format!("glint-jdk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        let bin = dest.join("Contents").join("Home").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("java"), "").unwrap();
+        std::fs::write(dest.join("Contents").join("Info.plist"), "").unwrap();
+        jdk_layout(&dest).unwrap();
+        assert!(dest.join("bin").join("java").is_file() && !dest.join("Contents").exists());
+        // Windows and Linux archives already start at the JDK home: nothing to move.
+        jdk_layout(&dest).unwrap();
+        assert!(dest.join("bin").join("java").is_file());
+        let _ = std::fs::remove_dir_all(&dest);
     }
 
     #[test]

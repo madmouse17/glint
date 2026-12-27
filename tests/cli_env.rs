@@ -17,22 +17,24 @@ fn scratch() -> PathBuf {
     std::env::temp_dir().join("glint-cli").join("real")
 }
 
+/// Points every config/data variable of `cmd` into `root`.
+fn scoped(cmd: &mut Command, root: &Path) {
+    cmd.env("APPDATA", root.join("config"))
+        .env("LOCALAPPDATA", root.join("local"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_DATA_HOME", root.join("local"))
+        .stdin(Stdio::null());
+    if !cfg!(windows) {
+        cmd.env("HOME", root.join("home"));
+    }
+}
+
 /// `glint env <args>` with every config/data variable pointing into `root`. Fails when a
 /// started service keeps the CLI's output pipes open after it exits.
 fn glint(root: &Path, args: &[&str]) -> (i32, String, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_glint"));
-    cmd.arg("env")
-        .args(args)
-        .env("APPDATA", root.join("config"))
-        .env("LOCALAPPDATA", root.join("local"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_DATA_HOME", root.join("local"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if !cfg!(windows) {
-        cmd.env("HOME", root.join("home"));
-    }
+    cmd.arg("env").args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    scoped(&mut cmd, root);
     let mut child = cmd.spawn().unwrap();
     let (tx, rx) = mpsc::channel();
     let pipes: [Box<dyn Read + Send>; 2] = [Box::new(child.stdout.take().unwrap()), Box::new(child.stderr.take().unwrap())];
@@ -166,4 +168,66 @@ fn real_cli_mailpit() {
         assert!(TcpListener::bind(("127.0.0.1", port)).is_ok(), "port {port} still taken");
     }
     assert!(std::fs::read_dir(data.join("logs")).unwrap().flatten().all(|e| e.path().extension().is_none_or(|x| x != "pid")));
+}
+
+/// A shim in `<data>/bin`, run the way a terminal would: (exit code, stdout, stderr).
+#[cfg(unix)]
+fn run_shim(root: &Path, name: &str, args: &[&str]) -> (i32, String, String) {
+    let mut cmd = Command::new(root.join("data").join("bin").join(name));
+    cmd.args(args);
+    scoped(&mut cmd, root);
+    let out = cmd.output().unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
+    println!("$ {name} {}  -> {:?}\n{stdout}{stderr}", args.join(" "), out.status.code());
+    (out.status.code().unwrap_or(-1), stdout, stderr)
+}
+
+/// The engines Linux and macOS install from builds of their own: PostgreSQL (initdb, start,
+/// a psql query, stop), Python (ssl, sqlite, venv) and, on macOS, the JDK, whose archive is
+/// an app bundle. Pinned versions, so every download is checked against its sha256.
+#[cfg(unix)]
+#[test]
+#[ignore]
+fn real_cli_unix_engines() {
+    let root = std::env::temp_dir().join("glint-cli").join("unix");
+    let data = root.join("data");
+    let conf = if cfg!(target_os = "macos") { root.join("home/Library/Application Support/glint") } else { root.join("config").join("glint") };
+    std::fs::create_dir_all(&conf).unwrap();
+    if conf.join("config.conf").is_file() {
+        glint(&root, &["stop"]);
+    }
+    let port = free_port();
+    std::fs::write(conf.join("config.conf"), format!("# glint config v1\nenv_root\t{}\nenv_autostart\t0\nport_postgres_port\t{port}\n", data.display())).unwrap();
+
+    assert_eq!(glint(&root, &["install", "postgres", "18.7.0"]).0, 0);
+    assert_eq!(glint(&root, &["start", "postgres"]).0, 0);
+    let status = json(&root, &["status", "--json"]);
+    let svc = status["services"].as_array().unwrap().iter().find(|s| s["key"] == "postgres").cloned().expect("postgres running");
+    assert_eq!(svc["ports"], serde_json::json!([port]));
+    // The server answers a moment after `start` returns.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let version = loop {
+        let (code, out, err) = run_shim(&root, "psql", &["-h", "127.0.0.1", "-p", &port.to_string(), "-U", "postgres", "-Atc", "show server_version"]);
+        if code == 0 {
+            break out;
+        }
+        assert!(Instant::now() < deadline, "psql never connected: {err}");
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    assert!(version.trim().starts_with("18.7"), "{version}");
+    assert_eq!(glint(&root, &["stop"]).0, 0);
+    assert_eq!(json(&root, &["status", "--json"])["services"], serde_json::json!([]));
+    assert!(TcpListener::bind(("127.0.0.1", port)).is_ok(), "port {port} still taken");
+
+    assert_eq!(glint(&root, &["install", "python", "3.15.3"]).0, 0);
+    let (code, out, err) = run_shim(&root, "python", &["-c", "import ssl, sqlite3, venv, sys; print(sys.version.split()[0])"]);
+    assert_eq!((code, out.trim()), (0, "3.15.3"), "{err}");
+    assert_eq!(run_shim(&root, "pip", &["--version"]).0, 0);
+
+    if cfg!(target_os = "macos") {
+        assert_eq!(glint(&root, &["install", "jdk", "21.0.13.1"]).0, 0);
+        let (code, _, err) = run_shim(&root, "java", &["-version"]);
+        assert!(code == 0 && err.contains("21.0.13"), "java -version: {err}");
+        assert!(!data.join("apps").join("jdk-21.0.13.1").join("Contents").exists(), "the bundle's Home became the install dir");
+    }
 }

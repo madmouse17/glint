@@ -70,8 +70,9 @@ jobs:
       - name: Test
         run: cargo test --locked
 
-      # The built glint itself, on this runner: `ls`, the stack CLI, and a real service
-      # (Mailpit downloaded, started, switched to another version and stopped).
+      # The built glint itself, on this runner: `ls`, the stack CLI, and real services
+      # (Mailpit downloaded, started, switched to another version and stopped; on Linux and
+      # macOS also PostgreSQL answering psql, Python, and on macOS the JDK).
       - name: Run it (CLI and a real service)
         shell: bash
         run: |

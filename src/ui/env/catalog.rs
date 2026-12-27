@@ -74,7 +74,8 @@ pub fn builtin() -> Vec<Release> {
     Kind::ALL.into_iter().flat_map(pinned).collect()
 }
 
-/// Fills `{v}`, `{mm}`, `{tag}` and `{m}`; `None` when the pattern needs a value that is missing.
+/// Fills `{v}`, `{mm}`, `{tag}`, `{m}` and `{m+}` (what follows the `+` of the middle:
+/// python-build-standalone's release tag); `None` when the pattern needs a value that is missing.
 pub fn expand(pattern: &str, version: &str, tag: Option<&str>, middle: Option<&str>) -> Option<String> {
     if pattern.is_empty() {
         return None;
@@ -85,7 +86,7 @@ pub fn expand(pattern: &str, version: &str, tag: Option<&str>, middle: Option<&s
         out = out.replace("{tag}", tag);
     }
     if let Some(middle) = middle {
-        out = out.replace("{m}", middle);
+        out = out.replace("{m+}", middle.split_once('+').map_or("", |(_, build)| build)).replace("{m}", middle);
     }
     (!out.contains('{')).then_some(out)
 }
@@ -193,16 +194,19 @@ pub fn github_atom(text: &str, kind: Kind) -> Vec<Release> {
 }
 
 /// Every `prefix<middle>suffix` in `text`: (version, middle). The version is the leading
-/// digits and dots of the middle.
+/// digits and dots of the middle; a letter right after them (`3.16.0a3`) is a pre-release.
 pub fn scan(text: &str, prefix: &str, suffix: &str, must: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for part in text.split(prefix).skip(1) {
         let Some(end) = part.find(suffix) else { continue };
         let middle = &part[..end];
-        if middle.len() > 48 || !middle.contains(must) || !middle.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+        if middle.len() > 48 || !middle.contains(must) || !middle.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b)) {
             continue;
         }
         let version: String = middle.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        if middle[version.len()..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+            continue;
+        }
         let version = version.trim_end_matches('.');
         if valid_version(version) && !out.iter().any(|(v, _)| v == version) {
             out.push((version.to_string(), middle.to_string()));
@@ -385,8 +389,9 @@ pub fn json_list(text: &str, kind: Kind, key: &str) -> Vec<Release> {
         .collect()
 }
 
-/// Flutter `releases_<os>.json`: stable archives (pre-release names are not plain versions).
-pub fn flutter_releases(text: &str, kind: Kind) -> Vec<Release> {
+/// Flutter `releases_<os>.json`: stable archives (pre-release names are not plain versions)
+/// built for `arch`; older entries carry no `dart_sdk_arch` and are x64.
+pub fn flutter_releases(text: &str, kind: Kind, arch: &str) -> Vec<Release> {
     let Ok(root) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
     };
@@ -400,7 +405,7 @@ pub fn flutter_releases(text: &str, kind: Kind) -> Vec<Release> {
         let (Some(version), Some(archive)) = (field("version").map(|v| v.trim_start_matches('v')), field("archive")) else {
             continue;
         };
-        if field("channel") != Some("stable") || !valid_version(version) || archive.contains("..") || out.iter().any(|r| r.version == version) {
+        if field("channel") != Some("stable") || field("dart_sdk_arch").unwrap_or("x64") != arch || !valid_version(version) || archive.contains("..") || out.iter().any(|r| r.version == version) {
             continue;
         }
         let mut rel = Release::new(kind, version, &format!("{base}/{archive}"));
@@ -515,7 +520,7 @@ pub fn fetch_index(kind: Kind) -> Result<Vec<Release>, String> {
         }
         Index::Go { os, arch } => go_dl(&get("https://go.dev/dl/?mode=json&include=all")?, kind, os, arch),
         Index::JsonList { url, key } => json_list(&get(url)?, kind, key),
-        Index::Flutter { url } => flutter_releases(&get(url)?, kind),
+        Index::Flutter { url, arch } => flutter_releases(&get(url)?, kind, arch),
         Index::Temurin { os, arch } => {
             let api = "https://api.adoptium.net/v3";
             let (features, lts) = temurin_features(&get(&format!("{api}/info/available_releases"))?);
@@ -931,6 +936,10 @@ mod tests {
         assert_eq!(list[0].url, "https://windows.php.net/downloads/releases/archives/php-7.4.33-nts-Win32-vc15-x64.zip");
         assert_eq!(list[1].file, "php-5.6.40-nts-Win32-VC11-x64.zip");
         assert!(list[0].tags.contains(&"archive".to_string()));
+        let sums = "aa  cpython-3.15.3+20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz\nbb  cpython-3.16.0a3+20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz\ncc  cpython-3.15.3+20261215-x86_64_v2-unknown-linux-gnu-install_only_stripped.tar.gz\n";
+        let found = scan(sums, "cpython-", "-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz", "+");
+        assert_eq!(found, vec![("3.15.3".to_string(), "3.15.3+20261215".to_string())], "no alpha, no x86_64_v2");
+        assert_eq!(expand("d/{m+}/cpython-{m}.tar.gz", "3.15.3", None, Some("3.15.3+20261215")).as_deref(), Some("d/20261215/cpython-3.15.3+20261215.tar.gz"));
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1024,6 +1033,13 @@ mod tests {
         assert_eq!(g("platform-tools_r37.0.3-win.zip"), Some((Kind::PlatformTools, "37.0.3".into())));
         assert_eq!(g("roadrunner-3.3.1-windows-amd64.zip"), Some((Kind::Roadrunner, "3.3.1".into())));
         assert_eq!(g("roadrunner-3.3.1-darwin-arm64.tar.gz"), Some((Kind::Roadrunner, "3.3.1".into())));
+        assert_eq!(g("postgresql-18.7.0-x86_64-unknown-linux-gnu.tar.gz"), Some((Kind::Postgres, "18.7.0".into())));
+        assert_eq!(g("mongodb-linux-x86_64-ubuntu2204-8.0.40.tgz"), Some((Kind::Mongo, "8.0.40".into())));
+        assert_eq!(g("mongodb-macos-arm64-8.0.40.tgz"), Some((Kind::Mongo, "8.0.40".into())));
+        assert_eq!(g("cpython-3.15.3+20261215-aarch64-apple-darwin-install_only_stripped.tar.gz"), Some((Kind::Python, "3.15.3".into())));
+        assert_eq!(g("flutter_linux_3.50.4-stable.tar.xz"), Some((Kind::Flutter, "3.50.4".into())));
+        assert_eq!(g("flutter_macos_arm64_3.50.4-stable.zip"), Some((Kind::Flutter, "3.50.4".into())));
+        assert_eq!(g("commandlinetools-mac_arm64-17093898_latest.zip"), Some((Kind::AndroidTools, "17093898".into())));
         // FrankenPHP's assets carry no version: the form opens on FrankenPHP and asks it.
         for name in ["frankenphp-windows-x86_64.zip", "frankenphp-linux-x86_64", "frankenphp-linux-aarch64-gnu", "frankenphp-mac-arm64"] {
             assert_eq!(g(name), None, "{name}");
@@ -1043,10 +1059,16 @@ mod tests {
             {"channel":"beta","version":"3.51.0-0.2.pre","dart_sdk_version":"3.15.0 (build 3.15.0-118.1.beta)","archive":"beta/windows/x.zip","sha256":"bb"},
             {"channel":"stable","version":"v1.12.13","archive":"stable/windows/flutter_windows_v1.12.13-stable.zip","sha256":"cc"},
             {"channel":"stable","version":"3.50.1","archive":"stable/windows/dup.zip","sha256":"dd"}]}"#;
-        let list = flutter_releases(flutter, Kind::Flutter);
+        let list = flutter_releases(flutter, Kind::Flutter, "x64");
         assert_eq!(list.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(), ["3.50.1", "1.12.13"]);
         assert_eq!(list[0].url, "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_3.50.1-stable.zip");
         assert_eq!((list[0].sha256.as_deref(), list[0].tags.as_slice()), (Some("aa"), &["stable".to_string(), "Dart 3.14.0".to_string()][..]));
+        // releases_macos.json lists the Intel and the Apple silicon archive of every version.
+        let mac = r#"{"base_url":"https://x","releases":[
+            {"channel":"stable","version":"3.50.4","dart_sdk_arch":"x64","archive":"stable/macos/flutter_macos_3.50.4-stable.zip","sha256":"aa"},
+            {"channel":"stable","version":"3.50.4","dart_sdk_arch":"arm64","archive":"stable/macos/flutter_macos_arm64_3.50.4-stable.zip","sha256":"bb"}]}"#;
+        assert_eq!(flutter_releases(mac, Kind::Flutter, "arm64").iter().map(|r| r.file.as_str()).collect::<Vec<_>>(), ["flutter_macos_arm64_3.50.4-stable.zip"]);
+        assert_eq!(flutter_releases(mac, Kind::Flutter, "x64").iter().map(|r| r.file.as_str()).collect::<Vec<_>>(), ["flutter_macos_3.50.4-stable.zip"]);
 
         let (all, lts) = temurin_features(r#"{"available_lts_releases":[8,21],"available_releases":[8,21,27]}"#);
         assert_eq!((all, lts), (vec![8, 21, 27], vec![8, 21]));
