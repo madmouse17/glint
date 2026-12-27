@@ -135,10 +135,12 @@ On Windows, double-clicking `glint.exe` opens the window. Run from a terminal wi
 Per engine: active and default version, editable ports, start with the stack, a config
 editor with backup and validation, and a log tail. Shims for the active versions live in one
 `bin` folder, which a button can add to your user PATH. Not every engine has a build for
-every OS; the Environment page says so. Windows has them all. Linux and macOS do not have
-Nginx, MariaDB, PostgreSQL, MongoDB, Redis, Memcached, Python (uv installs Pythons),
-Flutter and the Android command-line tools yet; macOS also lacks the Java JDK, and Android
-platform-tools on Linux is x64 only.
+every OS; the Environment page says so. Windows has them all. On Linux and macOS, Apache,
+Nginx, Redis and Memcached have no portable build: glint uses the one your package manager
+installed (apt, dnf, pacman, zypper or Homebrew; **Install** shows the command when it is
+missing) and runs it with its own config and ports, never the system service. PostgreSQL
+there is a community build, marked as such in the list. MariaDB is Windows-only for now,
+Flutter has no Linux arm64 archive, and Android platform-tools on Linux is x64 only.
 
 ### Sites
 
@@ -341,7 +343,7 @@ and each stays under its own license.
 | [RoadRunner](https://roadrunner.dev) | Spiral Scout | GitHub releases |
 | [MySQL](https://www.mysql.com) | Oracle | cdn.mysql.com |
 | [MariaDB](https://mariadb.org) | MariaDB Foundation | archive.mariadb.org |
-| [PostgreSQL](https://www.postgresql.org) | The PostgreSQL Global Development Group | Windows binaries by [EDB](https://www.enterprisedb.com) |
+| [PostgreSQL](https://www.postgresql.org) | The PostgreSQL Global Development Group | Windows binaries by [EDB](https://www.enterprisedb.com); Linux and macOS builds by [postgresql-binaries](https://github.com/theseus-rs/postgresql-binaries) |
 | [MongoDB](https://www.mongodb.com) | MongoDB, Inc. | fastdl.mongodb.org |
 | [Redis](https://redis.io) | Redis Ltd. | Windows builds by [redis-windows](https://github.com/redis-windows/redis-windows) |
 | [Memcached](https://memcached.org) | The Memcached developers | Windows builds by [memcached-windows](https://github.com/jefyt/memcached-windows) |
@@ -355,7 +357,7 @@ and each stays under its own license.
 | [pnpm](https://pnpm.io) | Zoltan Kochan and contributors | GitHub releases |
 | [Bun](https://bun.sh) | Oven | GitHub releases |
 | [Deno](https://deno.com) | Deno Land | GitHub releases |
-| [Python](https://www.python.org) | Python Software Foundation | The official NuGet packages |
+| [Python](https://www.python.org) | Python Software Foundation | The official NuGet packages; Linux and macOS builds by [python-build-standalone](https://github.com/astral-sh/python-build-standalone) |
 | [uv](https://github.com/astral-sh/uv) | Astral | GitHub releases |
 | [Go](https://go.dev) | Google and the Go authors | go.dev |
 | [Rust / rustup](https://www.rust-lang.org) | The Rust Foundation and the Rust project | static.rust-lang.org |

@@ -70,8 +70,23 @@ jobs:
       - name: Test
         run: cargo test --locked
 
-      # The built glint itself, on this runner: `ls`, the stack CLI, and a real service
-      # (Mailpit downloaded, started, switched to another version and stopped).
+      # Nginx, Redis and Memcached have no portable Linux or macOS build: glint runs the
+      # packaged ones with its own config, so the real run below needs them installed.
+      - name: System servers for the real run (Linux, macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get install -y --no-install-recommends nginx redis-server memcached
+          else
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install nginx redis memcached
+          fi
+          echo "GLINT_TEST_SYSTEM_ENGINES=1" >> "$GITHUB_ENV"
+
+      # The built glint itself, on this runner: `ls`, the stack CLI, and real services
+      # (Mailpit downloaded, started, switched to another version and stopped; on Linux and
+      # macOS also PostgreSQL answering psql, Python, the JDK on macOS, and the system's
+      # Nginx, Redis and Memcached serving on spare ports).
       - name: Run it (CLI and a real service)
         shell: bash
         run: |
