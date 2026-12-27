@@ -124,7 +124,7 @@ fn install(rel: &Release, paths: &EnvPaths, tx: &mpsc::Sender<JobMsg>, cancel: &
         return super::rust::install(rel, paths, tx, cancel);
     }
 
-    // Engines the OS provides (Apache on Linux/macOS): link it, nothing to download.
+    // Engines the OS provides (Apache, Nginx, Redis, Memcached on Linux/macOS): link it, nothing to download.
     if rel.url.starts_with(SYSTEM) {
         let _ = tx.send(JobMsg::Progress(String::from("linking the system install")));
         let dest = link_system(rel.kind, &rel.version, paths)?;
@@ -234,22 +234,56 @@ pub(super) fn download(
 /// `system:` release URLs: the engine comes from the OS (see `catalog::pinned`).
 pub const SYSTEM: &str = "system:";
 
-/// Apache on Linux/macOS: no portable build exists, so `apps/apache-<ver>` holds links to
-/// the installed httpd and its module dir. glint runs it as the user with its own config and
-/// never touches the system service or `/etc/apache2`.
-fn link_system(kind: Kind, version: &str, paths: &EnvPaths) -> Result<PathBuf, String> {
-    if kind != Kind::Apache {
-        return Err(format!("{} is not provided by the system", kind.label()));
+/// What a `system:` engine links into its install dir: its version and (name inside the
+/// dir, target). No portable build of these exists for Linux or macOS.
+pub(super) fn system_engine(kind: Kind) -> Option<(String, Vec<(&'static str, PathBuf)>)> {
+    match kind {
+        Kind::Apache => platform::system_apache().map(|a| (a.version, vec![("bin/httpd", a.httpd), ("modules", a.modules)])),
+        Kind::Nginx => {
+            let nginx = platform::system_program("nginx", "-v", "nginx/")?;
+            // The two files glint's nginx.conf includes: `/etc/nginx` for a distro's
+            // `/usr/sbin/nginx`, `<prefix>/etc/nginx` for Homebrew's.
+            let prefix = nginx.path.parent()?.parent()?;
+            let conf = [Some(prefix), prefix.parent(), Some(Path::new("/"))]
+                .into_iter()
+                .flatten()
+                .map(|root| root.join("etc").join("nginx"))
+                .find(|dir| dir.join("mime.types").is_file() && dir.join("fastcgi_params").is_file())?;
+            Some((nginx.version, vec![("nginx", nginx.path), ("conf/mime.types", conf.join("mime.types")), ("conf/fastcgi_params", conf.join("fastcgi_params"))]))
+        }
+        Kind::Redis => {
+            let server = platform::system_program("redis-server", "--version", "v=")?;
+            let cli = server.path.with_file_name("redis-cli");
+            cli.is_file().then(|| (server.version, vec![("redis-server", server.path), ("redis-cli", cli)]))
+        }
+        Kind::Memcached => platform::system_program("memcached", "-V", "memcached ").map(|m| (m.version, vec![("bin/memcached", m.path)])),
+        _ => None,
     }
-    let apache = platform::system_apache().ok_or_else(|| {
-        format!("No Apache httpd with mod_proxy_fcgi found. Install it once, then click Install again: {}", platform::install_hint(platform::Pkg::Apache))
-    })?;
+}
+
+/// `apps/<engine>-<ver>` holds links to the installed program and the files it needs. glint
+/// runs it as the user with its own config and never touches the system service or `/etc`.
+fn link_system(kind: Kind, version: &str, paths: &EnvPaths) -> Result<PathBuf, String> {
+    let label = kind.label();
+    let (pkg, what) = match kind {
+        Kind::Apache => (platform::Pkg::Apache, "Apache httpd with mod_proxy_fcgi"),
+        Kind::Nginx => (platform::Pkg::Nginx, "Nginx"),
+        Kind::Redis => (platform::Pkg::Redis, "Redis (redis-server and redis-cli)"),
+        Kind::Memcached => (platform::Pkg::Memcached, "Memcached"),
+        _ => return Err(format!("{label} is not provided by the system")),
+    };
+    let (found, links) =
+        system_engine(kind).ok_or_else(|| format!("No {what} found. Install it once, then click Install again: {}", platform::install_hint(pkg)))?;
     let dest = paths.app_dir(kind, version);
     let _ = fs::remove_dir_all(&dest);
-    fs::create_dir_all(dest.join("bin")).map_err(|e| format!("Could not create {}: {e}", dest.display()))?;
-    platform::link(&apache.httpd, &dest.join("bin").join("httpd"))?;
-    platform::link(&apache.modules, &dest.join("modules"))?;
-    let note = format!("system Apache {}\nhttpd={}\nmodules={}\n", apache.version, apache.httpd.display(), apache.modules.display());
+    let mut note = format!("system {label} {found}\n");
+    for (name, target) in &links {
+        let link = dest.join(name);
+        let dir = link.parent().unwrap_or(&dest);
+        fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+        platform::link(target, &link)?;
+        note.push_str(&format!("{name}={}\n", target.display()));
+    }
     fs::write(dest.join("glint-system.txt"), note).map_err(|e| format!("Could not write glint-system.txt: {e}"))?;
     Ok(dest)
 }

@@ -373,6 +373,9 @@ pub fn free_space(path: &Path) -> Option<u64> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pkg {
     Apache,
+    Nginx,
+    Redis,
+    Memcached,
     /// `certutil`, for browser (NSS) trust.
     Nss,
     /// `libaio.so.1` and `libnuma.so.1` for the MySQL tarball.
@@ -423,6 +426,9 @@ pub fn family(os: &str, os_release: &str) -> Family {
 pub fn install_command(pkg: Pkg, family: Family) -> String {
     let (apt, dnf, pacman, zypper, brew) = match pkg {
         Pkg::Apache => ("apache2", "httpd mod_ssl", "apache", "apache2", "httpd"),
+        Pkg::Nginx => ("nginx", "nginx", "nginx", "nginx", "nginx"),
+        Pkg::Redis => ("redis-server", "redis", "redis", "redis", "redis"),
+        Pkg::Memcached => ("memcached", "memcached", "memcached", "memcached", "memcached"),
         Pkg::Nss => ("libnss3-tools", "nss-tools", "nss", "mozilla-nss-tools", "nss"),
         Pkg::MysqlLibs => ("libaio1t64 libnuma1", "libaio numactl-libs", "libaio numactl", "libaio1 libnuma1", ""),
         Pkg::Unzip => ("unzip", "unzip", "unzip", "unzip", ""),
@@ -430,8 +436,8 @@ pub fn install_command(pkg: Pkg, family: Family) -> String {
         Pkg::Dialog => ("zenity", "zenity", "zenity", "zenity", ""),
     };
     let apt_line = match pkg {
-        // The distro starts its own Apache on port 80; glint runs its own instance instead.
-        Pkg::Apache => String::from("sudo apt install apache2 && sudo systemctl disable --now apache2"),
+        // The distro starts its own service on the default port; glint runs its own instance instead.
+        Pkg::Apache | Pkg::Nginx | Pkg::Redis | Pkg::Memcached => format!("sudo apt install {apt} && sudo systemctl disable --now {apt}"),
         // Ubuntu 24.04+/Debian 13 renamed libaio1 to libaio1t64.
         Pkg::MysqlLibs => String::from("sudo apt install libaio1t64 libnuma1 || sudo apt install libaio1 libnuma1"),
         _ => format!("sudo apt install {apt}"),
@@ -496,10 +502,41 @@ pub fn module_dir_candidates(httpd: &Path) -> Vec<PathBuf> {
 
 /// `Server version: Apache/2.4.58 (Ubuntu)` -> `2.4.58`.
 pub fn apache_version(text: &str) -> Option<String> {
-    let rest = &text[text.find("Apache/")? + "Apache/".len()..];
+    version_after(text, "Apache/")
+}
+
+/// The dotted version right after `marker`: `nginx version: nginx/1.24.0 (Ubuntu)` and
+/// `nginx/` give `1.24.0`.
+pub fn version_after(text: &str, marker: &str) -> Option<String> {
+    let rest = &text[text.find(marker)? + marker.len()..];
     let ver: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
     let ver = ver.trim_end_matches('.');
     (ver.split('.').count() >= 2).then(|| ver.to_string())
+}
+
+/// A server the distro or Homebrew installed, which glint runs as the user with its own config.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemProgram {
+    pub path: PathBuf,
+    pub version: String,
+}
+
+/// `name` on PATH or in the usual bin dirs (`/usr/sbin` is not on every user's PATH), when
+/// running it with `arg` prints a version after `marker`.
+pub fn system_program(name: &str, arg: &str, marker: &str) -> Option<SystemProgram> {
+    if cfg!(windows) {
+        return None;
+    }
+    let mut bins: Vec<PathBuf> = which(name).into_iter().collect();
+    bins.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/local/sbin", "/usr/sbin", "/usr/bin"].iter().map(|dir| Path::new(dir).join(name)));
+    for path in bins.into_iter().filter(|p| p.is_file()) {
+        let Ok(out) = Command::new(&path).arg(arg).stdin(Stdio::null()).output() else { continue };
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if let Some(version) = version_after(&text, marker) {
+            return Some(SystemProgram { path, version });
+        }
+    }
+    None
 }
 
 /// The first installed httpd with a module dir holding `mod_proxy_fcgi.so`.
@@ -1237,6 +1274,13 @@ mod tests {
         assert_eq!(install_command(Pkg::Apache, Family::Zypper), "sudo zypper install apache2");
         assert_eq!(install_command(Pkg::Apache, Family::Brew), "brew install httpd");
         assert_eq!(install_command(Pkg::Nss, Family::Apt), "sudo apt install libnss3-tools");
+        assert_eq!(install_command(Pkg::Redis, Family::Apt), "sudo apt install redis-server && sudo systemctl disable --now redis-server");
+        assert_eq!(install_command(Pkg::Nginx, Family::Brew), "brew install nginx");
+        assert_eq!(install_command(Pkg::Memcached, Family::Dnf), "sudo dnf install memcached");
+        assert_eq!(version_after("nginx version: nginx/1.24.0 (Ubuntu)", "nginx/").as_deref(), Some("1.24.0"));
+        assert_eq!(version_after("Redis server v=7.0.15 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64", "v=").as_deref(), Some("7.0.15"));
+        assert_eq!(version_after("memcached 1.6.24\n", "memcached ").as_deref(), Some("1.6.24"));
+        assert_eq!(version_after("memcached: unknown option", "memcached "), None);
         assert!(install_command(Pkg::MysqlLibs, Family::Apt).contains("libaio1t64 libnuma1"));
         assert_eq!(install_command(Pkg::MysqlLibs, Family::Dnf), "sudo dnf install libaio numactl-libs");
         assert!(install_command(Pkg::Apache, Family::Unknown).contains("dnf install httpd"));

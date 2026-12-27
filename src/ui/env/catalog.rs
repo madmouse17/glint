@@ -54,7 +54,7 @@ pub fn pinned(kind: Kind) -> Vec<Release> {
             // A `system:` engine (Apache on Linux/macOS) takes the installed version, so
             // `apps/apache-<ver>` names what actually runs; the pin's stays when none is found.
             let version = match pin.url.starts_with("system:") {
-                true => super::platform::system_apache().map_or_else(|| pin.version.to_string(), |a| a.version),
+                true => super::fetch::system_engine(kind).map_or_else(|| pin.version.to_string(), |(found, _)| found),
                 false => pin.version.to_string(),
             };
             Release { sha256: pin.sha256.map(str::to_string), ..Release::new(kind, &version, pin.url) }

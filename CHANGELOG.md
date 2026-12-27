@@ -10,6 +10,11 @@ All notable changes to glint. Versions follow [Semantic Versioning](https://semv
   Windows), MongoDB, Python (python-build-standalone, the builds uv
   installs), Flutter (not Linux arm64), the Android command-line tools,
   Node.js on Intel Macs and the Java JDK on macOS.
+- **Nginx, Redis and Memcached on Linux and macOS** use the one your
+  package manager installed, as Apache does: **Install** links it, or
+  shows the one-time command (`sudo apt install ...`, `brew install ...`).
+  glint runs its own instance with its own config and ports and leaves
+  the system service alone.
 
 ### Fixed
 - Version lists skip a pre-release named with a letter right after the

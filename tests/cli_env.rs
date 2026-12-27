@@ -5,6 +5,8 @@
 #![cfg(feature = "gui")]
 
 use std::io::Read;
+#[cfg(unix)]
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -229,5 +231,94 @@ fn real_cli_unix_engines() {
         let (code, _, err) = run_shim(&root, "java", &["-version"]);
         assert!(code == 0 && err.contains("21.0.13"), "java -version: {err}");
         assert!(!data.join("apps").join("jdk-21.0.13.1").join("Contents").exists(), "the bundle's Home became the install dir");
+    }
+}
+
+/// `GET /` for `host` on a local port: the whole response, or what arrived before a timeout.
+#[cfg(unix)]
+fn http_get(port: u16, host: &str) -> String {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+        return String::new();
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let _ = write!(stream, "GET / HTTP/1.0\r\nHost: {host}\r\n\r\n");
+    let mut out = String::new();
+    let _ = stream.read_to_string(&mut out);
+    out
+}
+
+/// Nginx, Redis and Memcached have no portable Linux or macOS build: glint links the
+/// packaged ones and runs them with its own config. Here: linked, started on spare ports,
+/// used (a proxy site through Nginx, `redis-cli ping`, a Memcached `version`), stopped.
+/// Needs the three installed, so it runs only where `GLINT_TEST_SYSTEM_ENGINES` is set.
+#[cfg(unix)]
+#[test]
+#[ignore]
+fn real_cli_system_engines() {
+    if std::env::var_os("GLINT_TEST_SYSTEM_ENGINES").is_none() {
+        println!("skipped: set GLINT_TEST_SYSTEM_ENGINES=1 where nginx, redis and memcached are installed");
+        return;
+    }
+    let root = std::env::temp_dir().join("glint-cli").join("system");
+    let data = root.join("data");
+    let conf = if cfg!(target_os = "macos") { root.join("home/Library/Application Support/glint") } else { root.join("config").join("glint") };
+    std::fs::create_dir_all(&conf).unwrap();
+    if conf.join("config.conf").is_file() {
+        glint(&root, &["stop"]);
+    }
+    // What the site proxies to: one fixed answer per connection.
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = upstream.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in upstream.incoming().flatten() {
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nglint upstream");
+        }
+    });
+    let (redis, memcached, http, https) = (free_port(), free_port(), free_port(), free_port());
+    std::fs::write(
+        conf.join("config.conf"),
+        format!(
+            "# glint config v1\nenv_root\t{}\nenv_autostart\t0\nport_redis_port\t{redis}\nport_memcached_port\t{memcached}\nport_nginx_http\t{http}\nport_nginx_https\t{https}\n",
+            data.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(conf.join("sites.tsv"), format!("system.test\t{}\t\t0\tnginx\thttp://127.0.0.1:{target}\t0\n", root.display())).unwrap();
+
+    for engine in ["nginx", "redis", "memcached"] {
+        assert_eq!(glint(&root, &["install", engine, "latest"]).0, 0, "{engine}");
+        assert_eq!(glint(&root, &["start", engine]).0, 0, "{engine}");
+    }
+    let status = json(&root, &["status", "--json"]);
+    let running: Vec<&str> = status["services"].as_array().unwrap().iter().filter_map(|s| s["key"].as_str()).collect();
+    assert!(["nginx", "redis", "memcached"].iter().all(|k| running.contains(k)), "{status}");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let page = loop {
+        let page = http_get(http, "system.test");
+        if page.contains("glint upstream") {
+            break page;
+        }
+        assert!(Instant::now() < deadline, "Nginx never served the site: {page}");
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(http_get(http, "nobody.test").starts_with("HTTP/1.1 404"), "an unknown host ends in the default server");
+    let (code, pong, err) = run_shim(&root, "redis-cli", &["-p", &redis.to_string(), "ping"]);
+    assert_eq!((code, pong.trim()), (0, "PONG"), "{err}");
+    let mut cache = TcpStream::connect(("127.0.0.1", memcached)).unwrap();
+    cache.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    cache.write_all(b"version\r\n").unwrap();
+    let mut answer = [0u8; 64];
+    let n = cache.read(&mut answer).unwrap();
+    assert!(answer[..n].starts_with(b"VERSION "), "{}", String::from_utf8_lossy(&answer[..n]));
+    drop(cache);
+
+    assert_eq!(glint(&root, &["stop"]).0, 0);
+    assert_eq!(json(&root, &["status", "--json"])["services"], serde_json::json!([]));
+    for port in [redis, memcached, http] {
+        assert!(TcpListener::bind(("127.0.0.1", port)).is_ok(), "port {port} still taken");
     }
 }

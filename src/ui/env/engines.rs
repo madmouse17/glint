@@ -656,6 +656,9 @@ const ANDROID_EXE: &str = "cmdline-tools/latest/bin/sdkmanager";
 const ANDROID_SHIMS: &[Shim] = &[shim("sdkmanager", "cmdline-tools/latest/bin/sdkmanager.bat"), shim("avdmanager", "cmdline-tools/latest/bin/avdmanager.bat")];
 #[cfg(not(windows))]
 const ANDROID_SHIMS: &[Shim] = &[shim("sdkmanager", "cmdline-tools/latest/bin/sdkmanager"), shim("avdmanager", "cmdline-tools/latest/bin/avdmanager")];
+/// Engines with no portable Linux or macOS build: glint links the installed program and runs
+/// it as the user with its own config (`catalog::pinned` reads its version).
+const SYSTEM_NOTE: &str = "uses the one installed on this system (apt/dnf/pacman/zypper/brew); glint runs its own instance";
 const PG_NOTE: &str = "community build (theseus-rs/postgresql-binaries): PostgreSQL publishes no portable build for this OS; user postgres, trust auth on 127.0.0.1 (no password)";
 const PG_INDEX: Index = Index::Github { repo: "theseus-rs/postgresql-binaries", tag: "{v}" };
 const PYTHON_NOTE: &str = "python-build-standalone (the builds uv installs): full Python with pip and venv";
@@ -1038,16 +1041,26 @@ pub static ENGINES: &[Engine] = &[
         shims: &[shim("nginx", "nginx")],
         ports: &[port("nginx_http", "Nginx HTTP", 8088), port("nginx_https", "Nginx HTTPS", 8448)],
         run: Run::Nginx,
-        sources: &[Source {
-            tagger: Some(nginx_branch),
-            ..src(
-                "windows",
-                "x86_64",
-                Index::Scan { url: "https://nginx.org/download/", prefix: "nginx-", suffix: ".zip\"", must: "" },
-                "https://nginx.org/download/nginx-{v}.zip",
-                &[pin("1.30.8", "https://nginx.org/download/nginx-1.30.8.zip", None)],
-            )
-        }],
+        sources: &[
+            Source {
+                tagger: Some(nginx_branch),
+                ..src(
+                    "windows",
+                    "x86_64",
+                    Index::Scan { url: "https://nginx.org/download/", prefix: "nginx-", suffix: ".zip\"", must: "" },
+                    "https://nginx.org/download/nginx-{v}.zip",
+                    &[pin("1.30.8", "https://nginx.org/download/nginx-1.30.8.zip", None)],
+                )
+            },
+            Source {
+                note: SYSTEM_NOTE,
+                ..src("linux", "any", Index::None, "", &[pin("1.30", "system:nginx", None)])
+            },
+            Source {
+                note: SYSTEM_NOTE,
+                ..src("macos", "any", Index::None, "", &[pin("1.30", "system:nginx", None)])
+            },
+        ],
         ..tool(Kind::Nginx, "nginx", "Nginx", "Web server per site; ignores .htaccess", Group::Web)
     },
     Engine {
@@ -1141,21 +1154,31 @@ pub static ENGINES: &[Engine] = &[
         shims: &[shim("redis-cli", "redis-cli"), shim("redis-server", "redis-server")],
         ports: &[port("redis_port", "Redis", 6379)],
         run: Run::Simple(&REDIS),
-        sources: &[Source {
-            trust: Trust::Community,
-            note: "community build (redis-windows/redis-windows, msys2): Redis has no official Windows build",
-            ..src(
-                "windows",
-                "x86_64",
-                Index::Github { repo: "redis-windows/redis-windows", tag: "{v}" },
-                "https://github.com/redis-windows/redis-windows/releases/download/{v}/Redis-{v}-Windows-x64-msys2.zip",
-                &[pin(
-                    "8.12.0",
-                    "https://github.com/redis-windows/redis-windows/releases/download/8.12.0/Redis-8.12.0-Windows-x64-msys2.zip",
-                    Some("867e67057399f016ca836379cfffba4f7ba6aeb410227f85c465071235f83140"),
-                )],
-            )
-        }],
+        sources: &[
+            Source {
+                trust: Trust::Community,
+                note: "community build (redis-windows/redis-windows, msys2): Redis has no official Windows build",
+                ..src(
+                    "windows",
+                    "x86_64",
+                    Index::Github { repo: "redis-windows/redis-windows", tag: "{v}" },
+                    "https://github.com/redis-windows/redis-windows/releases/download/{v}/Redis-{v}-Windows-x64-msys2.zip",
+                    &[pin(
+                        "8.12.0",
+                        "https://github.com/redis-windows/redis-windows/releases/download/8.12.0/Redis-8.12.0-Windows-x64-msys2.zip",
+                        Some("867e67057399f016ca836379cfffba4f7ba6aeb410227f85c465071235f83140"),
+                    )],
+                )
+            },
+            Source {
+                note: SYSTEM_NOTE,
+                ..src("linux", "any", Index::None, "", &[pin("8.0", "system:redis", None)])
+            },
+            Source {
+                note: SYSTEM_NOTE,
+                ..src("macos", "any", Index::None, "", &[pin("8.0", "system:redis", None)])
+            },
+        ],
         ..tool(Kind::Redis, "redis", "Redis", "In-memory cache and queue", Group::Cache)
     },
     Engine {
@@ -1163,17 +1186,27 @@ pub static ENGINES: &[Engine] = &[
         files: &[("memcached-", ".zip")],
         ports: &[port("memcached_port", "Memcached", 11211)],
         run: Run::Simple(&MEMCACHED),
-        sources: &[Source {
-            trust: Trust::Community,
-            note: "community build (jefyt/memcached-windows, MinGW): Memcached has no official Windows build",
-            ..src(
-                "windows",
-                "x86_64",
-                Index::None,
-                "",
-                &[pin("1.6.8", "https://github.com/jefyt/memcached-windows/releases/download/1.6.8_mingw_libressl/memcached-1.6.8-win64-mingw.zip", None)],
-            )
-        }],
+        sources: &[
+            Source {
+                trust: Trust::Community,
+                note: "community build (jefyt/memcached-windows, MinGW): Memcached has no official Windows build",
+                ..src(
+                    "windows",
+                    "x86_64",
+                    Index::None,
+                    "",
+                    &[pin("1.6.8", "https://github.com/jefyt/memcached-windows/releases/download/1.6.8_mingw_libressl/memcached-1.6.8-win64-mingw.zip", None)],
+                )
+            },
+            Source {
+                note: SYSTEM_NOTE,
+                ..src("linux", "any", Index::None, "", &[pin("1.6", "system:memcached", None)])
+            },
+            Source {
+                note: SYSTEM_NOTE,
+                ..src("macos", "any", Index::None, "", &[pin("1.6", "system:memcached", None)])
+            },
+        ],
         ..tool(Kind::Memcached, "memcached", "Memcached", "In-memory cache", Group::Cache)
     },
     Engine {
@@ -1891,7 +1924,7 @@ mod tests {
         for kind in Kind::ALL {
             assert!(win(kind).is_some(), "{kind:?} has a Windows x64 source");
         }
-        assert!(get(Kind::Nginx).source_for("linux", "x86_64").is_none());
+        assert!(get(Kind::Mariadb).source_for("linux", "x86_64").is_none());
         assert!(get(Kind::Composer).source_for("macos", "aarch64").is_some());
         assert!(get(Kind::Php).source_for("linux", "aarch64").unwrap().url.contains("fpm-linux-aarch64"));
         assert_eq!(win(Kind::Redis).unwrap().trust, Trust::Community);
@@ -1993,6 +2026,10 @@ mod tests {
             for arch in ["x86_64", "aarch64"] {
                 let apache = get(Kind::Apache).source_for(os, arch).unwrap();
                 assert_eq!(apache.pins[0].url, "system:apache", "{os} {arch}");
+                for kind in [Kind::Nginx, Kind::Redis, Kind::Memcached] {
+                    let pin = &get(kind).source_for(os, arch).unwrap().pins[0];
+                    assert_eq!(pin.url, format!("system:{}", get(kind).slug), "{os} {arch}");
+                }
             }
         }
         for kind in [Kind::Postgres, Kind::Mongo, Kind::Python, Kind::Jdk, Kind::AndroidTools, Kind::Node] {
